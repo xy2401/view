@@ -24,6 +24,18 @@ export function useTree(place: Place | undefined, entries: Entry[], onUnauthoriz
     stop()
     setBranches(new Map())
   }, [stop])
+  // Navigation and inline expansion share the latest listing. Keep the disclosure state
+  // when revisiting a parent, but never resurrect a failed or superseded read.
+  const remember = useCallback((url: string, children?: Entry[]) => {
+    setBranches((prev) => {
+      const branch = prev.get(url)
+      if (!branch || branch.children === children && !branch.error) return prev
+      const next = new Map(prev)
+      if (children) next.set(url, { open: branch.open, children })
+      else next.delete(url)
+      return next
+    })
+  }, [])
   useEffect(
     () => () => {
       scan.current?.abort()
@@ -113,5 +125,5 @@ export function useTree(place: Place | undefined, entries: Entry[], onUnauthoriz
       }
     }
   }
-  return { rows, clear, stop, toggle, expandLevels, scanning }
+  return { rows, clear, stop, toggle, expandLevels, scanning, remember }
 }

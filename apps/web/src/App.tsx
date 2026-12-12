@@ -283,7 +283,7 @@ export default function App() {
     panes.prefs.sizes,
     (change) => setPanePrefs((previous) => ({ ...previous, sizes: change(previous.sizes) })),
   )
-  const { clear, stop } = tree
+  const { clear, stop, remember } = tree
   useEffect(() => {
     if (locked) clear()
   }, [locked, clear])
@@ -444,10 +444,12 @@ export default function App() {
     void listEntries(directory.place, current.url, controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return
+        remember(current.url, result)
         setEntries(result)
       })
       .catch((err) => {
         if (controller.signal.aborted) return
+        remember(current.url)
         setEntries([])
         if (mode === 'hosted' && isUnauthorized(err)) sessionLost()
         else if (
@@ -473,7 +475,7 @@ export default function App() {
         if (!controller.signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [directory, current, mode, dirVersion, sessionLost, clear, setMobilePreview])
+  }, [directory, current, mode, dirVersion, sessionLost, clear, remember, setMobilePreview])
 
   // Re-resolve favorites through the listing, including after a fresh WebDAV login.
   useEffect(() => {
@@ -1070,6 +1072,7 @@ export default function App() {
                 url={current.url}
                 notice={davChallenge.notice}
                 onSuccess={(result) => {
+                  remember(current.url, result)
                   setEntries(result)
                   setLoading(false)
                   setDirError('')

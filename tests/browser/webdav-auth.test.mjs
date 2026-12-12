@@ -169,6 +169,24 @@ test(
     )
     assert(workerResponses.some((r) => r.status() === 200 && r.request().resourceType() === 'image'))
     const imageUrl = await img.getAttribute('src')
+    async function checkDownload(button) {
+      const [download] = await Promise.all([page.waitForEvent('download', { timeout: 5000 }), button.click()])
+      assert.equal(await download.failure(), null)
+      assert.equal(download.suggestedFilename(), 'photo.png')
+      assert.deepEqual(
+        await readFile(await download.path()),
+        await readFile(new URL('magika/magika_test.png', fixtures)),
+      )
+    }
+    const details = page.locator('.inspector').getByRole('button', { name: '文件信息' })
+    await details.click()
+    await checkDownload(page.getByRole('button', { name: '下载原文件' }))
+    await details.click()
+    await page.getByRole('button', { name: '媒体流' }).click()
+    const feed = page.getByRole('dialog', { name: '媒体流' })
+    await checkDownload(feed.getByRole('button', { name: '下载原文件' }))
+    await feed.getByRole('button', { name: /退出媒体流/ }).click()
+    assert(!appRequests.some((r) => r.url.includes('/__view_dav__/')))
     await page.locator('.inspector').getByRole('button', { name: '收藏文件' }).click()
     const bookmarks = await page.evaluate(() => localStorage.getItem('view.favorites.v1'))
     assert(bookmarks.includes('/private/photo.png'))

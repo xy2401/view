@@ -10,6 +10,7 @@ const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(n,
 
 export const defaultSizes = { grid: 100, masonry: defaultWidth }
 type Sizes = typeof defaultSizes
+export type ZoomAnchor = { url: string; y: number; fraction: number }
 
 export function savedSizes(value?: Partial<Sizes>): Sizes {
   const grid = value?.grid
@@ -46,11 +47,7 @@ function zoomAnchor(scroll: HTMLDivElement, event?: WheelEvent) {
   const rect = tile.getBoundingClientRect()
   const y = pointed && event ? event.clientY : Math.max(bounds.top, rect.top)
   const fraction = (y - rect.top) / rect.height
-  return () => {
-    if (!scroll.contains(tile)) return
-    const next = tile.getBoundingClientRect()
-    scroll.scrollTop += next.top + next.height * fraction - y
-  }
+  return { url: tile.dataset.entryUrl!, y, fraction }
 }
 
 export function useThumbnailZoom(
@@ -61,7 +58,7 @@ export function useThumbnailZoom(
 ) {
   const [scroll, setScroll] = useState<HTMLDivElement | null>(null)
   const [width, setWidth] = useState(450)
-  const restore = useRef<(() => void) | null>(null)
+  const anchor = useRef<ZoomAnchor | null>(null)
   const masonry = layout === 'masonry'
   const enabled = layout !== 'list'
   useLayoutEffect(() => {
@@ -87,7 +84,7 @@ export function useThumbnailZoom(
   const label = masonry ? columns + ' 列' : value + '%'
 
   function change(next: number | 'reset' | 'larger' | 'smaller', event?: WheelEvent) {
-    restore.current = scroll ? zoomAnchor(scroll, event) : null
+    anchor.current = scroll ? zoomAnchor(scroll, event) : null
     update((previous) => {
       const key = masonry ? 'masonry' : 'grid'
       if (next === 'reset') return { ...previous, [key]: defaultSizes[key] }
@@ -103,9 +100,8 @@ export function useThumbnailZoom(
     })
   }
   useLayoutEffect(() => {
-    restore.current?.()
-    restore.current = null
-  }, [sizes])
+    anchor.current = null
+  }, [scroll, layout])
 
   const wheelStep = useEffectEvent((event: WheelEvent) =>
     change(event.deltaY < 0 ? 'larger' : 'smaller', event),
@@ -176,5 +172,5 @@ export function useThumbnailZoom(
       </button>
     </div>
   )
-  return { setScroll, columns, controls }
+  return { setScroll, columns, controls, anchor }
 }

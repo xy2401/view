@@ -104,6 +104,22 @@ test('a 100,000-item folder mounts just the viewport and supports cross-window n
       ),
     )
     assert((await rows.count()) < limit)
+    if (label !== '列表视图') {
+      const visible = await scroller.evaluate((e) => {
+        const top = e.getBoundingClientRect().top
+        return [...e.querySelectorAll('[data-entry-url]')].find(
+          (b) => b.getBoundingClientRect().bottom > top,
+        ).title
+      })
+      const anchor = scroller.locator('[title="' + visible + '"]')
+      await page.getByRole('button', { name: '放大缩略图', exact: true }).click()
+      await anchor.waitFor()
+      await page.waitForFunction((name) => {
+        const box = document.querySelector('[title="' + name + '"]')?.getBoundingClientRect()
+        const scroller = document.querySelector('.file-scroll').getBoundingClientRect()
+        return box && box.bottom >= scroller.top - 1 && box.top <= scroller.bottom
+      }, visible)
+    }
     await scroller.evaluate((e) => {
       e.scrollTop = 0
     })

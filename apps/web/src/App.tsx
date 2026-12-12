@@ -1289,6 +1289,7 @@ export default function App() {
                   layout={panes.prefs.layout}
                   galleries={galleries}
                   gridZoom={panes.prefs.sizes.grid}
+                  zoomAnchor={thumbnailZoom.anchor}
                   columns={thumbnailZoom.columns}
                   selected={selected?.url ?? null}
                   onSelect={select}

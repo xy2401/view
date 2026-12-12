@@ -10,6 +10,7 @@ import {
   type RefObject,
 } from 'react'
 import { useFileWindow } from './useFileWindow'
+import type { ZoomAnchor } from './ThumbnailZoom'
 import type { FileLayout } from './Panes'
 import { MasonryBlock, masonryNeighbor } from './Masonry'
 import type { Entry } from '../sources'
@@ -233,6 +234,7 @@ export function Files({
   layout,
   galleries,
   gridZoom,
+  zoomAnchor,
   thumbnailVersion,
   columns,
   allowOriginalThumbnails,
@@ -248,6 +250,7 @@ export function Files({
   layout: FileLayout
   galleries: ReturnType<typeof groupForMasonry> | null
   gridZoom: number
+  zoomAnchor: RefObject<ZoomAnchor | null>
   thumbnailVersion?: string
   columns: number
   allowOriginalThumbnails: boolean
@@ -260,7 +263,16 @@ export function Files({
   const grid = layout === 'grid'
   const masonry = layout === 'masonry'
   const container = useRef<HTMLDivElement>(null)
-  const view = useFileWindow(container, rows, galleries, layout, gridZoom, columns, selected)
+  const view = useFileWindow(
+    container,
+    rows,
+    galleries,
+    layout,
+    gridZoom,
+    columns,
+    selected,
+    zoomAnchor,
+  )
   const nearby = useNearbyEntries(container, view.visible, layout)
   function move(current: HTMLButtonElement, key: string) {
     const buttons = Array.from(

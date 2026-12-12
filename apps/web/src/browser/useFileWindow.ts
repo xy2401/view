@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'reac
 import type { groupForMasonry } from './Files'
 import type { FileLayout } from './Panes'
 import type { TreeRow } from './useTree'
+import type { ZoomAnchor } from './ThumbnailZoom'
 
 type Band = {
   type: 'row' | 'grid' | 'photos' | 'other'
@@ -112,6 +113,7 @@ export function useFileWindow(
   zoom: number,
   columns: number,
   selected: string | null,
+  zoomAnchor: RefObject<ZoomAnchor | null>,
 ) {
   const [viewport, setViewport] = useState({ width: 450, height: 640, top: 0 })
   const [revision, setRevision] = useState(0)
@@ -185,22 +187,36 @@ export function useFileWindow(
   const pending = useRef<string | null>(null)
   useLayoutEffect(() => {
     pending.current = selected
-  }, [selected, layout, zoom, columns])
+  }, [selected, layout])
   useLayoutEffect(() => {
-    const url = pending.current
+    // Reflow can replace all mounted buttons. Locate the pointer's original
+    // item by URL, materialize its band, then align the same point in the tile.
+    const anchor = zoomAnchor.current
+    const url = anchor?.url ?? pending.current
     if (!url) return
     const index = plan.location.get(url)
-    if (index == null) return
+    if (index == null) {
+      zoomAnchor.current = null
+      return
+    }
     const scroller = container.current!.closest<HTMLElement>('.file-scroll')!
     if (!scroller.clientWidth) return
-    const button = container.current!.querySelector<HTMLButtonElement>('[data-entry-url].selected')
+    const button = container.current!.querySelector<HTMLButtonElement>(
+      anchor ? '[data-entry-url="' + CSS.escape(url) + '"]' : '[data-entry-url].selected',
+    )
     if (!button) {
       // A history restore can have already positioned the scroller before its scroll event.
       const pos = scroller.scrollTop
-      if (offsets[index] > pos + height || offsets[index + 1] < pos)
+      if (anchor || offsets[index] > pos + height || offsets[index + 1] < pos)
         scroller.scrollTop = Math.max(0, offsets[index] - 10)
       const next = scroller.scrollTop
-      setViewport((v) => v.top === next ? v : { ...v, top: next })
+      setViewport((v) => (v.top === next ? v : { ...v, top: next }))
+      return
+    }
+    if (anchor) {
+      const rect = button.getBoundingClientRect()
+      scroller.scrollTop += rect.top + rect.height * anchor.fraction - anchor.y
+      zoomAnchor.current = null
       return
     }
     button.scrollIntoView({ block: 'nearest' })
@@ -209,7 +225,19 @@ export function useFileWindow(
       focusAfterMove.current = false
     }
     pending.current = null
-  }, [plan, offsets, visible, selected, container, width, height, layout, zoom, columns])
+  }, [
+    plan,
+    offsets,
+    visible,
+    selected,
+    container,
+    width,
+    height,
+    layout,
+    zoom,
+    columns,
+    zoomAnchor,
+  ])
 
   return { start, visible, offsets, total, gridColumns: plan.count, ratios, focusAfterMove }
 }

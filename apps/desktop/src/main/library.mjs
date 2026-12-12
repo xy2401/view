@@ -1,7 +1,19 @@
 import { hash, randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import {
+  lstat,
+  mkdir,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from 'node:fs/promises'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { supportsThumbnail } from '../sharing/thumbnail-types.mjs'
+import { directoryIndex, directoryDetails } from '../sharing/directory.mjs'
 
 function within(root, target) {
   const relative = path.relative(root, target)
@@ -45,7 +57,7 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     if (error.code !== 'ENOENT') throw error
   }
 
-  // Grants live for this desktop session. Only favorites and shares survive a restart.
+  // Grants live for this desktop session. The last workspace gets a fresh grant only on restore.
   // A file bookmark is only a pointer. Reopen it explicitly, just like "Open file".
   const directories = saved.filter((record) => !record.file)
   const grants = new Map(directories.map((record) => [record.id, record.path]))
@@ -115,7 +127,8 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
           if (within(root, previous)) onThumbnailRootRemoved?.(previous)
         }
       }
-      if (![...grants.values()].some((parent) => within(parent, root))) grants.set(randomUUID(), root)
+      if (![...grants.values()].some((parent) => within(parent, root)))
+        grants.set(randomUUID(), root)
       return place(root)
     })
   }
@@ -161,7 +174,8 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     if (!['favorite', 'shared'].includes(field) || typeof value !== 'boolean')
       throw new Error('无效的设置')
     // A removed or disconnected drive can still be unpinned or unshared.
-    const stored = !value && saved.find((record) => !record.file && urlFor(record.path, true) === url)
+    const stored =
+      !value && saved.find((record) => !record.file && urlFor(record.path, true) === url)
     const dir = stored ? stored.path : await resolveUrl(url)
     if (!stored && !(await stat(dir)).isDirectory()) throw new Error('请选择文件夹')
     return serialize(async () => {
@@ -183,28 +197,98 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     return { folder, file: entry(target, info) }
   }
 
+  async function select(directory) {
+    const root = await realpath(directory)
+    if (!(await stat(root)).isDirectory()) throw new Error('该路径指向文件，请输入文件夹路径。')
+    return grantDirectory(root)
+  }
+
+  async function openFolderAddress(address) {
+    if (typeof address !== 'string') throw new Error('请输入完整的文件夹路径。')
+    let directory = address.trim().replace(/^"(.+)"$/, '$1')
+    if (/^file:/i.test(directory)) {
+      try {
+        const url = new URL(directory)
+        if (url.search || url.hash) throw new Error()
+        directory = fileURLToPath(url)
+      } catch {
+        throw new Error('文件夹地址无效，请检查 file:// 路径。')
+      }
+    }
+    // A lone leading slash on Windows is relative to the current drive.
+    if (
+      !path.isAbsolute(directory) ||
+      (process.platform === 'win32' && path.parse(directory).root.length === 1) ||
+      /[\0\r\n]/.test(directory)
+    )
+      throw new Error('请输入完整的文件夹路径。')
+    try {
+      return await select(directory)
+    } catch (error) {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+        throw new Error('找不到该文件夹，请检查路径。')
+      if (error.code === 'EACCES' || error.code === 'EPERM')
+        throw new Error('没有权限访问该文件夹。')
+      if (error.code) throw new Error('无法打开该文件夹，请检查路径或磁盘连接。')
+      throw error
+    }
+  }
+
   return {
     setFlag,
     resolveUrl,
+    rememberWorkspace(url) {
+      return serialize(async () => {
+        const filename = configPath + '.workspace'
+        if (url === null) return rm(filename, { force: true })
+        const root = await resolveUrl(url)
+        if (!(await stat(root)).isDirectory()) throw new Error('请选择文件夹')
+        await mkdir(path.dirname(filename), { recursive: true })
+        const tmp = filename + '.' + randomUUID() + '.tmp'
+        try {
+          await writeFile(tmp, JSON.stringify(root), { mode: 0o600, flag: 'wx' })
+          await rename(tmp, filename)
+        } finally {
+          await rm(tmp, { force: true })
+        }
+      })
+    },
+    async restoreWorkspace() {
+      // Never accept a renderer-supplied filesystem path as a new grant.
+      await pending
+      try {
+        const root = JSON.parse(await readFile(configPath + '.workspace', 'utf8'))
+        if (path.isAbsolute(root) && (await realpath(root)) === root && (await stat(root)).isDirectory())
+          return grantDirectory(root)
+      } catch {
+        // No previously granted root, or a disconnected drive.
+      }
+      return null
+    },
     fileUrl: (target) => urlFor(target, false),
+    // An album can be broader than a restored grant. Only offer its full tree
+    // when the user has already opened the root itself or an ancestor.
+    grantedThumbnailRoots() {
+      return cacheRoots.filter((root) => grantedUrl(root, true))
+    },
     // Call after resolving and authorizing the actual file in the local or HTTP reader.
     thumbnailRoot(target) {
       if (typeof target !== 'string' || !path.isAbsolute(target)) return null
       if (![...grants.values()].some((root) => within(root, target))) return null
       return cacheRoots.find((root) => within(root, target)) ?? null
     },
-    async select(directory) {
-      const root = await realpath(directory)
-      if (!(await stat(root)).isDirectory()) throw new Error('请选择文件夹')
-      return grantDirectory(root)
-    },
+    select,
+    openFolderAddress,
     openFile,
     async addFileFavorite(url) {
       const target = await resolveUrl(url)
       if (!(await stat(target)).isFile()) throw new Error('请选择普通文件')
       return serialize(async () => {
         if (saved.some((r) => r.file && r.path === target)) return
-        await persist([...saved, { id: randomUUID(), path: target, file: true, favorite: true, shared: false }])
+        await persist([
+          ...saved,
+          { id: randomUUID(), path: target, file: true, favorite: true, shared: false },
+        ])
       })
     },
     removeFileFavorite(id) {
@@ -219,6 +303,15 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
         // Keep unavailable bookmarks removable, including those on disconnected drives.
       }
       throw new Error('无法打开收藏的文件，请检查文件位置或磁盘连接。')
+    },
+    async index(url) {
+      const dir = await resolveUrl(url)
+      const names = await directoryIndex(dir)
+      if ((await resolveUrl(url)) !== dir) throw new Error('目录已变化，请刷新。')
+      return names
+    },
+    async details(url, names) {
+      return directoryDetails(await resolveUrl(url), names, { local: true })
     },
     async list(url) {
       const dir = await resolveUrl(url)
@@ -254,9 +347,14 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     state() {
       return {
         favorites: saved.filter((r) => r.favorite && !r.file).map((r) => place(r.path)),
-        fileFavorites: saved.filter((r) => r.file).map((r) => ({
-          id: r.id, name: nameOf(r.path), localPath: r.path, url: grantedUrl(r.path, false),
-        })),
+        fileFavorites: saved
+          .filter((r) => r.file)
+          .map((r) => ({
+            id: r.id,
+            name: nameOf(r.path),
+            localPath: r.path,
+            url: grantedUrl(r.path, false),
+          })),
         shares: saved.filter((r) => r.shared).map((r) => place(r.path)),
       }
     },

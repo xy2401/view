@@ -1,17 +1,29 @@
-import { app, BrowserWindow, dialog, ipcMain, net, protocol, session, shell } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, net, protocol, session, shell } from 'electron'
 import { randomBytes } from 'node:crypto'
-import { mkdir } from 'node:fs/promises'
+import { mkdirSync } from 'node:fs'
+import { mkdir, stat } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createAppDirectory, defaultAppDirectory, directoryName } from './app-directory.mjs'
 import { startDesktopSharing } from './sharing-port.mjs'
 import { isVideo } from '../sharing/thumbnail-types.mjs'
 import { openLibrary } from './library.mjs'
 import { filesFromArgv } from './open-files.mjs'
 import { createAssetHandler, fileResponse } from './protocols.mjs'
 import { createThumbnailCache } from './thumbnail-cache.mjs'
+import { createThumbnailBuilder } from './thumbnail-builder.mjs'
 import { createVideoDecoder } from './video-decoder.mjs'
-import { loadThumbnailSettings, saveThumbnailSettings, thumbnailPolicy } from './thumbnail-settings.mjs'
+import {
+  loadThumbnailSettings,
+  saveThumbnailSettings,
+  thumbnailPolicy,
+} from './thumbnail-settings.mjs'
+
+app.setName(directoryName)
+const storage = createAppDirectory(defaultAppDirectory(app))
+// Keep the single-instance lock stable even while a new directory is pending.
+app.setPath('userData', storage.defaultPath)
 
 const appUrl = 'view-app://app/index.html'
 const preload = fileURLToPath(new URL('../preload/index.cjs', import.meta.url))
@@ -54,7 +66,13 @@ app.on('open-file', (event, filename) => {
 protocol.registerSchemesAsPrivileged(
   ['view-app', 'view-file'].map((scheme) => ({
     scheme,
-    privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true },
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
   })),
 )
 
@@ -101,25 +119,22 @@ function createWindow() {
   return window.loadURL(appUrl)
 }
 
-function thumbnailDirectory() {
-  const home = app.getPath('home')
-  if (process.platform === 'darwin') return path.join(home, 'Library', 'Caches', 'View', 'thumbnails')
-  if (process.platform === 'win32') {
-    const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local')
-    return path.join(local, 'View', 'Cache', 'thumbnails')
+function configureStorage() {
+  function subdirectory(name) {
+    const directory = path.join(storage.current, name)
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    return directory
   }
-  const cache = process.env.XDG_CACHE_HOME
-  return path.join(
-    cache && path.isAbsolute(cache) ? cache : path.join(home, '.cache'),
-    'View',
-    'thumbnails',
-  )
+  app.setPath('userData', storage.current)
+  app.setPath('sessionData', subdirectory('Session'))
+  app.setAppLogsPath(subdirectory('Logs'))
+  app.setPath('crashDumps', subdirectory('Crashpad'))
 }
 
 async function initialize() {
-  const settingsPath = path.join(app.getPath('userData'), 'thumbnails.json')
+  const settingsPath = path.join(storage.current, 'thumbnails.json')
   let thumbnailSettings = await loadThumbnailSettings(settingsPath)
-  const thumbnailCacheDirectory = thumbnailDirectory()
+  const thumbnailCacheDirectory = path.join(storage.current, 'Cache', 'thumbnails')
   const decoder = createVideoDecoder()
   const thumbnails = createThumbnailCache({
     directory: thumbnailCacheDirectory,
@@ -128,24 +143,61 @@ async function initialize() {
       const { renderThumbnail, encodeThumbnail } = await import('./render-thumbnail.mjs')
       if (!isVideo(filename)) return renderThumbnail(filename, settings)
       const frame = await decoder.capture(library.fileUrl(filename), settings.size)
-      return frame && encodeThumbnail(frame, settings)
+      return frame && { ...(await encodeThumbnail(frame.bytes, settings)), duration: frame.duration }
     },
-  })
-  app.once('will-quit', () => {
-    thumbnails.close()
-    decoder.close()
   })
   try {
     thumbnails.enforceLimit()
   } catch (error) {
     console.warn('无法检查缩略图缓存', error)
   }
-  const library = await openLibrary(path.join(app.getPath('userData'), 'locations.json'), {
-    onThumbnailRootRemoved: (root) => thumbnails.discardRoot(root),
+  const library = await openLibrary(path.join(storage.current, 'locations.json'), {
+    onThumbnailRootRemoved(root) {
+      builder.stop(root)
+      thumbnails.discardRoot(root)
+    },
   })
-  function getThumbnail(filename, signal) {
+  const builder = createThumbnailBuilder({
+    library,
+    thumbnails,
+    exclude: [storage.current, storage.defaultPath],
+    async chooseDirectory(reopen) {
+      const result = await dialog.showOpenDialog(window, {
+        title: reopen ? '请选择该缓存对应的原文件夹' : '选择要生成缩略图缓存的文件夹',
+        properties: ['openDirectory'],
+        buttonLabel: '生成缓存',
+      })
+      return result.canceled ? null : result.filePaths[0]
+    },
+  })
+  app.once('will-quit', () => {
+    builder.stop()
+    thumbnails.close()
+    decoder.close()
+  })
+  function getThumbnail(filename, signal, options) {
     const root = library.thumbnailRoot(filename)
-    return root ? thumbnails.get(root, filename, signal) : null
+    return root ? thumbnails.get(root, filename, signal, options) : null
+  }
+  function getCover(dir, signal) {
+    const root = library.thumbnailRoot(dir)
+    return root ? thumbnails.cover(root, dir, signal) : null
+  }
+  async function getDimensions(filenames, signal) {
+    const result = filenames.map(() => null)
+    const groups = Map.groupBy(filenames.keys(), (i) => library.thumbnailRoot(filenames[i]))
+    for (const [root, indices] of groups) {
+      if (!root || signal?.aborted) continue
+      const sizes = await thumbnails.dimensions(
+        root,
+        indices.map((i) => filenames[i]),
+        signal,
+      )
+      indices.forEach((index, i) => {
+        result[index] = sizes[i]
+      })
+    }
+    return result
   }
   protocol.handle('view-app', createAssetHandler(webRoot, net))
   protocol.handle('view-file', (request) => fileResponse(request, library, getThumbnail))
@@ -158,7 +210,9 @@ async function initialize() {
     )
   }
   session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) =>
-    callback(details.isMainFrame && allowsUiPermission(contents, permission, details.requestingUrl)),
+    callback(
+      details.isMainFrame && allowsUiPermission(contents, permission, details.requestingUrl),
+    ),
   )
   session.defaultSession.setPermissionCheckHandler(allowsUiPermission)
 
@@ -176,26 +230,60 @@ async function initialize() {
   }
 
   register('state', () => ({
-    ...library.state(), server: server?.info ?? null, thumbnailSettings, thumbnailPolicy,
+    ...library.state(),
+    server: server?.info ?? null,
+    thumbnailSettings,
+    thumbnailPolicy,
+    appDirectory: storage.state(),
   }))
-  register('setThumbnailSettings', (value) => queueService(async () => {
-    thumbnailSettings = await saveThumbnailSettings(settingsPath, value)
-    thumbnails.enforceLimit()
-    return thumbnailSettings
-  }))
+  register('chooseAppDirectory', async () => {
+    const result = await dialog.showOpenDialog(window, {
+      title: '选择应用目录的存放位置',
+      defaultPath: path.dirname(storage.current),
+      properties: ['openDirectory', 'createDirectory'],
+    })
+    return result.canceled || !result.filePaths.length ? null : storage.choose(result.filePaths[0])
+  })
+  register('setAppDirectory', (directory) => queueService(() => storage.save(directory)))
+  register('openAppDirectory', async () => {
+    const message = await shell.openPath(storage.current)
+    if (message) throw new Error(message)
+  })
+  register('setThumbnailSettings', (value) =>
+    queueService(async () => {
+      const next = await saveThumbnailSettings(settingsPath, value)
+      if (['format', 'quality', 'size'].some((key) => next[key] !== thumbnailSettings[key]))
+        builder.stop()
+      thumbnailSettings = next
+      thumbnails.enforceLimit()
+      return thumbnailSettings
+    }),
+  )
   register('thumbnailCacheInfo', () => thumbnails.info())
-  register('clearThumbnailCache', (id) => queueService(() => {
-    thumbnails.clear(id)
-    return thumbnails.info()
-  }))
+  register('thumbnailBuildStatus', () => builder.snapshot())
+  register('startThumbnailBuild', (options) => builder.start(options))
+  register('stopThumbnailBuild', () => builder.stop())
+  register('setThumbnailWorkers', (count) => thumbnails.setWorkers(count))
+  register('clearThumbnailCache', (id) =>
+    queueService(() => {
+      if (builder.snapshot()?.state === 'running') throw new Error('请先停止生成缓存。')
+      thumbnails.clear(id)
+      return thumbnails.info()
+    }),
+  )
   register('openThumbnailCache', async () => {
     await mkdir(thumbnailCacheDirectory, { recursive: true, mode: 0o700 })
     const message = await shell.openPath(thumbnailCacheDirectory)
     if (message) throw new Error(message)
   })
   register('openFile', async () => {
-    const result = await dialog.showOpenDialog(window, { title: '打开文件', properties: ['openFile'] })
-    return result.canceled || !result.filePaths.length ? null : library.openFile(result.filePaths[0])
+    const result = await dialog.showOpenDialog(window, {
+      title: '打开文件',
+      properties: ['openFile'],
+    })
+    return result.canceled || !result.filePaths.length
+      ? null
+      : library.openFile(result.filePaths[0])
   })
   register('nativeDrop', (filename) => queueOpenFiles([filename]))
   register('takeOpenTarget', async () => {
@@ -211,15 +299,56 @@ async function initialize() {
     if (unavailable) throw new Error('无法打开文件：' + unavailable)
     return null
   })
+  register('openFolderAddress', (address) => library.openFolderAddress(address))
   register('openFolder', async (defaultPath) => {
     const result = await dialog.showOpenDialog(window, {
       title: '打开文件夹',
-      defaultPath: typeof defaultPath === 'string' && path.isAbsolute(defaultPath) ? defaultPath : undefined,
+      defaultPath:
+        typeof defaultPath === 'string' && path.isAbsolute(defaultPath) ? defaultPath : undefined,
       properties: ['openDirectory'],
     })
     return result.canceled || !result.filePaths.length ? null : library.select(result.filePaths[0])
   })
   register('list', (url) => library.list(url))
+  register('directoryIndex', (url) => library.index(url))
+  register('folderCover', async (url) => getCover(await library.resolveUrl(url)))
+  register('directoryDetails', (url, names) => library.details(url, names))
+  const dimensionRequests = new Map()
+  register('cancelImageDimensions', (id) => dimensionRequests.get(id)?.abort())
+  register('imageDimensions', async (urls, id) => {
+    if (
+      typeof id !== 'string' ||
+      dimensionRequests.has(id) ||
+      !Array.isArray(urls) ||
+      urls.length > 48 ||
+      urls.some((url) => typeof url !== 'string')
+    )
+      throw new Error('图片尺寸请求无效')
+    const controller = new AbortController()
+    dimensionRequests.set(id, controller)
+    try {
+      const resolve = (url) => library.resolveUrl(url).catch(() => null)
+      const files = await Promise.all(urls.map(resolve))
+      const sizes = await getDimensions(files, controller.signal)
+      return await Promise.all(
+        urls.map(async (url, i) =>
+          sizes[i] && (await resolve(url)) === files[i] ? sizes[i] : null,
+        ),
+      )
+    } finally {
+      dimensionRequests.delete(id)
+    }
+  })
+  register('rememberWorkspace', (url) => library.rememberWorkspace(url))
+  register('restoreWorkspace', () => library.restoreWorkspace())
+  register('copyPath', async (url) => clipboard.writeText(await library.resolveUrl(url)))
+  register('reveal', async (url) => shell.showItemInFolder(await library.resolveUrl(url)))
+  register('openInSystem', async (url) => {
+    const target = await library.resolveUrl(url)
+    if (!/\.(?:mp4|mov|mkv|webm|ogv|m4v|avi|mp3|wav|m4a|aac|flac|opus|ogg|oga|weba|jpg|jpeg|png|avif|tiff?|bmp|gif|webp|pdf|txt|md|docx|xlsx|pptx|epub|psd)$/i.test(target) ||
+        !(await stat(target)).isFile()) throw new Error('仅支持用系统应用打开常用媒体和文档。')
+    if (await shell.openPath(target)) throw new Error('系统没有可用的关联应用。')
+  })
   register('downloadFile', async (url) => {
     if (typeof url !== 'string') throw new Error('文件地址无效。')
     await library.resolveUrl(url)
@@ -234,16 +363,26 @@ async function initialize() {
     queueService(async () => {
       if (server) return
       const key = randomBytes(12).toString('base64url')
-      const service = await startDesktopSharing(path.join(app.getPath('userData'), 'sharing-port'), {
-        webRoot,
-        getShares: library.shares,
-        accessKey: key,
-        thumbnailCacheDirectory,
-        getThumbnail: (filename, _shareRoot, signal) => getThumbnail(filename, signal),
-      })
+      const service = await startDesktopSharing(
+        path.join(storage.current, 'sharing-port'),
+        {
+          webRoot,
+          getShares: library.shares,
+          accessKey: key,
+          privateDirectories: [...new Set([storage.current, storage.defaultPath])],
+          getThumbnail: (filename, _shareRoot, signal, options) =>
+            getThumbnail(filename, signal, options),
+          getDimensions,
+          getCover,
+        },
+      )
       server = {
         service,
-        info: { url: 'http://' + lanAddress() + ':' + service.port + '/', key, portChanged: service.portChanged },
+        info: {
+          url: 'http://' + lanAddress() + ':' + service.port + '/',
+          key,
+          portChanged: service.portChanged,
+        },
       }
     }),
   )
@@ -266,6 +405,7 @@ async function initialize() {
 
 const launchFiles = filesFromArgv(process.argv, process.cwd(), process.defaultApp)
 if (app.requestSingleInstanceLock({ files: launchFiles })) {
+  configureStorage()
   queueOpenFiles(launchFiles)
   app.on('second-instance', (_event, argv, cwd, data) => {
     // Chromium can reorder argv for forwarded instances. Prefer the paths

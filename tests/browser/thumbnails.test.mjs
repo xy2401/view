@@ -38,7 +38,7 @@ test('hosted grid loads only nearby advertised thumbnails; a failed thumbnail ca
     getThumbnail: async (file) => {
       const name = basename(file)
       generated.push(name)
-      return name === files[0] ? null : { data: thumbnail, mime: 'image/png' }
+      return name === files[0] ? null : { data: thumbnail, mime: 'image/png', duration: name === files[2] ? 3671 : undefined }
     },
   })
   t.after(() => server.stop())
@@ -79,6 +79,8 @@ test('hosted grid loads only nearby advertised thumbnails; a failed thumbnail ca
   assert.deepEqual(requests, [], 'List view should only read the directory index')
   assert.deepEqual(generated, [])
 
+  // Keep the mixed image/video fixtures in the first viewport for the lazy-loading checks.
+  await page.getByLabel('排序依据').selectOption('name')
   const failed = page.waitForResponse(
     (res) => res.url().startsWith(advertised[files[0]]) && res.status() === 404,
   )
@@ -108,6 +110,7 @@ test('hosted grid loads only nearby advertised thumbnails; a failed thumbnail ca
   await expectThumbnail(files[1])
   await expectThumbnail(files[2])
   await page.locator('.entry-card').filter({ hasText: files[2] }).locator('.video-badge').waitFor()
+  await page.locator('.video-badge').filter({ hasText: '1:01:11' }).first().waitFor()
   await expectThumbnail(next.name)
   await failed
   const failedCard = page.getByRole('button', { name: /001 unavailable/ })
@@ -176,11 +179,19 @@ test('masonry fills the pane without captions, preserves proportions and follows
   await Promise.all(sizes.map((_, i) => writeFile(join(folder, i + '.png'), png)))
   await writeFile(join(folder, 'notes.txt'), 'Still accessible')
   const key = randomUUID()
+  const batches = []
   const server = await startSharing({
     host: '127.0.0.1',
     webRoot,
     accessKey: key,
     getShares: () => [{ id: 'mixed', name: '混合相册', path: folder }],
+    getDimensions: async (files) => {
+      batches.push(files)
+      return files.map((file) => {
+        const [width, height] = sizes[Number(basename(file, '.png'))]
+        return { width, height }
+      })
+    },
     getThumbnail: async (file) => {
       const [w, h] = sizes[Number(basename(file, '.png'))]
       const data = Buffer.from(
@@ -211,13 +222,16 @@ test('masonry fills the pane without captions, preserves proportions and follows
   const grid = main.getByRole('button', { name: '网格视图' })
   const masonry = main.getByRole('button', { name: '瀑布流视图' })
   assert.equal(await grid.getAttribute('aria-pressed'), 'true', 'Legacy grid choice was lost')
+  assert.equal(batches.length, 0)
   await masonry.click()
   const first = main.getByRole('button', { name: '0.png' })
   const wall = main.locator('.masonry-block')
   await page.waitForFunction((count) => {
     const images = [...document.querySelectorAll('.masonry-photo img')]
-    return images.length === count && images.every((img) => img.naturalWidth > 0)
+    return !document.querySelector('.masonry-block[data-pending]') &&
+      images.length === count && images.every((img) => img.naturalWidth > 0)
   }, sizes.length)
+  assert.equal(batches.length, 1)
   async function checkGeometry() {
     const { bounds, tiles } = await wall.evaluate((node) => ({
       bounds: node.getBoundingClientRect().toJSON(),
@@ -301,7 +315,7 @@ test('desktop thumbnail settings validate, refresh visible images and retain the
   await page.route('**/photo.png*', (route) => route.fulfill({ contentType: 'image/png', body: thumbnail }))
   await page.addInitScript(() => {
     const folder = { name: 'Album', url: 'view-file://album/' }
-    const defaults = { format: 'avif', size: 320, quality: 78 }
+    const defaults = { format: 'avif', size: 320, quality: 78, cacheLimitMB: 2048 }
     let roots = ['Album', 'Videos'].map(name => ({ name, id: name.toLowerCase(), bytes: 1024, count: 2 }))
     const info = () => ({
       roots, count: roots.length * 2, bytes: roots.length * 1024, directory: '/cache',
@@ -312,7 +326,7 @@ test('desktop thumbnail settings validate, refresh visible images and retain the
         favorites: [folder], shares: [], fileFavorites: [], server: null,
         thumbnailSettings: window.saved ?? defaults,
         thumbnailPolicy: { defaults, minSize: 64, maxSize: 2048, minQuality: 40, maxQuality: 100,
-          cacheLimitsMB: [256, 512, 2048, 0], defaultCacheLimitMB: 2048 },
+          cacheLimitsMB: [256, 512, 2048, 0] },
       }),
       thumbnailCacheInfo: async () => info(),
       openThumbnailCache: async () => { window.openedCache = true },
@@ -363,12 +377,27 @@ test('desktop thumbnail settings validate, refresh visible images and retain the
   await page.evaluate(() => { window.failSave = false })
   await save.click()
   await dialog.waitFor({ state: 'hidden' })
-  assert.deepEqual(await page.evaluate(() => window.saved), { format: 'webp', size: 640, quality: 90 })
+  assert.deepEqual(await page.evaluate(() => window.saved), { format: 'webp', size: 640, quality: 90, cacheLimitMB: 2048 })
   assert.match(await image.getAttribute('src'), /profile=webp-640-90/)
   await page.getByRole('button', { name: '设置', exact: true }).click()
-  const capacity = dialog.getByLabel('缓存容量上限')
+  const capacity = dialog.getByLabel('默认缓存容量上限')
+  const albumLimit = dialog.getByLabel('Album 的缓存上限')
+  const videoLimit = dialog.getByLabel('Videos 的缓存上限')
   assert.equal(await capacity.inputValue(), '2048')
+  assert.equal(await albumLimit.inputValue(), '')
+  await albumLimit.selectOption('0')
+  await videoLimit.selectOption('256')
+  await save.click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.deepEqual(await page.evaluate(() => window.saved.rootLimitsMB), { album: 0, videos: 256 })
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  assert.equal(await albumLimit.inputValue(), '0')
+  assert.equal(await videoLimit.inputValue(), '256')
   await capacity.selectOption('512')
+  await videoLimit.selectOption('')
+  assert.equal(await videoLimit.locator('option:checked').textContent(), '默认 · 512 MB')
+  assert.equal(await albumLimit.locator('option:checked').textContent(), '不限')
+  await albumLimit.selectOption('')
   await dialog.getByText('2.0 KB · 4 张').waitFor()
   await dialog.getByText(/命中率 75%/).waitFor()
   await dialog.getByRole('button', { name: '清理 Album' }).click()
@@ -385,6 +414,7 @@ test('desktop thumbnail settings validate, refresh visible images and retain the
   await save.click()
   await dialog.waitFor({ state: 'hidden' })
   assert.equal(await page.evaluate(() => window.saved.cacheLimitMB), 512)
+  assert.equal(await page.evaluate(() => window.saved.rootLimitsMB), undefined)
   assert.match(await image.getAttribute('src'), /profile=webp-640-90/)
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await dialog.getByRole('button', { name: '恢复本页默认值' }).click()
@@ -528,4 +558,94 @@ test('slider and Ctrl+wheel resize only thumbnails and remember each view indepe
   await main.getByRole('button', { name: '列表视图' }).click()
   assert(await slider.isHidden())
   assert.equal(await canceled(main, true), false)
+})
+
+test('desktop masonry keeps measured positions stable and repacks late sizes as a batch', async (t) => {
+  const server = await startSharing({ host: '127.0.0.1', webRoot, accessKey: randomUUID(), getShares: () => [] })
+  t.after(() => server.stop())
+  const browser = await chromium.launch({ executablePath: process.env.VIEW_CHROMIUM_PATH })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1920, height: 1080 } })
+  page.setDefaultTimeout(6000)
+  const sizes = [[16, 9], [9, 16], [1, 1], [4, 3], [3, 4], [2, 3], [3, 2], [5, 4]]
+  await page.addInitScript((sizes) => {
+    localStorage.setItem('view.explorer.v1', JSON.stringify({ layout: 'masonry' }))
+    const root = { name: 'Mixed', url: 'view-file://mixed/' }
+    window.batches = []
+    window.viewDesktop = {
+      state: async () => ({ favorites: [root], shares: [], fileFavorites: [], server: null }),
+      takeOpenTarget: async () => null,
+      onOpenTarget: () => () => {},
+      list: async () => Array.from({ length: 24 }, (_, i) => ({
+        name: String(i).padStart(2, '0') + '.jpg',
+        directory: false,
+        url: root.url + i,
+        thumbnailUrl: location.origin + '/thumb/' + i,
+      })),
+      imageDimensions: async (urls) => {
+        window.batches.push(urls.length)
+        if (location.search === '?metadata')
+          await new Promise((resolve) => { window.releaseMetadata = resolve })
+        return urls.map((url) => {
+          const i = Number(new URL(url).pathname.slice(1))
+          if (i >= 8 && location.search === '?late') return null
+          const [width, height] = sizes[i % sizes.length]
+          return { width, height }
+        })
+      },
+    }
+  }, sizes)
+  const wall = page.locator('.masonry-block:not([data-pending])')
+  const positions = () => wall.locator('.masonry-photo').evaluateAll((nodes) =>
+    nodes.map((node) => {
+      const { x, y, width, height } = node.getBoundingClientRect()
+      return [x, y, width, height]
+    }),
+  )
+  for (const suffix of ['', '?late', '?metadata']) {
+    const gates = Array.from({length: 12}, () => Promise.withResolvers())
+    await page.route('**/thumb/*', async (route) => {
+      const i = Number(new URL(route.request().url()).pathname.split('/').pop())
+      const [w, h] = sizes[i % sizes.length]
+      await gates[Math.floor(i / 2)].promise
+      return route.fulfill({ contentType: 'image/svg+xml', body:
+        '<svg xmlns="http://www.w3.org/2000/svg" width="' + w * 12 + '" height="' + h * 12 + '"/>' })
+    })
+    await page.goto('http://127.0.0.1:' + server.port + '/' + suffix)
+    await page.locator('.location-open').click()
+    await wall.waitFor()
+    assert.deepEqual(await page.evaluate(() => window.batches), [24])
+    const initial = await positions()
+    assert.equal(initial.length, 24)
+    for (const [i, [, , width, height]] of initial.entries()) {
+      const [w, h] = sizes[i % sizes.length]
+      const missing = suffix === '?metadata' || (suffix === '?late' && i >= 8)
+      assert(Math.abs(width / height - (missing ? 1 : w / h)) < 0.01)
+    }
+    const unresolved = wall.locator('[data-fallback]')
+    if (suffix === '?metadata') {
+      assert.equal(await unresolved.count(), 24)
+      await page.evaluate(() => window.releaseMetadata())
+      await unresolved.first().waitFor({ state: 'detached' })
+    }
+    const beforeThumbnails = await positions()
+    for (const [i, gate] of gates.entries()) {
+      gate.resolve()
+      await page.waitForFunction((count) =>
+        document.querySelectorAll('.masonry-photo img[data-loaded]').length >= count,
+        (i + 1) * 2,
+      )
+      if (suffix !== '?late' || i < gates.length - 1)
+        assert.deepEqual(await positions(), beforeThumbnails)
+    }
+    await unresolved.first().waitFor({ state: 'detached' })
+    const final = await positions()
+    if (suffix) assert.notDeepEqual(final, initial)
+    for (const [i, [, , width, height]] of final.entries()) {
+      const [w, h] = sizes[i % sizes.length]
+      assert(Math.abs(width / height - w / h) < 0.01)
+    }
+    assert.deepEqual(await page.evaluate(() => window.batches), [24])
+    await page.unroute('**/thumb/*')
+  }
 })

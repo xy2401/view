@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { mediaKind, type ObservedKinds } from '../sources/fileQuery'
 import { listEntries, type Entry, type LocationRef, type Place } from '../sources'
 
@@ -22,11 +22,14 @@ export function useMediaFeed(
   observed: ObservedKinds,
   onUnauthorized: () => void,
 ) {
-  const [result, setResult] = useState<{ items: FeedItem[]; loading: boolean; skipped: number }>({
-    items: [],
+  const [result, setResult] = useState({
+    items: [] as FeedItem[],
     loading: true,
+    more: true,
     skipped: 0,
   })
+  const read = useRef<(all: boolean) => void>(() => {})
+  const readMore = useCallback((all = false) => read.current(all), [])
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
@@ -46,19 +49,22 @@ export function useMediaFeed(
         }
       }
     }
-    async function scan() {
-      collect(entries, root.name)
-      let offset = 0
-      let lastUpdate = -Infinity
-      while (!signal.aborted) {
-        // Fast local trees can finish hundreds of directories in a single frame.
-        const now = performance.now()
-        if (offset >= pending.length || now - lastUpdate >= 120) {
-          setResult({ items: items.slice(), loading: offset < pending.length, skipped })
-          lastUpdate = now
-        }
-        if (offset >= pending.length) return
-        const batch = pending.slice(offset, offset + 4)
+    collect(entries, root.name)
+    let offset = 0
+    let scanning = false
+    function publish() {
+      setResult({ items: items.slice(), loading: scanning, more: offset < pending.length, skipped })
+    }
+    publish()
+    // A normal request reads just one more folder. Explicit scans can fill
+    // the whole queue, but publish at most once per frame on fast disks.
+    read.current = async (all) => {
+      if (scanning || signal.aborted || offset >= pending.length) return
+      scanning = true
+      setResult((prev) => ({ ...prev, loading: true }))
+      const started = performance.now()
+      do {
+        const batch = pending.slice(offset, offset + (all ? 4 : 1))
         offset += batch.length
         const groups = await Promise.all(
           batch.map(async ({ location }) => {
@@ -82,10 +88,15 @@ export function useMediaFeed(
         )
         if (signal.aborted) return
         groups.forEach((group, i) => collect(group, batch[i].path))
-      }
+      } while (
+        offset < pending.length &&
+        performance.now() - started < 100 &&
+        (all || items.length === 0)
+      )
+      scanning = false
+      publish()
     }
-    void scan()
     return () => controller.abort()
   }, [place, root, entries, deep, observed, onUnauthorized])
-  return result
+  return { ...result, readMore }
 }

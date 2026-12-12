@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile, symlink } from 'node:fs/promises'
 import { openLibrary } from './library.mjs'
 import { fileResponse } from './protocols.mjs'
@@ -14,6 +15,40 @@ async function fixture(t) {
   await mkdir(album)
   return { dir, album, config, library: await openLibrary(config) }
 }
+
+test('explicit folder addresses accept quoted paths and file URLs and grant only the chosen directory', async (t) => {
+  const { album, dir, library } = await fixture(t)
+  const text = path.join(album, 'sample.txt')
+  await writeFile(text, 'example')
+  const folder = await library.openFolderAddress('  "' + album + '"  ')
+  assert.equal(folder.localPath, album)
+  assert.equal((await library.openFolderAddress(pathToFileURL(album).href)).url, folder.url)
+  assert.equal((await library.list(folder.url))[0].name, 'sample.txt')
+  assert.equal(library.thumbnailRoot(dir), null)
+  assert.deepEqual(library.shares(), [])
+  assert.deepEqual(library.state().favorites, [])
+  await assert.rejects(library.openFolderAddress('relative'), /完整/)
+  if (process.platform === 'win32') await assert.rejects(library.openFolderAddress('/'), /完整/)
+  await assert.rejects(library.openFolderAddress('https://example.com/'), /完整/)
+  await assert.rejects(library.openFolderAddress(text), /指向文件/)
+  await assert.rejects(library.openFolderAddress(path.join(dir, 'missing')), /找不到/)
+  await assert.rejects(library.openFolderAddress('file:///bad%zz'), /无效/)
+})
+
+test('a workspace can only be renewed from a granted directory and can be forgotten', async (t) => {
+  const { album, config, library } = await fixture(t)
+  const folder = await library.select(album)
+  await assert.rejects(library.rememberWorkspace('view-file://unknown/'))
+  await library.rememberWorkspace(folder.url)
+  const next = await openLibrary(config)
+  await assert.rejects(next.list(folder.url))
+  const renewed = await next.restoreWorkspace()
+  assert.equal(renewed.localPath, album)
+  assert.notEqual(renewed.url, folder.url)
+  assert.deepEqual(next.state().favorites, [])
+  await next.rememberWorkspace(null)
+  assert.equal(await (await openLibrary(config)).restoreWorkspace(), null)
+})
 
 test('nested bookmarks and shares persist independently, without persisting the temporary parent grant', async (t) => {
   const { dir, album, config, library } = await fixture(t)
@@ -80,11 +115,17 @@ test('file protocol streams selected bytes and restricts access to the opened ro
   assert.equal(file.name, name)
   assert.equal(file.size, 10)
   assert.ok(Number.isFinite(Date.parse(file.modified)))
-  const part = await fileResponse(new Request(file.url, { headers: { Range: 'bytes=2-5' } }), library)
+  const part = await fileResponse(
+    new Request(file.url, { headers: { Range: 'bytes=2-5' } }),
+    library,
+  )
   assert.equal(part.status, 206)
   assert.equal(part.headers.get('Content-Range'), 'bytes 2-5/10')
   assert.equal(await part.text(), '2345')
-  const invalid = await fileResponse(new Request(file.url, { headers: { Range: 'bytes=99-' } }), library)
+  const invalid = await fileResponse(
+    new Request(file.url, { headers: { Range: 'bytes=99-' } }),
+    library,
+  )
   assert.equal(invalid.status, 416)
   const unknown = await fileResponse(new Request('view-file://unknown/private.txt'), library)
   assert.equal(unknown.status, 404)
@@ -128,7 +169,8 @@ test('local thumbnail URLs preserve the originals and use the imported directory
   assert.equal(library.thumbnailRoot(picture), dir)
   assert.ok(!entries.find((item) => item.name === 'notes.txt').thumbnailUrl)
   assert.ok(
-    !(await library.list(parent.url)).find((item) => item.name === path.basename(album)).thumbnailUrl,
+    !(await library.list(parent.url)).find((item) => item.name === path.basename(album))
+      .thumbnailUrl,
   )
   assert.deepEqual((await library.openFile(picture)).file, image)
   await assert.rejects(readFile(config), { code: 'ENOENT' })
@@ -141,25 +183,17 @@ test('local thumbnail URLs preserve the originals and use the imported directory
   assert.equal(restored.shares()[0].path, album)
 })
 
-test('a later parent import promotes legacy nested cache ownership without granting parent access on restart', async (t) => {
+test('a later parent import promotes nested cache ownership without granting parent access on restart', async (t) => {
   const { dir, album, config } = await fixture(t)
   const photo = path.join(album, 'photo.jpg')
   await writeFile(photo, 'test')
-  // An earlier version stored only the directory itself and these two flags.
-  await mkdir(path.dirname(config))
-  await writeFile(
-    config,
-    JSON.stringify([
-      {
-        id: 'de659378-fa4b-49b7-8d02-a93585864686',
-        path: album,
-        favorite: true,
-        shared: false,
-      },
-    ]),
-  )
+  const original = await openLibrary(config)
+  const folder = await original.select(album)
+  await original.setFlag(folder.url, 'favorite', true)
   const retired = []
-  const library = await openLibrary(config, { onThumbnailRootRemoved: (root) => retired.push(root) })
+  const library = await openLibrary(config, {
+    onThumbnailRootRemoved: (root) => retired.push(root),
+  })
   const [favorite] = library.state().favorites
   assert.equal(library.thumbnailRoot(photo), album)
   const { file } = await library.openFile(photo)
@@ -178,4 +212,33 @@ test('a later parent import promotes legacy nested cache ownership without grant
   await assert.rejects(restored.resolveUrl(parent.url))
   assert.deepEqual(restored.state().favorites, restored.state().shares)
   assert.equal(restored.shares()[0].path, album)
+})
+
+test('the fast index and batched metadata agree with a full directory listing', async (t) => {
+  const { album, library } = await fixture(t)
+  const root = await library.select(album)
+  await mkdir(path.join(album, 'sub'))
+  await writeFile(path.join(album, '一 #2%.png'), 'sample')
+  await writeFile(path.join(album, 'note.txt'), 'note')
+  const index = await library.index(root.url)
+  assert.deepEqual(Object.fromEntries(index), { sub: 1, '一 #2%.png': 2, 'note.txt': 0 })
+  const list = await library.list(root.url)
+  const names = index.map(([name]) => name)
+  const details = await library.details(root.url, [...names, 'removed'])
+  assert.equal(details.pop(), null)
+  for (const [i, name] of names.entries()) {
+    const { directory, size, fileId, modified } = list.find((item) => item.name === name)
+    assert.deepEqual(details[i], { directory, size, fileId, modified })
+  }
+  for (const bad of [
+    ['..'],
+    ['../another'],
+    ['sub/file'],
+    ['bad\0name'],
+    [42],
+    Array(257).fill('note.txt'),
+  ]) {
+    await assert.rejects(library.details(root.url, bad))
+  }
+  await assert.rejects(library.index('view-file://unregistered/'))
 })

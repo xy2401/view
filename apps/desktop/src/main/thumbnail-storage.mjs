@@ -1,30 +1,59 @@
 import { hash } from 'node:crypto'
-import { readdirSync, rmSync, statSync } from 'node:fs'
+import { lstatSync, readdirSync, statSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 export const rootId = (root) => hash('sha256', root)
 
+// Only manage databases created by this application, even inside a custom directory.
+const applicationId = 0x56323430 // V240
+
+function isAlbum(db) {
+  return db.prepare('PRAGMA application_id').get().application_id === applicationId
+}
+
 export function initializeDatabase(db, root) {
-  // For new databases, return freed pages to the OS on commit. Avoid a full
-  // rewrite of existing albums on startup. Legacy files are compacted on trim.
-  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='thumbnails'").get()) {
-    db.exec('PRAGMA auto_vacuum=FULL')
-    db.exec(
-      'CREATE TABLE thumbnails (path TEXT PRIMARY KEY, stamp TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL, used INTEGER NOT NULL DEFAULT 0)',
-    )
-  } else if (
-    !db
-      .prepare('PRAGMA table_info(thumbnails)')
-      .all()
-      .some((c) => c.name === 'used')
-  ) {
-    db.exec('ALTER TABLE thumbnails ADD COLUMN used INTEGER NOT NULL DEFAULT 0')
+  if (isAlbum(db)) return
+  if (db.prepare('PRAGMA page_count').get().page_count) throw new Error('不是本应用的缩略图库。')
+  db.exec('PRAGMA auto_vacuum=FULL')
+  transaction(db, () => {
+    db.exec(`
+      PRAGMA application_id = ${applicationId};
+      CREATE TABLE thumbnails (
+        path TEXT PRIMARY KEY, stamp TEXT NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL,
+        used INTEGER NOT NULL, duration REAL
+      );
+      CREATE INDEX recently_used ON thumbnails(used);
+      CREATE TABLE dimensions (
+        path TEXT PRIMARY KEY, stamp TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL
+      );
+      CREATE TABLE album (name TEXT PRIMARY KEY);
+      CREATE TABLE covers (path TEXT PRIMARY KEY, stamp TEXT NOT NULL, summary TEXT NOT NULL);
+    `)
+    // Persist a display name only. Neither a filesystem grant nor a full path is needed.
+    db.prepare('INSERT INTO album(name) VALUES (?)').run(path.basename(root) || root)
+  })
+}
+
+export function storeDimensions(db, rows) {
+  const insert = db.prepare(`
+    INSERT INTO dimensions(path, stamp, width, height) VALUES (?, ?, ?, ?)
+    ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp, width=excluded.width, height=excluded.height
+    WHERE dimensions.stamp != excluded.stamp
+  `)
+  for (const { relative, stamp, width, height } of rows) insert.run(relative, stamp, width, height)
+}
+
+export function transaction(db, write) {
+  db.exec('BEGIN')
+  try {
+    write()
+    db.exec('COMMIT')
+    return true
+  } catch (error) {
+    db.exec('ROLLBACK')
+    throw error
   }
-  db.exec('CREATE INDEX IF NOT EXISTS recently_used ON thumbnails(used)')
-  db.exec('CREATE TABLE IF NOT EXISTS album (name TEXT PRIMARY KEY)')
-  // Persist a display name only. Neither a filesystem grant nor a full path is needed.
-  db.prepare('INSERT OR IGNORE INTO album(name) VALUES (?)').run(path.basename(root) || root)
 }
 
 function files(directory) {
@@ -33,7 +62,7 @@ function files(directory) {
       .filter((entry) => entry.isFile() && /^[0-9a-f]{64}\.sqlite$/.test(entry.name))
       .map((entry) => {
         const filename = path.join(directory, entry.name)
-        return { filename, id: entry.name.slice(0, 64), bytes: statSync(filename).size }
+        return { filename, id: entry.name.slice(0, 64) }
       })
   } catch (error) {
     if (error.code === 'ENOENT') return []
@@ -45,18 +74,10 @@ function inspect(file) {
   let db
   try {
     db = new DatabaseSync(file.filename, { readOnly: true })
-    const columns = db
-      .prepare('PRAGMA table_info(thumbnails)')
-      .all()
-      .map((c) => c.name)
-    if (!['path', 'stamp', 'mime', 'data'].every((name) => columns.includes(name))) return null
-    const legacy = !columns.includes('used')
+    if (!isAlbum(db)) return null
     const { count } = db.prepare('SELECT COUNT(*) AS count FROM thumbnails').get()
-    const oldest = legacy
-      ? 0
-      : (db.prepare('SELECT MIN(used) AS time FROM thumbnails').get().time ?? 0)
-    const name = !legacy && db.prepare('SELECT name FROM album LIMIT 1').get()?.name
-    return { ...file, count, name: name || '旧版缓存', oldest, legacy }
+    const { name } = db.prepare('SELECT name FROM album LIMIT 1').get()
+    return { ...file, count, name, bytes: statSync(file.filename).size }
   } catch {
     return null
   } finally {
@@ -68,50 +89,52 @@ export function cacheFiles(directory) {
   return files(directory).map(inspect).filter(Boolean)
 }
 
-// Use disk sizes (including SQLite overhead) instead of compressed payload sizes.
-// Check the oldest album entries first. Batch removal and leave some headroom so
-// reaching the limit does not cause a compaction on every generated thumbnail.
-export function trimCache(directory, limit, release) {
-  if (!limit) return Infinity
-  const entries = files(directory)
-  let total = entries.reduce((sum, file) => sum + file.bytes, 0)
-  if (total <= limit) return limit - total
-  const target = Math.floor(limit * 0.9)
-  const albums = entries.map(inspect).filter(Boolean)
-  total = albums.reduce((sum, file) => sum + file.bytes, 0)
-  if (total <= limit) return limit - total
-  while (total > target && albums.length) {
-    albums.sort((a, b) => a.oldest - b.oldest)
-    const file = albums.shift()
-    const { filename, bytes, id, count, legacy } = file
-    try {
-      if (!count || bytes <= total - target) {
-        release(id)
-        rmSync(filename, { force: true })
-        total -= bytes
-        continue
+// Each SQLite file has its own budget, including indexes, covers and dimensions.
+// FULL auto-vacuum releases pages after each batch. Keep 10% free to avoid
+// compacting again on every thumbnail written near the limit.
+function trimFile({ filename, id }, settings) {
+  const mb = settings.rootLimitsMB?.[id] ?? settings.cacheLimitMB
+  if (!mb) return
+  const limit = mb * 1024 ** 2
+  let db
+  try {
+    const file = lstatSync(filename)
+    if (!file.isFile() || file.size <= limit) return
+    db = new DatabaseSync(filename)
+    if (!isAlbum(db)) return
+    let bytes = file.size
+    const target = Math.floor(limit * 0.9)
+    // Only reclaim metadata if exhausting the thumbnail rows wasn't enough.
+    for (const table of ['thumbnails', 'covers', 'dimensions']) {
+      if (bytes <= target) break
+      let { count } = db.prepare('SELECT COUNT(*) AS count FROM ' + table).get()
+      if (!count) continue
+      const order = table === 'thumbnails' ? 'used, rowid' : 'rowid'
+      const remove = db.prepare(
+        `DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} ORDER BY ${order} LIMIT ?)`,
+      )
+      while (count && bytes > target) {
+        const batch = Math.max(1, Math.ceil((count * (bytes - target)) / bytes))
+        const { changes } = remove.run(batch)
+        if (!changes) break
+        count -= changes
+        bytes = statSync(filename).size
       }
-      const db = new DatabaseSync(filename)
-      try {
-        const compact = !db.prepare('PRAGMA auto_vacuum').get().auto_vacuum
-        const batch = Math.max(1, Math.ceil((count * (total - target)) / bytes))
-        const order = legacy ? 'rowid' : 'used'
-        db.prepare(
-          'DELETE FROM thumbnails WHERE rowid IN (SELECT rowid FROM thumbnails ORDER BY ' +
-            order +
-            ' LIMIT ?)',
-        ).run(batch)
-        if (compact) db.exec('PRAGMA auto_vacuum=FULL; VACUUM')
-      } finally {
-        db.close()
-      }
-      const remaining = statSync(filename).size
-      total -= bytes - remaining
-      const next = inspect({ ...file, bytes: remaining })
-      if (next && next.count < count) albums.push(next)
-    } catch {
-      // A read-only or temporarily locked album can be retried on the next pass.
     }
+  } catch {
+    // A missing, read-only or temporarily locked file can't block the other albums.
+  } finally {
+    db?.close()
   }
-  return Math.max(0, limit - total)
+}
+
+// Only startup and a settings change inspect inactive albums. A write checks
+// the one file it changed, regardless of how many other albums exist.
+export function trimCache(directory, settings, root) {
+  if (root !== undefined) {
+    const id = rootId(root)
+    trimFile({ id, filename: path.join(directory, id + '.sqlite') }, settings)
+    return
+  }
+  for (const file of files(directory)) trimFile(file, settings)
 }

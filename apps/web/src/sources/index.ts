@@ -1,3 +1,5 @@
+import { listSite } from './sites'
+import { listBrowser } from './browserFiles'
 import { davProperties, normalizeRemoteUrl, parseAutoindex, parseWebdav } from './remote'
 import { davFetch, davFileUrl, hasDavSession } from './davSession'
 import type { Entry, Place } from './types'
@@ -5,6 +7,10 @@ import { compareEntries, initialQuery } from './fileQuery'
 
 export type { DesktopState, Entry, LocationRef, Place } from './types'
 export { normalizeRemoteUrl } from './remote'
+
+export function networkPlace(place?: Place) {
+  return place?.kind !== 'local' || /^(?:\\\\|\/\/)/.test(place.localPath ?? '')
+}
 
 export class SourceError extends Error {
   constructor(
@@ -15,7 +21,7 @@ export class SourceError extends Error {
   }
 }
 
-const byName = compareEntries(initialQuery)
+const defaultOrder = compareEntries(initialQuery)
 
 function insidePlace(place: Place, url: string): URL {
   const root = new URL(normalizeRemoteUrl(place.url))
@@ -26,9 +32,16 @@ function insidePlace(place: Place, url: string): URL {
   return requested
 }
 
-export async function listEntries(place: Place, url: string, signal?: AbortSignal): Promise<Entry[]> {
+export async function listEntries(
+  place: Place,
+  url: string,
+  signal?: AbortSignal,
+  onAccepted?: () => void,
+): Promise<Entry[]> {
   let entries: Entry[]
-  if (place.kind === 'local') {
+  if (place.kind === 'browser' || place.kind === 'offline') entries = listBrowser(place, url)
+  else if (place.kind === 'site') entries = await listSite(place, url, signal)
+  else if (place.kind === 'local') {
     if (!window.viewDesktop) throw new Error('请在桌面应用中打开本地目录。')
     entries = await window.viewDesktop.list(url)
   } else {
@@ -47,16 +60,20 @@ export async function listEntries(place: Place, url: string, signal?: AbortSigna
     if (!response.ok) {
       void response.body?.cancel().catch(() => {})
       if (isDav && response.status === 401) throw new SourceError('WebDAV 需要身份验证。', 401)
-      if (isDav && response.status === 403) throw new SourceError('WebDAV 拒绝访问此目录，请检查账户权限。', 403)
+      if (isDav && response.status === 403)
+        throw new SourceError('WebDAV 拒绝访问此目录，请检查账户权限。', 403)
       throw new SourceError(`读取目录失败（HTTP ${response.status}）。`, response.status)
     }
     const base = insidePlace(place, response.url || requested.href)
+    onAccepted?.()
     const content = await response.text()
     entries = isDav
       ? parseWebdav(content, base, authenticated).map((entry) =>
-          entry.directory ? entry : { ...entry, sourceUrl: entry.url, url: davFileUrl(place.url, entry.url) },
+          entry.directory
+            ? entry
+            : { ...entry, sourceUrl: entry.url, url: davFileUrl(place.url, entry.url) },
         )
       : parseAutoindex(content, base, place.kind === 'hosted')
   }
-  return entries.sort(byName)
+  return entries.sort(defaultOrder)
 }

@@ -1,56 +1,143 @@
-import { useState, type CSSProperties, type ReactNode } from 'react'
+import {
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from 'react'
 import type { TreeRow } from './useTree'
+import { knownRatio, loadRatios, rememberRatio } from '../sources/imageDimensions'
+import { packPhotos } from './packPhotos'
 
-// Work in small, independent groups so loading a thumbnail far down the page
-// cannot reshuffle earlier photos. Unknown dimensions start square and are kept
-// after the lazy loader releases the image.
+// Show the first layout promptly. Only unresolved slots may change later,
+// and the thumbnails currently being fetched should settle as a batch.
 export function MasonryBlock({
   rows,
   columns,
   ratios,
+  nearby,
+  priority,
+  waitForPrevious,
+  onReady,
   render,
 }: {
   rows: TreeRow[]
   columns: number
-  ratios: Map<string, number>
+  ratios?: number[]
+  nearby: ReadonlyMap<string, unknown>
+  priority: number
+  waitForPrevious: boolean
+  onReady: (ratios: number[]) => void
   render: (
     row: TreeRow,
     style: CSSProperties,
     onRatio: (heightOverWidth: number) => void,
+    fallback: boolean,
   ) => ReactNode
 }) {
-  const [, redraw] = useState(0)
-  const heights = Array<number>(Math.min(columns, rows.length)).fill(0)
-  const tiles = rows.map((row) => {
-    const column = heights.indexOf(Math.min(...heights))
-    const height = ratios.get(row.entry.url) ?? 1
-    const top = heights[column]
-    heights[column] += height
-    return { row, column, top, height }
+  const failed = useRef(new WeakSet<TreeRow>())
+  const loading = useRef(true)
+  const correction = useRef<number | undefined>(undefined)
+  const pending = !ratios
+  const active = priority >= 0 && (pending || ratios.includes(0))
+  function finish(force = false) {
+    if (!active) return
+    const values = rows.map(({ entry }, i) => ratios?.[i] || knownRatio(entry) || 0)
+    if (ratios && !values.some((value, i) => value && !ratios[i])) return
+    const waiting = values.some(
+      (value, i) =>
+        !value && !failed.current.has(rows[i]) && (pending || nearby.has(rows[i].entry.url)),
+    )
+    clearTimeout(correction.current)
+    if (force || !waiting) onReady(values)
+    else if (ratios) {
+      // An unresponsive image must not hold the other decoded sizes indefinitely.
+      correction.current = window.setTimeout(() => settle(true), 700)
+    }
+  }
+  const settle = useEffectEvent(finish)
+  const getPriority = useEffectEvent(() => priority)
+  const probeMissing = useEffectEvent(async (signal: AbortSignal) => {
+    const missing = rows.filter((row, i) => !ratios?.[i] && !failed.current.has(row))
+    if (missing.length) await loadRatios(missing.map((row) => row.entry), signal, priority)
   })
+  useLayoutEffect(() => {
+    if (!active) return
+    const controller = new AbortController()
+    const { signal } = controller
+    loading.current = true
+    // Give the viewport a head start, then the next screen in the direction
+    // of travel. A slow device or one broken file must not hide a whole wall.
+    const start = () => {
+      if (signal.aborted) return
+      void probeMissing(signal).finally(() => {
+        if (signal.aborted) return
+        loading.current = false
+        settle()
+      })
+    }
+    const wait = getPriority() * 45
+    const timer = wait ? window.setTimeout(start, wait) : undefined
+    if (!wait) queueMicrotask(start)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+      loading.current = false
+    }
+  }, [rows, active])
 
-  // Pack into the shortest column, then scale each whole column to the same
-  // height. Its width is the reciprocal of its stack height at unit width.
-  // This closes the bottom edge without cropping images or adding spacers.
-  const edges = [0]
-  for (const height of heights) edges.push(edges[edges.length - 1] + 1 / height)
-  const width = edges[edges.length - 1]
+  // Revealing placeholders must not abort a slow metadata request. After that
+  // first paint, off-screen tiles that were never requested cannot block a fit.
+  useLayoutEffect(() => {
+    if (!active || !pending) return
+    const deadline = window.setTimeout(() => settle(true), 300)
+    return () => clearTimeout(deadline)
+  }, [rows, active, pending])
+  useLayoutEffect(() => {
+    if (!active || pending) return
+    settle()
+    return () => clearTimeout(correction.current)
+  }, [rows, active, pending, nearby])
+
+  // Small tiles can fit several groups on screen. Resolve them concurrently
+  // but only reveal new ones once the top edge above them has settled.
+  const [shown, setShown] = useState<TreeRow[]>()
+  const hidden = pending || (waitForPrevious && shown !== rows)
+  useLayoutEffect(() => {
+    if (!hidden) setShown(rows)
+  }, [hidden, rows])
+
+  const count = Math.min(columns, rows.length)
+  const { tiles, heights, edges, width } = useMemo(
+    () => packPhotos(ratios ?? Array(rows.length).fill(1), count),
+    [ratios, rows.length, count],
+  )
   return (
-    <div className="masonry-block" style={{ aspectRatio: width }}>
-      {tiles.map(({ row, column, top, height }) => {
+    <div
+      className="masonry-block"
+      data-pending={hidden || undefined}
+      style={{ aspectRatio: pending ? (count * count) / rows.length : width }}
+    >
+      {tiles.map(({ column, top, height }, i) => {
+        const row = rows[i]
         const style = {
           left: (100 * edges[column]) / width + '%',
           right: 100 * (1 - edges[column + 1] / width) + '%',
           top: (100 * top) / heights[column] + '%',
           bottom: 100 * (1 - (top + height) / heights[column]) + '%',
         }
-        return render(row, style, (ratio) => {
-          const url = row.entry.url
-          if (ratios.get(url) !== ratio) {
-            ratios.set(url, ratio)
-            redraw((n) => n + 1)
-          }
-        })
+        return render(
+          row,
+          style,
+          (ratio) => {
+            if (ratio) rememberRatio(row.entry, ratio)
+            else failed.current.add(row)
+            if (ratios ? !ratios[i] : !loading.current) finish()
+          },
+          ratios?.[i] === 0,
+        )
       })}
     </div>
   )

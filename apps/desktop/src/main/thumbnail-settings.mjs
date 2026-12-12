@@ -3,8 +3,7 @@ import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 export const thumbnailPolicy = {
-  defaults: { format: 'avif', size: 320, quality: 78 },
-  defaultCacheLimitMB: 2048,
+  defaults: { format: 'avif', size: 320, quality: 78, cacheLimitMB: 2048 },
   cacheLimitsMB: [256, 512, 1024, 2048, 5120, 10240, 0],
   minSize: 64,
   maxSize: 2048,
@@ -13,8 +12,7 @@ export const thumbnailPolicy = {
 }
 
 function validate(value) {
-  // Older settings only recorded dimensions and quality.
-  const { format = thumbnailPolicy.defaults.format, size, quality } = value ?? {}
+  const { format, size, quality, cacheLimitMB, rootLimitsMB } = value ?? {}
   if (format !== 'avif' && format !== 'webp') throw new Error('缩略图格式只支持 AVIF 和 WebP。')
   const { minSize, maxSize, minQuality, maxQuality } = thumbnailPolicy
   if (
@@ -26,10 +24,21 @@ function validate(value) {
     quality > maxQuality
   )
     throw new Error('缩略图分辨率或质量超出范围。')
-  const { cacheLimitMB } = value
-  if (cacheLimitMB === undefined) return { format, size, quality }
   if (!thumbnailPolicy.cacheLimitsMB.includes(cacheLimitMB)) throw new Error('缩略图缓存上限无效。')
-  return { format, size, quality, cacheLimitMB }
+  const settings = { format, size, quality, cacheLimitMB }
+  if (rootLimitsMB !== undefined) {
+    if (
+      !rootLimitsMB ||
+      typeof rootLimitsMB !== 'object' ||
+      Array.isArray(rootLimitsMB) ||
+      Object.entries(rootLimitsMB).some(
+        ([id, mb]) => !/^[0-9a-f]{64}$/.test(id) || !thumbnailPolicy.cacheLimitsMB.includes(mb),
+      )
+    )
+      throw new Error('单个缓存文件的容量上限无效。')
+    if (Object.keys(rootLimitsMB).length) settings.rootLimitsMB = { ...rootLimitsMB }
+  }
+  return settings
 }
 
 export async function loadThumbnailSettings(filename) {

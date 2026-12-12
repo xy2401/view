@@ -69,7 +69,11 @@ function setMetadata(entry: Entry, size?: string | null, modified?: string | nul
   }
 }
 
-export function hostedThumbnail(href: string | undefined, file: URL, base: URL): string | undefined {
+export function hostedThumbnail(
+  href: string | undefined,
+  file: URL,
+  base: URL,
+): string | undefined {
   if (!href || file.search || file.pathname.endsWith('/')) return
   const expected = new URL(file)
   expected.search = 'thumbnail=1'
@@ -86,6 +90,8 @@ export function parseAutoindex(html: string, base: URL, hosted = false): Entry[]
   template.innerHTML = html
   const page = template.content
   const isViewListing = !!page.querySelector('meta[name="view-directory-index"][content="1"]')
+  const hasDimensionsApi =
+    hosted && !!page.querySelector('meta[name="view-image-dimensions"][content="1"]')
   const hasIndexTitle = Array.from(page.querySelectorAll('title, h1')).some((heading) =>
     /^(?:index of|directory listing (?:of|for))(?:\s|$)/i.test(heading.textContent?.trim() ?? ''),
   )
@@ -103,6 +109,7 @@ export function parseAutoindex(html: string, base: URL, hosted = false): Entry[]
     if (isViewListing) {
       setMetadata(entry, anchor.dataset.size, anchor.dataset.modified)
       if (hosted) entry.thumbnailUrl = hostedThumbnail(anchor.dataset.thumbnail, url, base)
+      if (entry.thumbnailUrl && hasDimensionsApi) entry.hasDimensionsApi = true
     }
     entries.set(entry.url, entry)
   }

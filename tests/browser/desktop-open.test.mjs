@@ -31,9 +31,16 @@ test('a native file opens independently of its delayed or unreadable parent dire
       takeOpenTarget: async () => initial.shift() ?? null,
       onOpenTarget: () => () => {},
       openFile: async () => ({ folder, file }),
-      openFolder: async (path) => {
-        window.pickerPath = path
+      openFolder: async () => {
+        window.pickerOpened = true
         return null
+      },
+      openFolderAddress: async (path) => {
+        window.submittedPath = path
+        if (path === 'd:/documents/June #1') {
+          return { name: 'June #1', url: 'view-file://test/June%20%231/', localPath: path }
+        }
+        return { name: 'Documents-old', url: 'view-file://another/', localPath: path }
       },
       list: (url) =>
         new Promise((resolve, reject) => {
@@ -71,7 +78,7 @@ test('a native file opens independently of its delayed or unreadable parent dire
   assert(await contents.isVisible())
   await page.getByRole('heading', { name: '无法读取目录' }).waitFor()
 
-  // Only a directory inside the open root can bypass the native picker.
+  // Reuse the open root, but resolve an unrelated path directly on the desktop.
   const address = page.getByLabel('地址栏')
   assert.equal(await address.inputValue(), 'D:\\Documents')
   await address.fill('d:/documents/June #1')
@@ -81,6 +88,11 @@ test('a native file opens independently of its delayed or unreadable parent dire
   await page.evaluate(() => window.finishListing(true))
   await address.fill('D:\\Documents-old')
   await address.press('Enter')
-  await page.waitForFunction(() => window.pickerPath === 'D:\\Documents-old')
-  assert.equal(await page.evaluate(() => window.listedUrl), 'view-file://test/June%20%231/')
+  await page.waitForFunction(() => window.listedUrl === 'view-file://another/')
+  assert.equal(await page.evaluate(() => window.submittedPath), 'D:\\Documents-old')
+  assert.equal(await address.inputValue(), 'D:\\Documents-old')
+  assert.equal(await page.evaluate(() => window.pickerOpened), undefined)
+  await page.evaluate(() => window.finishListing(true))
+  await page.getByRole('button', { name: '打开文件夹', exact: true }).click()
+  assert(await page.evaluate(() => window.pickerOpened))
 })

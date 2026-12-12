@@ -1,4 +1,4 @@
-// Subrequests belong to their initiating page's worker scope. Only virtual file URLs are intercepted.
+// Session-only DAV requests never enter the optional static application cache.
 const fileBase = new URL('__view_dav__/', self.registration.scope).href
 self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()))
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()))
@@ -146,5 +146,16 @@ self.addEventListener('fetch', (event) => {
   if (event.request.url.startsWith(fileBase)) {
     const handle = event.request.url.slice(fileBase.length)
     event.respondWith(serve(event, handle).catch(() => failure(502)))
+    return
   }
+  const url = event.request.url
+  const root = self.registration.scope
+  if (event.request.method !== 'GET' || !url.startsWith(root)) return
+  const name = url.slice(root.length) || 'index.html'
+  const model = /^models\/standard_v3_3\/(config\.min\.json|model\.json|group1-shard1of1\.bin)$/.test(name)
+  if (name !== 'index.html' && name !== 'view-runtime.json' && !/^assets\/[\w.\-]+$/.test(name) && !model) return
+  event.respondWith(fetch(event.request).catch(async () => {
+    const cached = await caches.match(root + name, { cacheName: 'view-app:' + root })
+    return cached || Response.error()
+  }))
 })

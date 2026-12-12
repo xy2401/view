@@ -1,17 +1,36 @@
 import { constants, mkdirSync, rmSync } from 'node:fs'
-import { open, realpath } from 'node:fs/promises'
+import { open, realpath, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { thumbnailPolicy } from './thumbnail-settings.mjs'
-import { cacheFiles, initializeDatabase, rootId, trimCache } from './thumbnail-storage.mjs'
+import { isVideo, supportsThumbnail } from '../sharing/thumbnail-types.mjs'
+import {
+  cacheFiles,
+  initializeDatabase,
+  rootId,
+  trimCache,
+  storeDimensions,
+  transaction,
+} from './thumbnail-storage.mjs'
 
-// The historical v1 stamps always mean WebP. Reuse them only for that encoder.
-function profileFor({ format = thumbnailPolicy.defaults.format, size, quality }) {
-  if (format === 'webp') return size === 320 && quality === 78 ? 'v1' : 'v1-' + size + '-' + quality
-  return 'v1-' + format + '-' + size + '-' + quality
+function profileFor({ format, size, quality }) {
+  return [format, size, quality].join('-')
 }
-const maxDecoders = 2
+
 const maxOpenDatabases = 8
+
+function thumbnailData({ data, mime, duration }) {
+  return { data: Buffer.from(data), mime, ...(duration > 0 ? { duration } : {}) }
+}
+
+function validSize(value) {
+  return (
+    Number.isSafeInteger(value?.width) &&
+    Number.isSafeInteger(value.height) &&
+    value.width > 0 &&
+    value.height > 0
+  )
+}
 
 function validImage(value) {
   return (
@@ -39,6 +58,8 @@ async function stampOf(filename) {
 export function createThumbnailCache({
   directory,
   generate,
+  probe = async (filename) =>
+    (await import('./render-thumbnail.mjs')).readImageDimensions(filename),
   getSettings = () => thumbnailPolicy.defaults,
 }) {
   const databases = new Map()
@@ -47,8 +68,8 @@ export function createThumbnailCache({
   const waiting = new Set()
   const stats = { hits: 0, misses: 0, writes: 0, writeMs: 0 }
   const versions = new Map()
-  let space = 0
   let active = 0
+  let maxDecoders = 2
   let closed = false
 
   function releaseDatabase(root) {
@@ -60,15 +81,8 @@ export function createThumbnailCache({
     return path.join(directory, rootId(root) + '.sqlite')
   }
 
-  function releaseId(id) {
-    for (const root of databases.keys()) {
-      if (rootId(root) === id) releaseDatabase(root)
-    }
-  }
-
-  function enforceLimit() {
-    const mb = getSettings().cacheLimitMB ?? thumbnailPolicy.defaultCacheLimitMB
-    space = trimCache(directory, mb * 1024 ** 2, releaseId)
+  function enforceLimit(root) {
+    trimCache(directory, getSettings(), root)
   }
 
   function cancelRoot(root) {
@@ -95,7 +109,6 @@ export function createThumbnailCache({
           db = new DatabaseSync(filename)
           databases.set(root, db)
           initializeDatabase(db, root)
-          space -= 32768
         }
         databases.set(root, db)
         return action(db)
@@ -113,40 +126,109 @@ export function createThumbnailCache({
     }
   }
 
+  async function checkedSource(root, filename, signal) {
+    if (closed || retired.has(root) || signal?.aborted) return null
+    if (!path.isAbsolute(root) || !path.isAbsolute(filename)) return null
+    const relative = path.relative(root, filename)
+    if (
+      !relative ||
+      relative === '..' ||
+      relative.startsWith('..' + path.sep) ||
+      path.isAbsolute(relative)
+    )
+      return null
+    let sourceStamp
+    if (!versions.has(root)) versions.set(root, 0)
+    const version = versions.get(root)
+    try {
+      sourceStamp = await stampOf(filename)
+    } catch {
+      return null
+    }
+    if (
+      !sourceStamp ||
+      closed ||
+      retired.has(root) ||
+      version !== versions.get(root) ||
+      signal?.aborted
+    )
+      return null
+    return { relative, sourceStamp }
+  }
+
+  // Header reads share one limit across desktop windows and LAN clients. They
+  // don't have to wait behind the much slower thumbnail encoder queue.
+  const readers = []
+  let reading = 0
+  async function readSize(root, filename, fresh, writes) {
+    if (reading >= 6) await new Promise((resolve) => readers.push(resolve))
+    else reading++
+    try {
+      if (!fresh() || !filename || !supportsThumbnail(filename)) return null
+      const source = await checkedSource(root, filename)
+      if (!source || !fresh()) return null
+      const { relative, sourceStamp: stamp } = source
+      const cached = withDatabase(root, (db) =>
+        db
+          .prepare('SELECT width, height FROM dimensions WHERE path = ? AND stamp = ?')
+          .get(relative, stamp),
+      )
+      if (validSize(cached)) return { width: cached.width, height: cached.height }
+      if (isVideo(filename)) return null
+      const size = await probe(filename)
+      if (!validSize(size) || !fresh() || (await stampOf(filename)) !== stamp) return null
+      writes.push({ relative, stamp, ...size })
+      return size
+    } catch {
+      return null
+    } finally {
+      if (readers.length) readers.shift()()
+      else reading--
+    }
+  }
+
   async function render(job) {
     const thumb = await generate(job.filename, job.settings)
     if (closed || !job.clients.size || !validImage(thumb)) return null
     if ((await stampOf(job.filename)) !== job.sourceStamp || closed || !job.clients.size)
       return null
     // A slow request from before a settings change must not overwrite the new image.
-    if (profileFor(getSettings()) !== profileFor(job.settings)) return thumb
+    if (job.preview || profileFor(getSettings()) !== profileFor(job.settings)) return thumb
     const start = performance.now()
     const result = withDatabase(job.root, (db) =>
-      db
-        .prepare(
-          'INSERT OR REPLACE INTO thumbnails(path, stamp, mime, data, used) VALUES (?, ?, ?, ?, ?)',
-        )
-        .run(job.relative, job.stamp, thumb.mime, thumb.data, Date.now()),
+      transaction(db, () => {
+        if (validSize(thumb))
+          storeDimensions(db, [
+            {
+              relative: job.relative,
+              stamp: job.sourceStamp,
+              width: thumb.width,
+              height: thumb.height,
+            },
+          ])
+        db.prepare(
+          'INSERT OR REPLACE INTO thumbnails(path, stamp, mime, data, used, duration) VALUES (?, ?, ?, ?, ?, ?)',
+        ).run(job.relative, job.stamp, thumb.mime, thumb.data, Date.now(), thumb.duration ?? null)
+      }),
     )
     if (result) {
+      job.stored = true
       stats.writes++
       stats.writeMs += performance.now() - start
-      // Reserve room for SQLite pages. Recount actual bytes only near the limit.
-      space -= thumb.data.length + 8192
-      if (space <= 0) {
-        try {
-          enforceLimit()
-        } catch {
-          /* A failed cleanup must not hide the image. */
-        }
-      }
+      enforceLimit(job.root)
     }
-    return { data: Buffer.from(thumb.data), mime: thumb.mime }
+    return thumbnailData(thumb)
   }
 
   function pump() {
     while (!closed && active < maxDecoders && waiting.size) {
-      const job = waiting.values().next().value
+      let job = waiting.values().next().value
+      for (const candidate of waiting) {
+        if (candidate.priority < job.priority) job = candidate
+        if (!job.priority) break
+      }
+      // Leave capacity for foreground decodes while warming a folder.
+      if (job.priority === 3 && active >= Math.max(1, maxDecoders - 1)) break
       waiting.delete(job)
       active++
       void render(job)
@@ -162,6 +244,10 @@ export function createThumbnailCache({
 
   return {
     enforceLimit,
+    setWorkers(count) {
+      maxDecoders = [1, 2, 3, 4].includes(count) ? count : 2
+      pump()
+    },
     info() {
       const roots = cacheFiles(directory).map(({ id, name, count, bytes }) => ({
         id,
@@ -187,55 +273,134 @@ export function createThumbnailCache({
         if (id === undefined || rootId(root) === id) cancelRoot(root)
       }
       for (const file of files) rmSync(file.filename, { force: true })
-      space = 0
     },
-    async get(root, filename, signal) {
+    // A cover references existing thumbnail rows. Only the ordered choices
+    // and counts need their own row, invalidated by a directory change.
+    async cover(root, dir, signal, readDirectory = () => readdir(dir, { withFileTypes: true })) {
       if (closed || retired.has(root) || signal?.aborted) return null
-      if (!path.isAbsolute(root) || !path.isAbsolute(filename)) return null
-      const relative = path.relative(root, filename)
-      if (
-        !relative ||
-        relative === '..' ||
-        relative.startsWith('..' + path.sep) ||
-        path.isAbsolute(relative)
-      )
+      const relative = path.relative(root, dir)
+      if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
         return null
-      let sourceStamp
       if (!versions.has(root)) versions.set(root, 0)
       const version = versions.get(root)
-      try {
-        sourceStamp = await stampOf(filename)
-      } catch {
-        return null
+      const fresh = () => !closed && !signal?.aborted && version === versions.get(root)
+      async function stamp() {
+        if ((await realpath(dir)) !== dir) return null
+        const info = await stat(dir, { bigint: true })
+        if (!info.isDirectory()) return null
+        return [info.dev, info.ino, info.mtimeNs, info.ctimeNs].join(':')
       }
-      if (
-        !sourceStamp ||
-        closed ||
-        retired.has(root) ||
-        version !== versions.get(root) ||
-        signal?.aborted
+      const before = await stamp()
+      if (!before || !fresh()) return null
+      const cached = withDatabase(root, (db) =>
+        db.prepare('SELECT summary FROM covers WHERE path=? AND stamp=?').get(relative, before),
       )
-        return null
-      const settings = getSettings()
-      const stamp = profileFor(settings) + ':' + sourceStamp
+      if (cached) {
+        try {
+          const value = JSON.parse(cached.summary)
+          if (
+            Array.isArray(value.names) &&
+            value.names.every(
+              (name) =>
+                typeof name === 'string' && path.basename(name) === name && supportsThumbnail(name),
+            )
+          )
+            return value
+        } catch {
+          /* regenerate a broken row */
+        }
+      }
+      const files = await readDirectory()
+      if (!fresh()) return null
+      const photos = [],
+        clips = []
+      for (const file of files) {
+        if (!file.isFile() || !supportsThumbnail(file.name)) continue
+        if (isVideo(file.name)) clips.push(file.name)
+        else photos.push(file.name)
+      }
+      const names = photos.length ? photos : clips
+      const order = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+      const value = {
+        images: photos.length,
+        videos: clips.length,
+        names: names.sort(order.compare).slice(0, 4),
+      }
+      if ((await stamp()) !== before || !fresh()) return null
+      if (
+        withDatabase(root, (db) =>
+          db
+            .prepare('INSERT OR REPLACE INTO covers(path,stamp,summary) VALUES (?,?,?)')
+            .run(relative, before, JSON.stringify(value)),
+        )
+      )
+        enforceLimit(root)
+      return value
+    },
+    async dimensions(root, filenames, signal) {
+      if (!versions.has(root)) versions.set(root, 0)
+      const version = versions.get(root)
+      const fresh = () =>
+        !closed && !retired.has(root) && !signal?.aborted && versions.get(root) === version
+      const writes = []
+      const result = await Promise.all(
+        filenames.map((filename) => readSize(root, filename, fresh, writes)),
+      )
+      if (!fresh()) return filenames.map(() => null)
+      // A single commit per group, independent of size, quality and encoder.
+      if (
+        writes.length &&
+        withDatabase(root, (db) => transaction(db, () => storeDimensions(db, writes)))
+      ) {
+        enforceLimit(root)
+      }
+      return result
+    },
+    async get(root, filename, signal, { preview = 0, priority = 1, warm = false } = {}) {
+      const source = await checkedSource(root, filename, signal)
+      if (!source) return null
+      const { relative, sourceStamp } = source
+      const settings = preview ? { size: preview, format: 'webp', quality: 87 } : getSettings()
+      const kind = preview ? 'preview' : isVideo(filename) ? 'video' : 'image'
+      const stamp = [kind, profileFor(settings), sourceStamp].join(':')
       const key = JSON.stringify([root, relative, stamp])
       let job = pending.get(key)
+      if (job) job.priority = Math.min(priority, job.priority)
       if (!job) {
-        const hit = withDatabase(root, (db) => {
-          const row = db
-            .prepare('SELECT mime, data, used FROM thumbnails WHERE path = ? AND stamp = ?')
-            .get(relative, stamp)
-          // Avoid rewriting a catalog on every revisit while scrolling.
-          if (row && Date.now() - row.used >= 60_000)
-            db.prepare('UPDATE thumbnails SET used = ? WHERE path = ?').run(Date.now(), relative)
-          return row
-        })
+        const hit =
+          !preview &&
+          withDatabase(root, (db) => {
+            // A folder build only checks validity. Skip the blob read and preserve LRU order.
+            if (warm)
+              return db.prepare(
+                'SELECT 1 FROM thumbnails WHERE path = ? AND stamp = ? AND length(data) > 0',
+              ).get(relative, stamp)
+            const row = db
+              .prepare('SELECT mime, data, used, duration FROM thumbnails WHERE path = ? AND stamp = ?')
+              .get(relative, stamp)
+            // Avoid rewriting a catalog on every revisit while scrolling.
+            if (row && Date.now() - row.used >= 60_000)
+              db.prepare('UPDATE thumbnails SET used = ? WHERE path = ?').run(Date.now(), relative)
+            return row
+          })
+        if (warm && hit) return 'skipped'
         if (validImage(hit)) {
           stats.hits++
-          return { data: Buffer.from(hit.data), mime: hit.mime }
+          return thumbnailData(hit)
         }
-        stats.misses++
-        job = { key, root, filename, relative, stamp, sourceStamp, settings, clients: new Set() }
+        if (!preview && !warm) stats.misses++
+        job = {
+          key,
+          root,
+          filename,
+          relative,
+          stamp,
+          sourceStamp,
+          settings,
+          preview,
+          priority,
+          clients: new Set(),
+        }
         pending.set(key, job)
         waiting.add(job)
       }
@@ -243,7 +408,8 @@ export function createThumbnailCache({
         const finish = (value) => {
           signal?.removeEventListener('abort', cancel)
           job.clients.delete(finish)
-          resolve(value)
+          // A foreground viewer can still display an image after a failed disk write.
+          resolve(warm ? (value && job.stored ? 'generated' : null) : value)
         }
         const cancel = () => {
           finish(null)

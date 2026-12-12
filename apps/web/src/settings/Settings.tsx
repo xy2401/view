@@ -1,8 +1,22 @@
-import { useState, type ReactNode } from 'react'
+import { useState, useSyncExternalStore, type ReactNode } from 'react'
+import { automaticMemory, clearPhotoMemory, photoStats } from '../viewers/photoCache'
+import {
+  photoKeys,
+  browsingDefaults,
+  commandNames,
+  commands,
+  defaultKeys,
+  type Browsing,
+} from './browsing'
+import type { Preparation } from '../browser/usePreparation'
 import {
   Check,
   Clapperboard,
   FileSliders,
+  FolderOpen,
+  HardDrive,
+  Gauge,
+  Keyboard,
   Image,
   PanelsTopLeft,
   RotateCcw,
@@ -10,10 +24,12 @@ import {
   Settings2,
   X,
 } from 'lucide-react'
+import { BarPositionSelect } from './BarPositionSelect'
 import { Modal } from '../locations/Modal'
-import { CacheManager } from './CacheManager'
+import { CacheLimitOptions, CacheManager } from './CacheManager'
+import type { CacheBuild } from './useThumbnailBuild'
 import { defaults, type Preferences } from '../browser/Panes'
-import type { DesktopState, ThumbnailSettings } from '../sources/types'
+import type { DesktopState, LocationRef, ThumbnailSettings } from '../sources/types'
 import {
   fileTypes,
   slideshowIntervals,
@@ -25,9 +41,12 @@ import './settings.css'
 
 const sections = [
   { id: 'thumbnails', title: '缩略图', icon: Image },
+  { id: 'directory', title: '应用目录', icon: HardDrive },
   { id: 'layout', title: '布局与浏览', icon: PanelsTopLeft },
   { id: 'preview', title: '默认预览', icon: FileSliders },
   { id: 'media', title: '媒体流与字幕', icon: Clapperboard },
+  { id: 'performance', title: '浏览性能', icon: Gauge },
+  { id: 'shortcuts', title: '看图快捷键', icon: Keyboard },
 ] as const
 type Section = (typeof sections)[number]['id']
 type Row = { name: string; hint?: string; control?: ReactNode; wide?: boolean }
@@ -93,18 +112,27 @@ function Range({
 }
 
 export function Settings({
+  preparation,
+  cacheBuild,
+  currentFolder,
   preferences,
   desktop,
   hosted,
   onSave,
   onClose,
 }: {
+  preparation: Preparation
+  cacheBuild: CacheBuild
+  currentFolder?: LocationRef
   preferences: Preferences
   desktop: DesktopState | null
   hosted: boolean
-  onSave: (prefs: Preferences, thumbnails?: ThumbnailSettings) => Promise<void>
+  onSave: (prefs: Preferences, thumbnails?: ThumbnailSettings, directory?: string) => Promise<void>
   onClose: () => void
 }) {
+  const storage = desktop?.appDirectory
+  const categories = sections.filter(({ id }) => id !== 'directory' || storage)
+  const [directory, setDirectory] = useState(storage?.next)
   const [section, setSection] = useState<Section>('thumbnails')
   const [search, setSearch] = useState('')
   const [draft, setDraft] = useState(preferences)
@@ -119,6 +147,36 @@ export function Settings({
     (!Number.isInteger(thumb.size) || thumb.size < policy.minSize || thumb.size > policy.maxSize)
   )
   const viewer = draft.viewer
+  const browsing = viewer.browsing
+  const memory = useSyncExternalStore(photoStats.subscribe, photoStats.snapshot)
+  const progress = preparation.status
+  function changeBrowsing(change: Partial<Browsing>) {
+    updateViewer({ browsing: { ...browsing, ...change } })
+  }
+  function choices<K extends keyof Browsing>(
+    name: string,
+    key: K,
+    options: [Browsing[K], string][],
+    hint?: string,
+  ): Row {
+    return {
+      name,
+      hint,
+      control: (
+        <select
+          aria-label={name}
+          value={String(browsing[key])}
+          onChange={(e) => changeBrowsing({ [key]: options[e.currentTarget.selectedIndex][0] })}
+        >
+          {options.map(([value, text]) => (
+            <option key={String(value)} value={String(value)}>
+              {text}
+            </option>
+          ))}
+        </select>
+      ),
+    }
+  }
 
   function update(change: Partial<Preferences>) {
     setDraft((p) => ({ ...p, ...change }))
@@ -131,8 +189,20 @@ export function Settings({
     setThumb(policy?.defaults)
     setError('')
   }
+  async function chooseDirectory() {
+    setError('')
+    try {
+      const selected = await window.viewDesktop!.chooseAppDirectory()
+      if (selected) setDirectory(selected)
+    } catch {
+      setError('无法选择应用目录，请重试。')
+    }
+  }
   function resetSection() {
     switch (section) {
+      case 'directory':
+        setDirectory(storage?.defaultPath)
+        break
       case 'thumbnails':
         setThumb(policy?.defaults)
         update({ sizes: defaults.sizes })
@@ -140,13 +210,27 @@ export function Settings({
       case 'layout':
         update({ ...defaults, sizes: draft.sizes, viewer })
         break
+      case 'performance':
+        changeBrowsing({ ...browsingDefaults, keys: browsing.keys })
+        break
+      case 'shortcuts':
+        changeBrowsing({ keys: defaultKeys })
+        break
       case 'preview':
-        updateViewer({ checkerboard: defaults.viewer.checkerboard, openAs: {} })
+        updateViewer({
+          checkerboard: defaults.viewer.checkerboard,
+          filmstrip: defaults.viewer.filmstrip,
+          toolbar: defaults.viewer.toolbar,
+          openAs: {},
+        })
         break
       case 'media':
         updateViewer({
           ...defaults.viewer,
+          browsing,
           checkerboard: viewer.checkerboard,
+          filmstrip: viewer.filmstrip,
+          toolbar: viewer.toolbar,
           openAs: viewer.openAs,
         })
         break
@@ -158,7 +242,7 @@ export function Settings({
     setSaving(true)
     setError('')
     try {
-      await onSave(draft, thumb)
+      await onSave(draft, thumb, directory)
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败，请重试。')
@@ -257,37 +341,281 @@ export function Settings({
   if (thumb && policy?.cacheLimitsMB && window.viewDesktop?.thumbnailCacheInfo) {
     generation.push(
       {
-        name: '缓存容量上限',
-        hint: '所有目录共用，超出后优先回收较久未使用的缩略图。',
+        name: '默认缓存容量上限',
+        hint: '每个缓存文件可单独设置上限。超限时只回收该文件中较久未用的缩略图。',
         control: (
           <select
-            aria-label="缓存容量上限"
-            value={thumb.cacheLimitMB ?? policy.defaultCacheLimitMB}
+            aria-label="默认缓存容量上限"
+            value={thumb.cacheLimitMB}
             onChange={(event) => setThumb({ ...thumb, cacheLimitMB: Number(event.target.value) })}
           >
-            {policy.cacheLimitsMB.map((mb) => (
-              <option key={mb} value={mb}>
-                {!mb ? '不限' : mb >= 1024 ? mb / 1024 + ' GB' : mb + ' MB'}
-              </option>
-            ))}
+            <CacheLimitOptions limits={policy.cacheLimitsMB} />
           </select>
         ),
       },
       {
-        name: '缓存占用与清理',
-        hint: '清理确认后立即生效。下次浏览时会重新生成所需缩略图。',
+        name: '缓存管理',
+        hint: '按已保存的设置生成缓存，跳过有效缩略图。关闭设置后继续运行，清理缓存不影响原文件。',
         wide: true,
-        control: <CacheManager />,
+        control: (
+          <CacheManager
+            build={cacheBuild}
+            currentFolder={currentFolder}
+            settings={thumb}
+            limits={policy.cacheLimitsMB}
+            onLimitChange={(id, mb) => {
+              const rootLimitsMB = { ...thumb.rootLimitsMB }
+              if (mb === undefined) delete rootLimitsMB[id]
+              else rootLimitsMB[id] = mb
+              setThumb({
+                ...thumb,
+                rootLimitsMB: Object.keys(rootLimitsMB).length ? rootLimitsMB : undefined,
+              })
+            }}
+          />
+        ),
       },
     )
   }
   const groups: Record<Section, { title: string; note?: string; rows: Row[] }[]> = {
+    directory: storage
+      ? [
+          {
+            title: '本机存储',
+            note: '选择存放位置后，应用会使用其中的 view2401 子文件夹。每个目录独立保存数据，切换时不会移动或删除原目录中的文件。',
+            rows: [
+              {
+                name: '当前使用的目录',
+                hint: '应用数据包括设置、收藏、浏览记录和缩略图缓存。',
+                wide: true,
+                control: (
+                  <div className="app-directory">
+                    <div className="app-directory-path">
+                      <HardDrive size={17} />
+                      <span>{storage.current}</span>
+                      <button
+                        className="text-btn"
+                        disabled={saving}
+                        onClick={() =>
+                          void window
+                            .viewDesktop!.openAppDirectory()
+                            .catch(() => setError('无法打开当前应用目录。'))
+                        }
+                      >
+                        <FolderOpen />
+                        打开目录
+                      </button>
+                    </div>
+                    {storage.warning && <small role="alert">{storage.warning}</small>}
+                    {directory !== storage.current && (
+                      <div className="app-directory-next" role="status">
+                        <strong>下次启动时使用</strong>
+                        <span>{directory}</span>
+                      </div>
+                    )}
+                    <div className="app-directory-actions">
+                      <button
+                        className="btn"
+                        disabled={saving}
+                        onClick={() => void chooseDirectory()}
+                      >
+                        <FolderOpen />
+                        更改目录
+                      </button>
+                      {directory !== storage.current && (
+                        <button
+                          className="text-btn"
+                          disabled={saving}
+                          onClick={() => setDirectory(storage.current)}
+                        >
+                          保留当前目录
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ),
+              },
+            ],
+          },
+        ]
+      : [],
+    performance: [
+      {
+        title: '大图浏览',
+        rows: [
+          choices(
+            '图片内存上限',
+            'memoryMB',
+            [
+              [0, '自动（' + automaticMemory() + ' MB）'],
+              [64, '64 MB'],
+              [128, '128 MB'],
+              [256, '256 MB'],
+              [512, '512 MB'],
+              [1024, '1 GB'],
+            ],
+            '按解码后的像素估计。当前正在显示的原图可单独超过上限。',
+          ),
+          choices(
+            '预加载相邻图片',
+            'ahead',
+            [
+              [0, '关闭'],
+              [1, '前后各 1 张'],
+              [2, '前后各 2 张'],
+              [3, '前后各 3 张'],
+            ],
+            '优先准备翻页方向的下一张。',
+          ),
+          choices(
+            '幻灯片间隔',
+            'seconds',
+            [1, 2, 3, 5, 10, 15, 30].map((n) => [n, n + ' 秒']),
+            '在图片工具栏开始播放，只轮播图片。',
+          ),
+          {
+            name: '图片内存缓存',
+            hint: '约 ' + (memory.bytes / 1024 ** 2).toFixed(1) + ' MB · ' + memory.count + ' 张',
+            control: (
+              <button className="btn" onClick={clearPhotoMemory}>
+                清空内存缓存
+              </button>
+            ),
+          },
+        ],
+      },
+      {
+        title: '缩略图与文件夹',
+        rows: [
+          choices(
+            '文件夹封面',
+            'cover',
+            [
+              ['off', '关闭'],
+              ['first', '首张图片'],
+              ['four', '四宫格'],
+            ],
+            '网格和瀑布流中显示封面与图片、视频数量。',
+          ),
+          choices('提前加载范围', 'screens', [
+            [0, '仅当前屏幕'],
+            [1, '前后 1 屏'],
+            [2, '前后 2 屏'],
+            [3, '前后 3 屏'],
+          ]),
+          {
+            name: '允许网络预加载',
+            hint: '允许远程图片预加载和共享目录后台预生成，会额外使用网络流量。',
+            control: (
+              <Toggle
+                label="允许网络预加载"
+                value={browsing.network}
+                change={(network) => changeBrowsing({ network })}
+              />
+            ),
+          },
+          ...(desktop || hosted
+            ? [
+                choices(
+                  '缩略图预生成',
+                  'warm',
+                  [
+                    ['off', '关闭'],
+                    ['smart', '智能预生成'],
+                    ['idle', '空闲时生成全部'],
+                  ],
+                  '浏览网格和瀑布流时，智能模式只处理附近文件。滚动或播放视频时暂停。',
+                ),
+                ...(desktop
+                  ? [
+                      choices(
+                        '生成并发数',
+                        'workers',
+                        [
+                          [0, '自动（2）'],
+                          [1, '1'],
+                          [2, '2'],
+                          [3, '3'],
+                          [4, '4'],
+                        ],
+                        '控制桌面端与共享服务同时生成的缩略图数量。',
+                      ),
+                    ]
+                  : []),
+                {
+                  name: '包含直接子文件夹',
+                  hint: '整目录预生成时，也处理下一层文件夹。',
+                  control: (
+                    <Toggle
+                      label="包含直接子文件夹"
+                      value={browsing.children}
+                      change={(children) => changeBrowsing({ children })}
+                    />
+                  ),
+                },
+                {
+                  name: '当前文件夹',
+                  hint:
+                    progress.total || progress.running
+                      ? (progress.paused
+                          ? '已暂停 · '
+                          : progress.running
+                            ? '进行中 · '
+                            : '已完成 · ') +
+                        progress.done +
+                        ' / ' +
+                        progress.total +
+                        (progress.failed ? ' · ' + progress.failed + ' 项失败' : '')
+                      : '按已保存的设置生成，切换目录时自动停止。',
+                  control: (
+                    <button
+                      className="btn"
+                      disabled={!preparation.available && !progress.running}
+                      onClick={progress.running ? preparation.stop : preparation.start}
+                    >
+                      {progress.running ? '停止预生成' : '立即生成当前目录缩略图'}
+                    </button>
+                  ),
+                },
+              ]
+            : []),
+        ],
+      },
+    ],
+    shortcuts: [
+      {
+        title: '图片预览与全屏',
+        note: '按住方向键连续翻页。鼠标中键切换原始尺寸与适应窗口，侧键翻页，放大后按住左键拖动。选择已占用的按键会交换两项快捷键。',
+        rows: commandNames.map((cmd) => ({
+          name: commands[cmd][0],
+          control: (
+            <select
+              aria-label={commands[cmd][0] + ' 快捷键'}
+              value={browsing.keys[cmd]}
+              onChange={(e) => {
+                const keys = { ...browsing.keys }
+                const previous = commandNames.find((name) => keys[name] === e.target.value)
+                if (previous) keys[previous] = keys[cmd]
+                keys[cmd] = e.target.value
+                changeBrowsing({ keys })
+              }}
+            >
+              {photoKeys.map((key) => (
+                <option key={key} value={key}>
+                  {key === 'Space' ? '空格' : key}
+                </option>
+              ))}
+            </select>
+          ),
+        })),
+      },
+    ],
     thumbnails: [
       {
         title: '生成与缓存',
         rows: generation,
         note: thumb
-          ? '保存后，桌面端和局域网共享会在下次读取时按新设置生成缩略图，逐张替换旧缓存。原文件不受影响。'
+          ? '保存后，桌面端和局域网共享会在下次读取时按新设置生成缩略图。原文件不受影响。'
           : undefined,
       },
       {
@@ -329,6 +657,31 @@ export function Settings({
       {
         title: '文件浏览',
         rows: [
+          {
+            name: '外观',
+            control: (
+              <select
+                aria-label="外观"
+                value={draft.theme}
+                onChange={(e) => update({ theme: e.target.value as Preferences['theme'] })}
+              >
+                <option value="system">跟随系统</option>
+                <option value="light">浅色</option>
+                <option value="dark">深色</option>
+              </select>
+            ),
+          },
+          {
+            name: '启动时恢复工作区',
+            hint: '在本机记住上次浏览的目录、文件和滚动位置。关闭后清除记录。',
+            control: (
+              <Toggle
+                label="启动时恢复工作区"
+                value={draft.restore}
+                change={(restore) => update({ restore })}
+              />
+            ),
+          },
           {
             name: '文件视图',
             hint: '和文件区的视图按钮同步，记住上次选择。',
@@ -401,8 +754,30 @@ export function Settings({
     ],
     preview: [
       {
-        title: '图片背景',
+        title: '图片与全屏预览',
         rows: [
+          {
+            name: '全屏胶卷栏',
+            hint: '预览和媒体流共用。可在全屏工具栏切换位置或隐藏缩略图。',
+            control: (
+              <BarPositionSelect
+                bar="filmstrip"
+                value={viewer.filmstrip}
+                change={(_, filmstrip) => updateViewer({ filmstrip })}
+              />
+            ),
+          },
+          {
+            name: '全屏工具栏',
+            hint: '隐藏后，单击画面或按 Tab 可临时显示，按 Esc 退出全屏。',
+            control: (
+              <BarPositionSelect
+                bar="toolbar"
+                value={viewer.toolbar}
+                change={(_, toolbar) => updateViewer({ toolbar })}
+              />
+            ),
+          },
           {
             name: '透明背景棋盘格',
             hint: '方便辨认透明区域，与图片工具栏同步。',
@@ -418,7 +793,7 @@ export function Settings({
       },
       {
         title: '按文件类型选择默认打开方式',
-        note: '打开文件后仍可在预览底部临时切换。',
+        note: '在「文件信息」中可临时查看十六进制。Markdown 可在预览底部切换排版和源码。',
         rows: fileTypes.map((type) => ({
           name: viewers[type].label,
           control: (
@@ -430,7 +805,9 @@ export function Settings({
               }
             >
               <option value="preview">{viewers[type].preview}</option>
-              {viewers[type].source && <option value="source">源码</option>}
+              {viewers[type].source && (
+                <option value="source">{type === 'markdown' ? '源码' : '按文本查看'}</option>
+              )}
               <option value="hex">十六进制</option>
             </select>
           ),
@@ -482,6 +859,50 @@ export function Settings({
         ],
       },
       {
+        title: '视频播放',
+        rows: [
+          {
+            name: '视频自动播放',
+            hint: '在右侧预览、双击打开或切换到视频时自动播放。',
+            control: (
+              <Toggle
+                label="视频自动播放"
+                value={viewer.autoplayVideo}
+                change={(autoplayVideo) => updateViewer({ autoplayVideo })}
+              />
+            ),
+          },
+          {
+            name: '快进和快退',
+            hint: '在媒体流或聚焦播放器时使用左右方向键。播放中按住画面可临时加速。',
+            control: (
+              <select
+                aria-label="快进和快退"
+                value={viewer.seek}
+                onChange={(e) => updateViewer({ seek: Number(e.target.value) })}
+              >
+                {[5, 10, 30].map((value) => (
+                  <option key={value} value={value}>
+                    {value} 秒
+                  </option>
+                ))}
+              </select>
+            ),
+          },
+          {
+            name: '悬停预览视频',
+            hint: '鼠标停在缩略图上时静音播放。远程位置会读取视频数据。',
+            control: (
+              <Toggle
+                label="悬停预览视频"
+                value={viewer.hoverVideo}
+                change={(hoverVideo) => updateViewer({ hoverVideo })}
+              />
+            ),
+          },
+        ],
+      },
+      {
         title: '视频字幕和音频歌词',
         rows: [
           {
@@ -500,7 +921,7 @@ export function Settings({
     ],
   }
 
-  const results = sections.flatMap(({ id, title }) => {
+  const results = categories.flatMap(({ id, title }) => {
     if (!query && section !== id) return []
     return groups[id].flatMap((group) => {
       const rows = group.rows.filter(
@@ -548,7 +969,7 @@ export function Settings({
               onChange={(e) => setSearch(e.target.value)}
             />
           </label>
-          {sections.map(({ id, title, icon: Icon }) => (
+          {categories.map(({ id, title, icon: Icon }) => (
             <button
               key={id}
               aria-current={!query && section === id ? 'page' : undefined}
@@ -567,7 +988,7 @@ export function Settings({
             <h2>{query ? '搜索结果' : sections.find((item) => item.id === section)?.title}</h2>
             {!query && (
               <button className="text-btn" onClick={resetSection}>
-                恢复本页默认值
+                {section === 'directory' ? '恢复默认目录' : '恢复本页默认值'}
               </button>
             )}
           </div>
@@ -596,12 +1017,15 @@ export function Settings({
           className="text-btn"
           disabled={saving}
           onClick={reset}
-          title="恢复全部设置，保存后生效"
+          title="恢复偏好设置，保留应用数据目录"
         >
           <RotateCcw />
           恢复全部默认值
         </button>
         {error && <span role="alert">{error}</span>}
+        {!error && !invalid && directory !== storage?.next && (
+          <small role="status">保存后，下次启动时切换目录</small>
+        )}
         {invalid && <span role="alert">请检查缩略图分辨率</span>}
         <button className="btn" disabled={saving} onClick={onClose}>
           取消

@@ -1,0 +1,102 @@
+import { useEffect, useRef, useState } from 'react'
+import { ChevronLeft, ChevronRight } from 'lucide-react'
+import { checkOffice } from './packages'
+import type { ViewerProps } from './registry'
+import { PreviewError } from './PreviewError'
+import type { SheetData } from './sheet.worker'
+
+export default function SheetView({ file }: ViewerProps) {
+  const worker = useRef<Worker | null>(null)
+  const [data, setData] = useState<SheetData>()
+  const [error, setError] = useState('')
+  useEffect(() => {
+    const controller = new AbortController()
+    const w = new Worker(new URL('./sheet.worker.ts', import.meta.url), { type: 'module' })
+    worker.current = w
+    w.onerror = () => setError('表格预览加载失败。')
+    w.onmessage = ({ data }) => (data.error ? setError(data.error) : setData(data))
+    async function open() {
+      if ((await file.slice(0, 2).text()) === 'PK') await checkOffice(file, controller.signal)
+      const bytes = await file.arrayBuffer()
+      if (!controller.signal.aborted)
+        w.postMessage({ file: bytes, row: 0, col: 0, index: 0 }, [bytes])
+    }
+    void open().catch((err) => {
+      if (!controller.signal.aborted) setError(err.message)
+    })
+    return () => {
+      controller.abort()
+      w.terminate()
+    }
+  }, [file])
+  if (error) return <PreviewError>{error}</PreviewError>
+  if (!data)
+    return (
+      <p role="status" className="stage-message">
+        正在读取工作簿…
+      </p>
+    )
+  const { sheets, index, columns, rows, row, col, height, width } = data
+  const move = (row: number, col: number, sheet = index) =>
+    worker.current?.postMessage({ row, col, index: sheet })
+  return (
+    <>
+      <div className="media-tools sheet-tools">
+        <select
+          aria-label="工作表"
+          value={index}
+          onChange={(e) => move(0, 0, Number(e.target.value))}
+        >
+          {sheets.map((name, i) => (
+            <option value={i} key={name}>
+              {name}
+            </option>
+          ))}
+        </select>
+        <button aria-label="上一组行" disabled={row === 0} onClick={() => move(row - 80, col)}>
+          <ChevronLeft />
+        </button>
+        {row + 1}–{row + rows.length} / {height} 行
+        <button
+          aria-label="下一组行"
+          disabled={row + rows.length >= height}
+          onClick={() => move(row + 80, col)}
+        >
+          <ChevronRight />
+        </button>
+        {width > 32 && (
+          <>
+            <button disabled={col === 0} onClick={() => move(row, col - 32)}>
+              前 32 列
+            </button>
+            <button disabled={col + columns.length >= width} onClick={() => move(row, col + 32)}>
+              后 32 列
+            </button>
+          </>
+        )}
+      </div>
+      <div className="sheet-view" key={[index, row, col].join('-')}>
+        <table>
+          <thead>
+            <tr>
+              <th />
+              {columns.map((c) => (
+                <th key={c}>{c}</th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((cells, i) => (
+              <tr key={i}>
+                <th>{row + i + 1}</th>
+                {cells.map((value, j) => (
+                  <td key={j}>{value}</td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </>
+  )
+}

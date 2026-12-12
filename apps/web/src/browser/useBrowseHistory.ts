@@ -1,16 +1,18 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { Entry } from '../sources'
-import { fields, type FileQuery } from '../sources/fileQuery'
+import { restoreOrder, type FileOrder, type FileQuery } from '../sources/fileQuery'
 import type { FileLayout } from './Panes'
+import { isVirtual } from '../sources/browserFiles'
 import { addressOf, type Directory } from './navigation'
 
 export type Section = 'home' | 'sharing' | 'favorites' | 'history'
 type Page = { directory: Directory | null; section: Section; query: FileQuery; layout: FileLayout }
 export type Visit = Page & { top: number; selected?: string }
-type View = { top: number; layout: FileLayout; sort: FileQuery['sort']; descending: boolean }
+type View = { top: number; layout: FileLayout; order: FileOrder }
 const viewKey = 'view.directory-positions.v1'
 
 function key(directory: Directory) {
+  if (isVirtual(directory.place)) return null
   const address = addressOf(directory)
   if (directory.place.kind !== 'local' && new URL(address).search) return null
   return directory.place.kind + ':' + address
@@ -31,12 +33,10 @@ function savedView(dir: Directory) {
     !view ||
     !Number.isFinite(view.top) ||
     view.top < 0 ||
-    !['list', 'grid', 'masonry'].includes(view.layout) ||
-    !Object.hasOwn(fields, view.sort) ||
-    typeof view.descending !== 'boolean'
+    !['list', 'grid', 'masonry'].includes(view.layout)
   )
     return
-  return view
+  return { top: view.top, layout: view.layout, ...restoreOrder(view) }
 }
 
 function persist(visit: Visit) {
@@ -47,7 +47,7 @@ function persist(visit: Visit) {
   const views = readViews()
   const top = text || kind !== 'all' || recursive ? 0 : visit.top
   views.delete(id)
-  views.set(id, { top, layout: visit.layout, sort, descending })
+  views.set(id, { top, layout: visit.layout, order: { sort, descending } })
   try {
     localStorage.setItem(viewKey, JSON.stringify([...views].slice(-100)))
   } catch {
@@ -97,8 +97,22 @@ export function useBrowseHistory(page: Page, selected: Entry | null, ready: bool
         }
       }
       const view = dir && !visit ? savedView(dir) : undefined
-      returning.current = visit ?? view ?? null
-      return view
+      // Filters and selected files stay in this tab. A return via the
+      // address bar or the parent button should work like Back.
+      const previous =
+        dir && !visit
+          ? [...back.current]
+              .reverse()
+              .find(
+                (item) =>
+                  item.directory?.place.kind === dir.place.kind &&
+                  item.directory.trail.at(-1)?.url === dir.trail.at(-1)?.url,
+              )
+          : undefined
+      returning.current = visit ?? previous ?? view ?? null
+      return previous
+        ? { ...view, query: previous.query, layout: previous.layout }
+        : { ...view, query: undefined }
     },
     [capture],
   )

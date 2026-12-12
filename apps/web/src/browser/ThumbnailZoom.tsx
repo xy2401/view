@@ -29,7 +29,7 @@ export function savedSizes(value?: Partial<Sizes>): Sizes {
 
 // Preserve the position of the photo under the pointer, or a visible photo when
 // using the slider. Reflow changes both the row number and the height of the tile.
-function zoomAnchor(scroll: HTMLDivElement, event?: WheelEvent) {
+export function captureAnchor(scroll: HTMLDivElement, event?: WheelEvent) {
   const bounds = scroll.getBoundingClientRect()
   const pointed = (event?.target as Element | null)?.closest<HTMLElement>('[data-entry-url]')
   if (!pointed && scroll.scrollTop === 0) return null
@@ -52,7 +52,7 @@ function zoomAnchor(scroll: HTMLDivElement, event?: WheelEvent) {
 
 export function useThumbnailZoom(
   layout: FileLayout,
-  largestAlbum: number,
+  columnLimit: number,
   sizes: Sizes,
   update: (change: (previous: Sizes) => Sizes) => void,
 ) {
@@ -73,7 +73,7 @@ export function useThumbnailZoom(
     return () => observer.disconnect()
   }, [masonry, scroll])
 
-  const limit = Math.max(1, Math.min(Math.floor(width / 60), maxColumns, largestAlbum))
+  const limit = Math.max(1, Math.min(Math.floor(width / 60), maxColumns, columnLimit))
   const count = (target: number) => clamp(Math.round(width / target), 1, limit)
   const columns = count(sizes.masonry)
   // Moving right always enlarges photos. Store the preferred width, so resizing
@@ -84,7 +84,7 @@ export function useThumbnailZoom(
   const label = masonry ? columns + ' 列' : value + '%'
 
   function change(next: number | 'reset' | 'larger' | 'smaller', event?: WheelEvent) {
-    anchor.current = scroll ? zoomAnchor(scroll, event) : null
+    anchor.current = scroll ? captureAnchor(scroll, event) : null
     update((previous) => {
       const key = masonry ? 'masonry' : 'grid'
       if (next === 'reset') return { ...previous, [key]: defaultSizes[key] }

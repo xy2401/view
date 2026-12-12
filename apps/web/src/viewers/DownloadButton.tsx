@@ -6,9 +6,24 @@ type SaveWindow = Window & {
   showSaveFilePicker?: (options: { suggestedName: string }) => Promise<FileSystemFileHandle>
 }
 
-async function saveOriginal(entry: Entry, signal: AbortSignal) {
-  if (window.viewDesktop) return window.viewDesktop.downloadFile(entry.url)
+export async function saveOriginal(entry: Entry, signal: AbortSignal) {
+  if (window.viewDesktop && entry.url.startsWith('view-file:'))
+    return window.viewDesktop.downloadFile(entry.url)
   const link = document.createElement('a')
+  const downloadBlob = (blob: Blob) => {
+    const objectUrl = URL.createObjectURL(blob)
+    try {
+      link.href = objectUrl
+      link.click()
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60000)
+    }
+  }
+  if (entry.bookRoot) {
+    const book = await (await import('./saveBook')).saveBook(entry, signal)
+    link.download = book.name
+    return downloadBlob(book)
+  }
   link.download = entry.name
   link.href = entry.url
   // A download navigation can bypass the DAV worker. Only a fetch from the owning
@@ -23,7 +38,12 @@ async function saveOriginal(entry: Entry, signal: AbortSignal) {
     picker && (entry.size == null || entry.size >= 32 * 1024 ** 2)
       ? await picker.call(window, { suggestedName: entry.name })
       : undefined
-  const response = await fetch(entry.url, { signal })
+  const response = await fetch(
+    entry.url,
+    entry.isolated
+      ? { signal, credentials: 'omit', redirect: 'error', referrerPolicy: 'no-referrer' }
+      : { signal },
+  )
   if (response.status !== 200 || !response.body) {
     await response.body?.cancel()
     throw new Error('无法下载原文件')
@@ -33,16 +53,11 @@ async function saveOriginal(entry: Entry, signal: AbortSignal) {
     await response.body.pipeTo(output, { signal })
     return
   }
-  const objectUrl = URL.createObjectURL(await response.blob())
-  try {
-    link.href = objectUrl
-    link.click()
-  } finally {
-    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60000)
-  }
+  downloadBlob(await response.blob())
 }
 
 export function DownloadButton({ entry, showLabel }: { entry: Entry; showLabel?: boolean }) {
+  const label = entry.bookRoot ? '下载 EPUB' : '下载原文件'
   const request = useRef<AbortController | null>(null)
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
@@ -66,12 +81,12 @@ export function DownloadButton({ entry, showLabel }: { entry: Entry; showLabel?:
     <>
       <button
         className={showLabel ? 'text-btn' : 'icon-btn'}
-        title={busy ? '取消下载' : '下载原文件'}
-        aria-label={busy ? '取消下载' : '下载原文件'}
+        title={busy ? '取消下载' : label}
+        aria-label={busy ? '取消下载' : label}
         onClick={() => void download()}
       >
         {busy ? <X /> : <Download />}
-        {showLabel && '下载原文件'}
+        {showLabel && label}
       </button>
       {failed && <small role="alert">无法下载，请检查文件权限。</small>}
     </>

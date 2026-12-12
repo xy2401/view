@@ -10,7 +10,9 @@ const require = createRequire(import.meta.url)
 const { version: electronVersion } = require('electron/package.json')
 const desktopDir = fileURLToPath(new URL('../', import.meta.url))
 const webDist = fileURLToPath(new URL('../../web/dist/', import.meta.url))
-const outputDir = fileURLToPath(new URL('../../../dist/desktop/', import.meta.url))
+// A preview build can coexist with a running copy of the normal Windows package.
+const target = process.argv.includes('--preview') ? 'preview' : 'desktop'
+const outputDir = fileURLToPath(new URL('../../../dist/' + target + '/', import.meta.url))
 const stage = await mkdtemp(join(tmpdir(), 'view-package-'))
 
 try {

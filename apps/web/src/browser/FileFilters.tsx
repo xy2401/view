@@ -150,65 +150,70 @@ export function FileFilters({
     return () => window.removeEventListener('keydown', focus)
   }, [])
   return (
-    <section className="file-filters" aria-label="文件搜索与排序">
-      <label className="file-search">
-        <Search />
-        <input
-          ref={input}
-          aria-label="搜索文件"
-          type="search"
-          placeholder={query.recursive ? '搜索含子目录' : '搜索当前目录'}
-          value={query.text}
-          onChange={(e) => update({ text: e.target.value })}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              e.preventDefault()
-              reset()
-              input.current?.blur()
-            }
-          }}
-        />
-      </label>
-      <button
-        className="scope-toggle"
-        title="包含子目录"
-        aria-label="搜索包含子目录"
-        aria-pressed={query.recursive}
-        onClick={() => update({ recursive: !query.recursive })}
-      >
-        <FolderTree />
-      </button>
-      <select
-        aria-label="筛选文件类型"
-        value={query.kind}
-        onChange={(e) => update({ kind: e.target.value as FileQuery['kind'] })}
-      >
-        {Object.entries(types).map(([value, name]) => (
-          <option key={value} value={value}>
-            {name}
-          </option>
-        ))}
-      </select>
-      <div className="file-sort">
+    <>
+      <section className="file-filters" aria-label="文件搜索与排序">
+        <div className="file-search">
+          <Search />
+          <input
+            ref={input}
+            aria-label="搜索文件"
+            type="search"
+            placeholder={query.recursive ? '含子目录' : '搜索文件'}
+            title={query.recursive ? '搜索当前目录及子目录（Ctrl+F）' : '搜索当前目录（Ctrl+F）'}
+            value={query.text}
+            onChange={(e) => update({ text: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.preventDefault()
+                reset()
+                input.current?.blur()
+              }
+            }}
+          />
+          <button
+            className="scope-toggle"
+            title="包含子目录"
+            aria-label="搜索包含子目录"
+            aria-pressed={query.recursive}
+            onClick={() => update({ recursive: !query.recursive })}
+          >
+            <FolderTree />
+          </button>
+        </div>
         <select
-          aria-label="排序依据"
-          value={query.sort}
-          onChange={(e) => update({ sort: e.target.value as FileQuery['sort'] })}
+          aria-label="筛选文件类型"
+          title={types[query.kind]}
+          value={query.kind}
+          onChange={(e) => update({ kind: e.target.value as FileQuery['kind'] })}
         >
-          {Object.entries(fields).map(([value, name]) => (
+          {Object.entries(types).map(([value, name]) => (
             <option key={value} value={value}>
               {name}
             </option>
           ))}
         </select>
-        <button
-          aria-label={query.descending ? '切换为升序' : '切换为降序'}
-          title={query.descending ? '当前降序' : '当前升序'}
-          onClick={() => update({ descending: !query.descending })}
-        >
-          {query.descending ? <ArrowDown /> : <ArrowUp />}
-        </button>
-      </div>
+        <div className="file-sort">
+          <select
+            aria-label="排序依据"
+            title={fields[query.sort]}
+            value={query.sort}
+            onChange={(e) => update({ sort: e.target.value as FileQuery['sort'] })}
+          >
+            {Object.entries(fields).map(([value, name]) => (
+              <option key={value} value={value}>
+                {name}
+              </option>
+            ))}
+          </select>
+          <button
+            aria-label={query.descending ? '切换为升序' : '切换为降序'}
+            title={query.descending ? '当前降序' : '当前升序'}
+            onClick={() => update({ descending: !query.descending })}
+          >
+            {query.descending ? <ArrowDown /> : <ArrowUp />}
+          </button>
+        </div>
+      </section>
       {search.active && (
         <div className="filter-status">
           <span role="status">
@@ -229,6 +234,6 @@ export function FileFilters({
           </button>
         </div>
       )}
-    </section>
+    </>
   )
 }

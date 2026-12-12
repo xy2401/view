@@ -27,9 +27,13 @@ import type { ObservedKinds } from '../sources/fileQuery'
 import { Modal } from '../locations/Modal'
 import { FullscreenButton, FullscreenControls, useFullscreen } from './FullscreenButton'
 import { DownloadButton } from './DownloadButton'
-import { MediaPlayer, type Playback } from './MediaPlayer'
+import { FeedPlaylist } from './FeedPlaylist'
+import { FeedImage } from './FeedImage'
+import { PlaybackMode, nextIndex } from './PlaybackMode'
+import { playbackSettings } from './playback'
+import { MediaPlayer } from './MediaPlayer'
 import { useMediaFeed, type FeedItem, type FeedKind } from './useMediaFeed'
-import { slideshowIntervals, type ViewerPreferences } from '../settings/preferences'
+import { slideshowIntervals, type ChangeBar, type ViewerPreferences } from '../settings/preferences'
 
 const filters = [
   ['image', '图片', Image],
@@ -40,6 +44,7 @@ const filters = [
 export function MediaFeed({
   observed,
   preferences,
+  onBarChange,
   place,
   root,
   entries,
@@ -51,6 +56,7 @@ export function MediaFeed({
 }: {
   observed: ObservedKinds
   preferences: ViewerPreferences
+  onBarChange: ChangeBar
   place: Place
   root: LocationRef
   entries: Entry[]
@@ -60,6 +66,7 @@ export function MediaFeed({
   onUnauthorized: () => void
   error: string
 }) {
+  const [mode, setMode] = useState(playbackSettings.mode)
   const [deep, setDeep] = useState(preferences.recursive)
   const [enabled, setEnabled] = useState({ image: true, video: true, audio: true })
   const [playlist, setPlaylist] = useState(false)
@@ -69,7 +76,10 @@ export function MediaFeed({
   const [interval, setIntervalSeconds] = useState(preferences.interval)
   const [paused, setPaused] = useState(false)
   const [url, setUrl] = useState(start?.entry.url)
-  const { items, loading, skipped } = useMediaFeed(
+  const [search, setSearch] = useState('')
+  const [scanAll, setScanAll] = useState(false)
+  const [pendingNext, setPendingNext] = useState<string>()
+  const { items, loading, more, skipped, readMore } = useMediaFeed(
     place,
     root,
     entries,
@@ -78,19 +88,33 @@ export function MediaFeed({
     onUnauthorized,
   )
   const player = useRef<HTMLMediaElement>(null)
-  const playback = useRef<Playback>({ muted: preferences.muted, volume: 1, rate: 1 })
+  const [playbackSlot, setPlaybackSlot] = useState<HTMLDivElement | null>(null)
+  const feedMuted = useRef(preferences.muted)
   const rail = useRef<HTMLDivElement>(null)
-  const list = useRef<HTMLElement>(null)
 
   // An already selected photo in a nested folder can open immediately while scanning.
   const all = useMemo(
     () =>
-      deep && loading && start && !items.some((i) => i.entry.url === start.entry.url)
+      deep && more && start && !items.some((i) => i.entry.url === start.entry.url)
         ? [start, ...items]
         : items,
-    [items, deep, loading, start],
+    [items, deep, more, start],
   )
   const visible = useMemo(() => all.filter((item) => enabled[item.kind]), [all, enabled])
+  const fullscreenEntries = useMemo(
+    () => (fullscreen ? visible.map((item) => item.entry) : []),
+    [fullscreen, visible],
+  )
+  const filterText = search.trim().toLowerCase()
+  const matches = useMemo(
+    () =>
+      filterText
+        ? visible.filter((item) =>
+            (item.entry.name + ' ' + item.folder).toLowerCase().includes(filterText),
+          )
+        : visible,
+    [visible, filterText],
+  )
   const counts = useMemo(() => {
     const result = { image: 0, video: 0, audio: 0 }
     for (const item of all) result[item.kind]++
@@ -104,9 +128,10 @@ export function MediaFeed({
   const firstSlide = Math.max(0, index - 2)
   const endSlide = Math.min(visible.length, index + 3)
   const activeUrl = current?.entry.url
-  const nextUrl =
-    visible[index + 1]?.entry.url ??
-    (!loading && visible.length > 1 ? visible[0].entry.url : undefined)
+  const nextUrl = useMemo(
+    () => visible[nextIndex(mode, index, visible.length, more)]?.entry.url,
+    [visible, index, mode, more],
+  )
   function go(n: number) {
     if (visible[n]) setUrl(visible[n].entry.url)
   }
@@ -144,10 +169,18 @@ export function MediaFeed({
       node.removeEventListener('wheel', wheel)
     }
   }, [])
+  const fullScan = scanAll || (showPlaylist && !!filterText)
+  const nearEnd = visible.length - index <= 8 && Object.values(enabled).some(Boolean)
   useEffect(() => {
-    if (showPlaylist)
-      list.current?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: 'nearest' })
-  }, [index, showPlaylist])
+    if (more && !loading && (fullScan || nearEnd)) readMore(fullScan)
+  }, [more, loading, fullScan, nearEnd, readMore, items])
+  useEffect(() => {
+    if (!pendingNext) return
+    if (activeUrl !== pendingNext || nextUrl || !more) {
+      if (activeUrl === pendingNext && nextUrl) setUrl(nextUrl)
+      setPendingNext(undefined)
+    }
+  }, [activeUrl, nextUrl, more, pendingNext])
   useEffect(() => {
     if (!interval || paused || showPlaylist || current?.kind !== 'image' || !nextUrl) return
     const timer = window.setTimeout(() => setUrl(nextUrl), interval * 1000)
@@ -189,7 +222,10 @@ export function MediaFeed({
       case 'arrowright':
       case 'arrowleft':
         if (media)
-          media.currentTime = Math.max(0, media.currentTime + (event.key === 'ArrowRight' ? 5 : -5))
+          media.currentTime = Math.max(
+            0,
+            media.currentTime + (event.key === 'ArrowRight' ? preferences.seek : -preferences.seek),
+          )
         else go(index + (event.key === 'ArrowRight' ? 1 : -1))
         break
       case ' ':
@@ -213,7 +249,11 @@ export function MediaFeed({
 
   return (
     <Modal className="feed-dialog" label="媒体流" onClose={onClose}>
-      <div className={'feed' + (quiet ? ' quiet' : '')} data-fullscreen="feed" onKeyDown={keyDown}>
+      <div
+        className={'feed' + (quiet ? ' quiet' : '')}
+        data-fullscreen="feed"
+        onKeyDown={keyDown}
+      >
         <header className="feed-bar" hidden={quiet}>
           <button
             className="btn"
@@ -224,6 +264,7 @@ export function MediaFeed({
           >
             <ListMusic />
             {current ? index + 1 : 0} / {visible.length}
+            {more ? '+' : ''}
           </button>
           <div className="feed-filters" role="group" aria-label="媒体类型">
             {filters.map(([kind, name, Icon]) => (
@@ -242,6 +283,9 @@ export function MediaFeed({
             </button>
           </div>
           <div className="feed-actions">
+            {current && current.kind !== 'image' && (
+              <div className="playback-slot" ref={setPlaybackSlot} />
+            )}
             <button
               className="icon-btn"
               title="隐藏工具栏（Z）"
@@ -263,28 +307,24 @@ export function MediaFeed({
         </header>
         <div className="feed-body">
           {showPlaylist && (
-            <nav className="feed-list" ref={list} aria-label="媒体播放列表">
-              {visible.map((item, i) => {
-                const Icon = item.kind === 'image' ? Image : item.kind === 'video' ? Video : Music2
-                return (
-                  <button
-                    key={item.entry.url}
-                    aria-current={i === index}
-                    onClick={() => {
-                      go(i)
-                      setPlaylist(false)
-                      rail.current?.focus()
-                    }}
-                  >
-                    <Icon />
-                    <span>
-                      <strong>{item.entry.name}</strong>
-                      <small>{item.folder}</small>
-                    </span>
-                  </button>
-                )
-              })}
-            </nav>
+            <FeedPlaylist
+              items={matches}
+              current={current}
+              query={search}
+              onQuery={setSearch}
+              more={more}
+              onMore={() => readMore()}
+              scanningAll={fullScan}
+              onScan={() => {
+                if (fullScan) setSearch('')
+                setScanAll(!fullScan)
+              }}
+              onChoose={(item) => {
+                setUrl(item.entry.url)
+                setPlaylist(false)
+                rail.current?.focus()
+              }}
+            />
           )}
           <div
             className="feed-rail"
@@ -318,15 +358,21 @@ export function MediaFeed({
                     <FeedImage entry={item.entry} />
                   ) : (
                     <MediaPlayer
+                      controlsHost={playbackSlot}
                       autoSubtitles={preferences.subtitles}
                       entry={item.entry}
                       siblings={item.siblings}
                       kind={item.kind}
                       player={player}
-                      playback={playback}
+                      feedMuted={feedMuted}
                       quiet={quiet && !fullscreen}
-                      onEnded={() => {
-                        if (nextUrl) setUrl(nextUrl)
+                      seek={preferences.seek}
+                      onEnded={(element) => {
+                        if (activeUrl === nextUrl) {
+                          element.currentTime = 0
+                          void element.play().catch(() => {})
+                        } else if (nextUrl) setUrl(nextUrl)
+                        else if (more) setPendingNext(activeUrl)
                       }}
                     />
                   ))}
@@ -361,34 +407,37 @@ export function MediaFeed({
           </div>
           {current && renderStar(current.entry)}
           {current && <DownloadButton entry={current.entry} />}
-          <div className="feed-slideshow">
-            <button
-              className="icon-btn"
-              aria-label={interval && !paused ? '暂停幻灯片' : '播放幻灯片'}
-              title="图片幻灯片"
-              onClick={() => {
-                if (!interval) setIntervalSeconds(3)
-                setPaused(!!interval && !paused)
-              }}
-            >
-              {interval && !paused ? <Pause /> : <Play />}
-            </button>
-            <select
-              aria-label="幻灯片间隔"
-              value={interval}
-              onChange={(e) => {
-                setPaused(false)
-                setIntervalSeconds(Number(e.target.value))
-              }}
-            >
-              <option value={0}>幻灯片关</option>
-              {slideshowIntervals.slice(1).map((s) => (
-                <option key={s} value={s}>
-                  {s} 秒 / 张
-                </option>
-              ))}
-            </select>
-          </div>
+          <PlaybackMode feed value={mode} change={setMode} />
+          {current?.kind !== 'video' && current?.kind !== 'audio' && (
+            <div className="feed-slideshow">
+              <button
+                className="icon-btn"
+                aria-label={interval && !paused ? '暂停幻灯片' : '播放幻灯片'}
+                title="图片幻灯片"
+                onClick={() => {
+                  if (!interval) setIntervalSeconds(3)
+                  setPaused(!!interval && !paused)
+                }}
+              >
+                {interval && !paused ? <Pause /> : <Play />}
+              </button>
+              <select
+                aria-label="幻灯片间隔"
+                value={interval}
+                onChange={(e) => {
+                  setPaused(false)
+                  setIntervalSeconds(Number(e.target.value))
+                }}
+              >
+                <option value={0}>幻灯片关</option>
+                {slideshowIntervals.slice(1).map((s) => (
+                  <option key={s} value={s}>
+                    {s} 秒 / 张
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <button
             className="icon-btn"
             disabled={index <= 0}
@@ -411,20 +460,13 @@ export function MediaFeed({
         {fullscreen && (
           <FullscreenControls
             scope="feed"
-            previous={index > 0 ? () => go(index - 1) : undefined}
-            next={index < visible.length - 1 ? () => go(index + 1) : undefined}
+            preferences={preferences}
+            onBarChange={onBarChange}
+            navigation={{ entries: fullscreenEntries, index, choose: go }}
+            video={current?.kind === 'video'}
           />
         )}
       </div>
     </Modal>
-  )
-}
-
-function FeedImage({ entry }: { entry: Entry }) {
-  const [failed, setFailed] = useState(false)
-  return failed ? (
-    <p role="alert">无法显示这张图片。</p>
-  ) : (
-    <img src={entry.url} alt={entry.name} draggable={false} onError={() => setFailed(true)} />
   )
 }

@@ -43,7 +43,7 @@ app
       generate: async (filename, settings) => {
         renders++
         const buffer = await decoder.capture(library.fileUrl(filename), settings.size)
-        return buffer && encodeThumbnail(buffer, settings)
+        return buffer && { ...(await encodeThumbnail(buffer.bytes, settings)), duration: buffer.duration }
       },
     })
     protocol.handle('view-app', createAssetHandler(web, net))
@@ -55,10 +55,16 @@ app
     const response = await net.fetch(file.thumbnailUrl)
     assert.equal(response.status, 200)
     assert.equal(response.headers.get('content-type'), 'image/avif')
+    const duration = Number(response.headers.get('X-Video-Duration'))
+    assert(duration > 2 && duration < 4)
     const data = Buffer.from(await response.arrayBuffer())
     const { width, height } = await sharp(data).metadata()
     assert.deepEqual([width, height], [48, 32])
-    assert.deepEqual(Buffer.from(await (await net.fetch(file.thumbnailUrl)).arrayBuffer()), data)
+    const source = await library.resolveUrl(file.url)
+    assert.deepEqual(await cache.dimensions(library.thumbnailRoot(source), [source]), [{ width, height }])
+    const cached = await net.fetch(file.thumbnailUrl)
+    assert.equal(Number(cached.headers.get('X-Video-Duration')), duration)
+    assert.deepEqual(Buffer.from(await cached.arrayBuffer()), data)
     assert.equal(renders, 1)
     console.log('Verified Electron video capture, AVIF conversion and cache reuse.')
   })

@@ -10,14 +10,22 @@
     "test": "node --experimental-strip-types --test src/sources/*.test.mjs"
   },
   "dependencies": {
+    "@webtoon/psd": "0.4.0",
+    "@zip.js/zip.js": "2.25.1",
+    "comlink": "4.4.2",
+    "docx-preview": "0.3.6",
     "dompurify": "3.4.13",
+    "highlight.js": "11.12.0",
+    "libarchive.js": "2.0.2",
     "lucide-react": "0.577.0",
     "magika": "1.0.0",
     "marked": "18.0.9",
     "pdfjs-dist": "5.4.624",
+    "pptx-preview": "1.0.7",
     "qrcode": "1.5.4",
     "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "react-dom": "19.3.1",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "@types/qrcode": "1.5.6",

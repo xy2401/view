@@ -1,24 +1,27 @@
 import { useState } from 'react'
-import { ChevronRight, Star } from 'lucide-react'
+import { ChevronRight, Star, Trash2 } from 'lucide-react'
 import { normalizeRemoteUrl, type Entry, type Place } from '../sources'
 import { FileIcon } from './Files'
 
 export function StarButton({
   active,
   onClick,
-  label = '收藏文件',
+  label = active ? '取消收藏' : '收藏文件',
+  disabled,
 }: {
   active: boolean
   onClick: () => void
   label?: string
+  disabled?: boolean
 }) {
-  const title = active ? '取消收藏' : label
   return (
     <button
+      type="button"
       className="icon-btn star-button"
-      title={title}
-      aria-label={title}
+      title={label}
+      aria-label={label}
       aria-pressed={active}
+      disabled={disabled}
       onClick={onClick}
     >
       <Star fill={active ? 'currentColor' : 'none'} />
@@ -94,6 +97,7 @@ export function useRemoteFavorites(hosted: boolean, onError: (message: string) =
 }
 
 export type FavoriteRow = {
+  offline?: boolean
   id: string
   name: string
   path: string
@@ -103,6 +107,7 @@ export type FavoriteRow = {
 }
 
 export function Favorites({ items }: { items: FavoriteRow[] }) {
+  const [confirm, setConfirm] = useState('')
   if (!items.length)
     return (
       <div className="empty-state">
@@ -123,7 +128,35 @@ export function Favorites({ items }: { items: FavoriteRow[] }) {
             </span>
             <ChevronRight size={16} />
           </button>
-          <StarButton active onClick={item.remove} />
+          {item.offline ? (
+            confirm === item.id ? (
+              <>
+                <button className="text-btn" onClick={() => setConfirm('')}>
+                  取消
+                </button>
+                <button
+                  className="btn"
+                  onClick={() => {
+                    setConfirm('')
+                    item.remove()
+                  }}
+                >
+                  确认移除
+                </button>
+              </>
+            ) : (
+              <button
+                className="icon-btn"
+                title="移除离线副本"
+                aria-label={'移除离线副本 ' + item.name}
+                onClick={() => setConfirm(item.id)}
+              >
+                <Trash2 />
+              </button>
+            )
+          ) : (
+            <StarButton active onClick={item.remove} />
+          )}
         </div>
       ))}
     </div>

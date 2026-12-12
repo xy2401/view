@@ -39,8 +39,8 @@ export function createVideoDecoder() {
         const args = JSON.stringify([url, size])
         const data = await page.executeJavaScript('window.videoFrame(...' + args + ')')
         const prefix = 'data:image/png;base64,'
-        if (typeof data !== 'string' || !data.startsWith(prefix)) return null
-        return Buffer.from(data.slice(prefix.length), 'base64')
+        if (!data?.image?.startsWith(prefix)) return null
+        return { bytes: Buffer.from(data.image.slice(prefix.length), 'base64'), duration: data.duration }
       } catch (error) {
         if (active === 1) release()
         throw error

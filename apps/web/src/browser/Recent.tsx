@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { ChevronRight, History, X } from 'lucide-react'
 import type { Entry, Place } from '../sources'
 import { FileIcon } from './Files'
+import { isVirtual } from '../sources/browserFiles'
 import { addressOf, type Directory } from './navigation'
 import type { TreeRow } from './useTree'
 
@@ -56,7 +57,7 @@ export function useRecent(
   }
   const parent = row?.parents.at(-1)?.url
   useEffect(() => {
-    if (!mode || !directory || !ready) return
+    if (!mode || !directory || !ready || isVirtual(directory.place)) return
     const kind = directory.place.kind
     const folder = addressOf({
       ...directory,

@@ -10,13 +10,15 @@ export const defaults = {
   sources: true,
   preview: true,
   layout: 'list' as FileLayout,
+  theme: 'system' as 'light' | 'dark' | 'system',
+  restore: typeof window !== 'undefined' && !!window.viewDesktop,
   sizes: defaultSizes,
   viewer: viewerDefaults,
 }
 export type Preferences = typeof defaults
 const clamp = (n: number, min: number, max: number) => Math.max(min, Math.min(n, max))
 
-function preferences() {
+function preferences(): Preferences {
   try {
     const p = JSON.parse(localStorage.getItem(storageKey) ?? '{}')
     // Migrate the original two-view preference without changing the saved pane sizes.
@@ -32,6 +34,8 @@ function preferences() {
       sources: p.sources !== false,
       preview: p.preview !== false,
       layout,
+      theme: p.theme === 'light' || p.theme === 'dark' ? p.theme : defaults.theme,
+      restore: typeof p.restore === 'boolean' ? p.restore : defaults.restore,
       sizes: savedSizes(p.sizes),
       viewer: readViewerPreferences(p.viewer),
     }
@@ -42,6 +46,16 @@ function preferences() {
 
 export function usePanes() {
   const [prefs, set] = useState(preferences)
+  useEffect(() => {
+    const system = matchMedia('(prefers-color-scheme: dark)')
+    function apply() {
+      document.documentElement.dataset.theme =
+        prefs.theme === 'system' ? (system.matches ? 'dark' : 'light') : prefs.theme
+    }
+    apply()
+    system.addEventListener('change', apply)
+    return () => system.removeEventListener('change', apply)
+  }, [prefs.theme])
   const [width, setWidth] = useState(window.innerWidth)
   const [drawer, setDrawer] = useState(false)
   const [mobilePreview, setMobilePreview] = useState(false)

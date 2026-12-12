@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { listEntries, type Entry, type LocationRef, type Place } from '../sources'
-import { compareEntries, type FileOrder } from '../sources/fileQuery'
+import { compareEntries, initialQuery, type FileOrder } from '../sources/fileQuery'
 
-type Branch = { open: boolean; children?: Entry[]; error?: string }
+export type Branch = { open: boolean; children?: Entry[]; error?: string }
 export type TreeRow = {
   entry: Entry
   parents: LocationRef[]
@@ -18,6 +18,15 @@ export function useTree(
   { sort, descending }: FileOrder,
 ) {
   const [branches, setBranches] = useState(new Map<string, Branch>())
+  const snapshots = useRef(new WeakMap<Entry[], Map<string, Branch>>())
+  const prior = useRef(entries)
+  useLayoutEffect(() => {
+    const saved = snapshots.current.get(entries)
+    if (prior.current !== entries && saved && !branches.size) setBranches(saved)
+    else if (entries.length && branches.size)
+      snapshots.current.set(entries, new Map([...branches].filter(([, b]) => b.children)))
+    prior.current = entries
+  }, [entries, branches])
   const active = useRef(new Map<string, AbortController>())
   const scan = useRef<AbortController | null>(null)
   const [scanning, setScanning] = useState(false)
@@ -58,7 +67,11 @@ export function useTree(
 
   const rows = useMemo(() => {
     const result: TreeRow[] = []
-    const compare = sort === 'name' && !descending ? null : compareEntries({ sort, descending })
+    // Folder scans and expanded branches already arrive in the default order.
+    const compare =
+      sort === initialQuery.sort && descending === initialQuery.descending
+        ? null
+        : compareEntries({ sort, descending })
     const visit = (items: Entry[], parents: LocationRef[]) => {
       for (const entry of compare ? [...items].sort(compare) : items) {
         const branch = entry.directory ? branches.get(entry.url) : undefined
@@ -115,7 +128,7 @@ export function useTree(
     } else void expand(entry, true)
   }
   // Only traverse descendants on explicit request. Bound concurrent directory reads on remote sources.
-  async function expandLevels(roots: Entry[], depth: number) {
+  async function expandLevels(roots: Entry[], depth: number, refresh = false) {
     if (scan.current || !place) return
     const controller = new AbortController()
     scan.current = controller
@@ -125,7 +138,9 @@ export function useTree(
       for (let n = 0; n < depth && level.length && !controller.signal.aborted; n++) {
         const next: Entry[] = []
         for (let i = 0; i < level.length && !controller.signal.aborted; i += 4) {
-          const groups = await Promise.all(level.slice(i, i + 4).map((entry) => expand(entry)))
+          const groups = await Promise.all(
+            level.slice(i, i + 4).map((entry) => expand(entry, refresh)),
+          )
           for (const group of groups)
             for (const child of group) if (child.directory) next.push(child)
         }
@@ -138,5 +153,10 @@ export function useTree(
       }
     }
   }
-  return { rows, clear, stop, toggle, expandLevels, scanning, remember }
+  function refreshOpen() {
+    if (scanning) return
+    const open = rows.filter((row) => row.branch?.open).map((row) => row.entry)
+    if (open.length) void expandLevels(open, 1, true)
+  }
+  return { rows, branches, clear, stop, toggle, expandLevels, scanning, remember, refreshOpen }
 }

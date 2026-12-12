@@ -4,7 +4,7 @@ import { open, stat } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { byteRange } from '../sharing/byte-range.mjs'
-import { supportsThumbnail } from '../sharing/thumbnail-types.mjs'
+import { supportsThumbnail, thumbnailOptions } from '../sharing/thumbnail-types.mjs'
 
 const types = {
   jpg: 'image/jpeg',
@@ -52,12 +52,18 @@ export async function fileResponse(request, library, getThumbnail) {
       return new Response(null, { status: 404 })
     }
     if (new URL(request.url).searchParams.get('thumbnail') === '1') {
-      const thumb = supportsThumbnail(target) && (await getThumbnail?.(target, request.signal))
+      const thumb =
+        supportsThumbnail(target) &&
+        (await getThumbnail?.(target, request.signal, thumbnailOptions(request.url, target)))
       if (!thumb || (await library.resolveUrl(request.url)) !== target)
         return new Response(null, { status: 404 })
       return new Response(request.method === 'HEAD' ? null : thumb.data, {
         headers: {
           'Content-Type': thumb.mime,
+          ...(thumb.duration ? {
+            'X-Video-Duration': String(thumb.duration),
+            'Access-Control-Expose-Headers': 'X-Video-Duration',
+          } : {}),
           'Content-Length': String(thumb.data.length),
           'Cache-Control': 'no-store',
           'Access-Control-Allow-Origin': 'view-app://app',
@@ -81,7 +87,10 @@ export async function fileResponse(request, library, getThumbnail) {
     if (request.headers.has('range')) {
       range = byteRange(request.headers.get('range'), info.size)
       if (!range)
-        return new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */' + info.size } })
+        return new Response(null, {
+          status: 416,
+          headers: { 'Content-Range': 'bytes */' + info.size },
+        })
       const { start, end } = range
       headers.set('Content-Range', 'bytes ' + start + '-' + end + '/' + info.size)
       headers.set('Content-Length', String(end - start + 1))

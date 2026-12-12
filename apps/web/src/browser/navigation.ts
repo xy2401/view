@@ -1,9 +1,11 @@
 import type { LocationRef, Place } from '../sources/types'
+import { isVirtual } from '../sources/browserFiles'
 import { normalizeRemoteUrl } from '../sources/remote'
 
 export type Directory = { place: Place; trail: LocationRef[] }
 
 export function addressOf({ place, trail }: Directory): string {
+  if (place.kind === 'browser' || place.kind === 'offline') return trail.map(c => c.name).join(' / ')
   if (place.kind !== 'local') return trail.at(-1)!.url
   const root = place.localPath ?? place.name
   const separator = root.includes('\\') ? '\\' : '/'
@@ -12,12 +14,13 @@ export function addressOf({ place, trail }: Directory): string {
   )
 }
 
-// Typed paths can navigate an existing grant. A new local root still requires the native picker.
+// Resolve known roots here to retain their breadcrumbs and navigation history.
 export function findDirectory(raw: string, places: Place[]): Directory | null {
   const address = raw.trim()
   if (!address) return null
   const remote = /^https?:\/\//i.test(address) ? new URL(normalizeRemoteUrl(address)) : null
   for (const place of places) {
+    if (isVirtual(place)) continue
     const trail: LocationRef[] = [place]
     const root = new URL(place.url)
     let segments: string[]

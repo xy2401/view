@@ -6,7 +6,7 @@ export function captureVideoFrame(
   format: 'image/png' | 'image/webp',
   signal?: AbortSignal,
 ) {
-  return new Promise<string | null>((resolve) => {
+  return new Promise<{ image: string; duration?: number } | null>((resolve) => {
     if (signal?.aborted) return resolve(null)
     const video = document.createElement('video')
     const cancel = () => finish(null)
@@ -15,9 +15,10 @@ export function captureVideoFrame(
       window.clearTimeout(timeout)
       signal?.removeEventListener('abort', cancel)
       video.onloadedmetadata = video.onloadeddata = video.onseeked = video.onerror = null
+      const duration = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : undefined
       video.removeAttribute('src')
       video.load()
-      resolve(result)
+      resolve(result ? { image: result, duration } : null)
     }
     function draw() {
       const { videoWidth: w, videoHeight: h } = video

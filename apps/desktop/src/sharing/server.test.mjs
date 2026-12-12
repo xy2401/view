@@ -100,6 +100,9 @@ test('advertise thumbnails lazily and serve them only from a current, authorized
   t.after(() => rm(directory, { recursive: true, force: true }))
   const photo = path.join(directory, '旅行 & 照片.JPG')
   const cache = path.join(directory, 'cache')
+  const profile = path.join(directory, 'view2401')
+  await mkdir(profile)
+  await writeFile(path.join(profile, 'locations.json'), '[]')
   const original = Buffer.from('original image bytes')
   const smaller = Buffer.from('preview')
   await Promise.all([
@@ -118,7 +121,12 @@ test('advertise thumbnails lazily and serve them only from a current, authorized
     webRoot: directory,
     getShares: () => shares,
     accessKey: 'test',
-    thumbnailCacheDirectory: cache,
+    privateDirectories: [profile, cache],
+    getDimensions: async (files, signal) => {
+      assert.ok(signal instanceof AbortSignal)
+      if (revokeDuringDecode) shares = []
+      return files.map((file) => file && { width: 160, height: 90 })
+    },
     getThumbnail: async (file, root, signal) => {
       calls.push(file)
       assert.equal(root, directory)
@@ -140,8 +148,31 @@ test('advertise thumbnails lazily and serve them only from a current, authorized
   const cookie = session.headers.get('set-cookie').split(';')[0]
   const read = (url, method = 'GET') => fetch(origin + url, { headers: { Cookie: cookie }, method })
   const listing = await (await read('/files/home/')).text()
+  assert.match(listing, /view-image-dimensions/)
+  assert.doesNotMatch(listing, /view2401/)
+  assert.equal((await read('/files/home/view2401/locations.json')).status, 404)
+  const dimensions = (names, session = cookie) =>
+    fetch(origin + '/files/home/?dimensions=1', {
+      method: 'POST',
+      headers: { Cookie: session, 'Content-Type': 'application/json' },
+      body: JSON.stringify(names),
+    })
+  const name = encodeURIComponent(path.basename(photo))
+  assert.equal((await dimensions([name], '')).status, 401)
+  assert.equal((await dimensions(['..%2Foutside.jpg'])).status, 400)
+  assert.equal((await dimensions(Array(49).fill(name))).status, 400)
+  assert.deepEqual(
+    await (await dimensions([name, 'notes.txt', 'album.jpg', 'missing.png'])).json(),
+    [{ width: 160, height: 90 }, null, null, null],
+  )
+  revokeDuringDecode = true
+  assert.equal((await dimensions([name])).status, 404)
+  revokeDuringDecode = false
+  shares = [home]
   assert.ok(
-    listing.includes('data-thumbnail="' + encodeURIComponent(path.basename(photo)) + '?thumbnail=1"'),
+    listing.includes(
+      'data-thumbnail="' + encodeURIComponent(path.basename(photo)) + '?thumbnail=1"',
+    ),
   )
   assert.ok(
     listing.includes(
@@ -194,4 +225,69 @@ test('advertise thumbnails lazily and serve them only from a current, authorized
   assert.equal((await read(thumbnail)).status, 404)
   assert.equal((await read(thumbnail)).status, 404)
   assert.equal(calls.length, count + 1)
+})
+
+test('large indexes, details and covers are limited to the active share and direct children', async (t) => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'view-index-')))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const album = path.join(root, 'album')
+  await mkdir(album)
+  await Promise.all(
+    Array.from({ length: 195 }, (_, i) => writeFile(path.join(album, i + '.png'), 'photo')),
+  )
+  await mkdir(path.join(album, 'sub'))
+  await writeFile(path.join(root, 'private.txt'), 'secret')
+  let shares = [{ id: 'gallery', name: 'Gallery', path: album }]
+  let revoke = false
+  const summary = { names: ['0.png'], images: 195, videos: 0 }
+  const server = await startSharing({
+    webRoot: root,
+    host: '127.0.0.1',
+    getShares: () => shares,
+    accessKey: 'key',
+    getCover: async (dir) => {
+      assert.equal(dir, album)
+      if (revoke) shares = []
+      return summary
+    },
+    getThumbnail: async () => null,
+    getDimensions: async () => [],
+  })
+  t.after(() => server.stop())
+  const origin = 'http://127.0.0.1:' + server.port
+  const folder = origin + '/files/gallery/'
+  const session = await fetch(origin + '/api/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ key: 'key' }),
+  })
+  const Cookie = session.headers.get('set-cookie').split(';')[0]
+  const details = (names, token = Cookie) =>
+    fetch(folder + '?details=1', {
+      method: 'POST',
+      headers: { Cookie: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify(names),
+    })
+  const cover = () => fetch(folder + '?cover=1', { headers: { Cookie } })
+  assert.equal((await fetch(folder + '?cover=1')).status, 401)
+  assert.equal((await details(['0.png'], '')).status, 401)
+  const index = await fetch(folder, { headers: { Cookie, 'X-View-Index': '1' } })
+  assert.equal(index.headers.get('cache-control'), 'no-store')
+  const { names, dimensions } = await index.json()
+  assert.equal(names.length, 196)
+  assert.equal(dimensions, true)
+  assert.equal(Object.fromEntries(names).sub, 1)
+  assert.equal(Object.fromEntries(names)['0.png'], 2)
+  const [photo, missing, sub] = await (await details(['1.png', 'gone', 'sub'])).json()
+  assert.equal(photo.size, 5)
+  assert.equal(photo.fileId, undefined)
+  assert.equal(missing, null)
+  assert.equal(sub.directory, true)
+  for (const bad of [['../private.txt'], ['sub/a'], [null], Array(257).fill('1.png')]) {
+    assert.equal((await details(bad)).status, 400)
+  }
+  assert.deepEqual(await (await cover()).json(), summary)
+  revoke = true
+  assert.equal((await cover()).status, 404)
+  assert.equal((await details(['0.png'])).status, 404)
 })

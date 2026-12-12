@@ -1,26 +1,256 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Grid2X2, Maximize, RotateCw, ZoomIn, ZoomOut } from 'lucide-react'
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type RefObject } from 'react'
+import { Grid2X2, Maximize, Pause, Play, RotateCw, ZoomIn, ZoomOut } from 'lucide-react'
+
+import type { Entry } from '../sources'
+import { cachedPhoto, photoKey, requestPhoto, type Photo } from './photoCache'
+import type { Command } from '../settings/browsing'
+
+export type PhotoFrame = {
+  nodes: HTMLImageElement[]
+  display?: {
+    width: number
+    height: number
+    toolbar: number
+    left: number
+    top: number
+    checked: boolean
+  }
+}
+
+export function PhotoPlaceholder({
+  previous,
+  entry,
+}: {
+  previous: PhotoFrame | null
+  entry: Entry
+}) {
+  const host = useRef<HTMLDivElement>(null)
+  const [display, setDisplay] = useState(previous?.display)
+  useLayoutEffect(() => {
+    // The outgoing canvas records its last geometry during unmount.
+    if (previous?.display !== display) {
+      setDisplay(previous?.display)
+      return
+    }
+    if (previous && host.current) {
+      host.current.replaceChildren(...previous.nodes)
+      if (display) host.current.parentElement?.scrollTo(display.left, display.top)
+    }
+  }, [previous, display])
+  if (display)
+    return (
+      <>
+        <div aria-hidden="true" style={{ height: display.toolbar, flex: 'none' }} />
+        <div className="image-frame holding" aria-hidden="true">
+          <div
+            ref={host}
+            className={'image-canvas' + (display.checked ? ' checkerboard' : '')}
+            style={{ width: display.width, height: display.height }}
+          />
+        </div>
+      </>
+    )
+  return (
+    <div aria-hidden="true" className="photo-hold" ref={host}>
+      {!previous && entry.thumbnailUrl && <img src={entry.thumbnailUrl} alt="" />}
+    </div>
+  )
+}
+
+export type ImageCommand = Command | 'zoomIn' | 'zoomOut'
+export type ImageToolState = { percent: number; fitted: boolean; upgradeFailed?: boolean }
+
+interface ImageToolProps {
+  coverAction: React.ReactNode
+  commands: RefObject<((cmd: ImageCommand) => void) | null>
+  playing: boolean
+  togglePlay?: () => void
+  checked: boolean
+  onCheckerboard: (value: boolean) => void
+}
+
+export function ImageTools({
+  state,
+  commands,
+  checked,
+  onCheckerboard,
+  playing,
+  togglePlay,
+  coverAction,
+}: ImageToolProps & { state: ImageToolState }) {
+  return (
+    <>
+      <button
+        className="icon-btn"
+        title="缩小"
+        aria-label="缩小"
+        onClick={() => commands.current?.('zoomOut')}
+      >
+        <ZoomOut />
+      </button>
+      <button
+        className="text-btn"
+        title="原始尺寸"
+        aria-label="原始尺寸"
+        onClick={() => commands.current?.('actual')}
+      >
+        {state.percent}%
+      </button>
+      <button
+        className="icon-btn"
+        title="放大"
+        aria-label="放大"
+        onClick={() => commands.current?.('zoomIn')}
+      >
+        <ZoomIn />
+      </button>
+      <button
+        className="icon-btn"
+        title="适应窗口"
+        aria-label="适应窗口"
+        aria-pressed={state.fitted}
+        onClick={() => commands.current?.('fit')}
+      >
+        <Maximize />
+      </button>
+      <button
+        className="icon-btn"
+        title="旋转 90°"
+        aria-label="旋转 90°"
+        onClick={() => commands.current?.('rotate')}
+      >
+        <RotateCw />
+      </button>
+      <button
+        className="icon-btn"
+        title="透明背景棋盘格"
+        aria-label="透明背景棋盘格"
+        aria-pressed={checked}
+        onClick={() => onCheckerboard(!checked)}
+      >
+        <Grid2X2 />
+      </button>
+      {togglePlay && (
+        <button
+          className="icon-btn"
+          aria-label={playing ? '暂停幻灯片' : '播放幻灯片'}
+          title={playing ? '暂停幻灯片' : '播放幻灯片'}
+          aria-pressed={playing}
+          onClick={togglePlay}
+        >
+          {playing ? <Pause /> : <Play />}
+        </button>
+      )}
+      {state.upgradeFailed && <span role="status">原图加载失败，保留预览</span>}
+      {coverAction}
+    </>
+  )
+}
+
+type PageState = {
+  key?: string
+  photo?: Photo
+  failed?: boolean
+  upgradeFailed?: boolean
+}
+
+function usePagePhoto(entry?: Entry, crossOrigin?: 'anonymous') {
+  const key = entry && photoKey(entry)
+  const initial = () => ({ key, photo: entry && cachedPhoto(entry) })
+  const [state, setState] = useState<PageState>(initial)
+  if (state.key !== key) setState(initial())
+  useLayoutEffect(() => {
+    if (!entry || state.photo || state.failed) return
+    let active = true
+    void requestPhoto(entry, false, crossOrigin)
+      .then((photo) => {
+        if (active) setState({ key, photo })
+      })
+      .catch(() => {
+        if (active) setState({ key, failed: true })
+      })
+    return () => {
+      active = false
+    }
+  }, [entry, key, crossOrigin, state])
+  return { entry, crossOrigin, state, setState }
+}
+
+function useOriginal(
+  { entry, crossOrigin, state, setState }: ReturnType<typeof usePagePhoto>,
+  scale: number,
+) {
+  useEffect(() => {
+    const { photo, upgradeFailed, key } = state
+    if (!entry || !photo?.reduced || upgradeFailed || !scale) return
+    const density = Math.max(1, devicePixelRatio)
+    if (scale !== 1 && scale * density * photo.width <= photo.node.naturalWidth * 1.02) return
+    let active = true
+    void requestPhoto(entry, false, crossOrigin, true)
+      .then((next) => {
+        if (active) setState({ key, photo: next })
+      })
+      .catch(() => {
+        if (active) setState({ ...state, upgradeFailed: true })
+      })
+    return () => {
+      active = false
+    }
+  }, [state, scale, entry, crossOrigin, setState])
+}
+
+function placePhoto(photo: Photo, scale: number, rotation: number, center: number) {
+  Object.assign(photo.node.style, {
+    left: center + 'px',
+    width: photo.width * scale + 'px',
+    height: photo.height * scale + 'px',
+    transform: 'translate(-50%, -50%) rotate(' + rotation + 'deg)',
+  })
+}
 
 export function ImagePreview({
+  coverAction,
   fullscreen,
-  url,
-  name,
+  onToolsChange,
+  entry,
+  companion,
+  previous,
+  commands,
+  playing,
+  togglePlay,
+  ready,
   checked,
   onCheckerboard,
   crossOrigin,
   onError,
-}: {
+}: ImageToolProps & {
   fullscreen: boolean
-  url: string
-  name: string
-  checked: boolean
-  onCheckerboard: (value: boolean) => void
+  onToolsChange?: (state: ImageToolState) => void
+  entry: Entry
+  companion?: Entry
+  previous: PhotoFrame | null
+  ready: (photo: PhotoFrame) => void
   crossOrigin?: 'anonymous'
   onError: () => void
 }) {
   const frame = useRef<HTMLDivElement>(null)
+  const touches = useRef(new Map<number, { x: number; y: number }>())
   const drag = useRef<[number, number] | null>(null)
-  const [size, setSize] = useState<[number, number]>([0, 0])
+  const left = usePagePhoto(entry, crossOrigin)
+  const right = usePagePhoto(companion, crossOrigin)
+  const photo = left.state.photo
+  const other = right.state.photo
+  const size = photo ? [photo.width, photo.height] : [0, 0]
+  const host = useRef<HTMLDivElement>(null)
+  const failed = useEffectEvent(onError)
+  const shown = useEffectEvent(ready)
+  // Keep the outgoing spread until both new pages have decoded. Toggling the
+  // book button on an already visible page should never clear that page.
+  const visible =
+    !!photo && (!companion || !!other || !!right.state.failed || previous?.nodes[0] === photo.node)
+  useLayoutEffect(() => {
+    if (left.state.failed) failed()
+  }, [left.state.failed])
   const [viewport, setViewport] = useState([0, 0])
   const [rotation, setRotation] = useState(0)
   // Enter fullscreen fitted to the display and keep the pane's zoom for the return trip.
@@ -28,16 +258,73 @@ export function ImagePreview({
   const screenZoom = useState<number | null>(null)
   const [zoom, setZoom] = fullscreen ? screenZoom : paneZoom
   const anchor = useRef<{ x: number; y: number; u: number; v: number } | null>(null)
-  useEffect(() => {
-    const node = frame.current!
-    const observer = new ResizeObserver(() => setViewport([node.clientWidth, node.clientHeight]))
+  useLayoutEffect(() => {
+    const node = frame.current
+    if (!node || !visible) return
+    // Split panes can be fractional CSS pixels wide. Rounding up via clientWidth
+    // can create scrollbars even in fit mode on high-DPI screens.
+    const measure = () => {
+      const { width, height } = node.getBoundingClientRect()
+      setViewport((size) => (size[0] === width && size[1] === height ? size : [width, height]))
+    }
+    measure()
+    const observer = new ResizeObserver(measure)
     observer.observe(node)
     return () => observer.disconnect()
-  }, [])
+  }, [visible])
+  // Match the height of each scan after rotation, keeping the original aspect ratios.
   const [w, h] = rotation % 180 ? [size[1], size[0]] : size
-  const fit = w && h ? Math.min(viewport[0] / w, viewport[1] / h) : 1
-  const scale = zoom ?? (fullscreen ? fit : Math.min(1, fit))
-  function change(factor: number, clientX?: number, clientY?: number) {
+  const ratio = other ? h / (rotation % 180 ? other.width : other.height) : 0
+  const facingWidth = other ? (rotation % 180 ? other.height : other.width) * ratio : 0
+  const gap = other ? 4 : 0
+  const fit = w && h ? Math.min((viewport[0] - gap) / (w + facingWidth), viewport[1] / h) : 1
+  const scale = zoom ?? (fullscreen ? Math.max(0, fit) : Math.min(1, fit))
+  useOriginal(left, scale)
+  useOriginal(right, scale * ratio)
+  const upgradeFailed = left.state.upgradeFailed || right.state.upgradeFailed
+  useLayoutEffect(() => {
+    if (!visible || !photo || !host.current) return
+    const nodes = [photo.node]
+    photo.node.alt = entry.name
+    if (other && companion) {
+      other.node.alt = companion.name
+      nodes.push(other.node)
+    }
+    host.current.replaceChildren(...nodes)
+    const current: PhotoFrame = { nodes }
+    shown(current)
+    const node = frame.current!
+    const canvas = host.current.parentElement!
+    return () => {
+      current.display = {
+        width: canvas.offsetWidth,
+        height: canvas.offsetHeight,
+        toolbar: node.getBoundingClientRect().top - node.parentElement!.getBoundingClientRect().top,
+        left: node.scrollLeft,
+        top: node.scrollTop,
+        checked: canvas.classList.contains('checkerboard'),
+      }
+    }
+  }, [visible, entry, photo, other, companion])
+  useLayoutEffect(() => {
+    if (!visible || !photo) return
+    placePhoto(photo, scale, rotation, (w * scale) / 2)
+    if (other) placePhoto(other, scale * ratio, rotation, (w + facingWidth / 2) * scale + gap)
+  }, [visible, scale, photo, other, rotation, w, facingWidth, ratio, gap])
+  useLayoutEffect(() => {
+    if (!visible) return
+    commands.current = (cmd) => {
+      if (cmd === 'zoomOut') change(0.8)
+      if (cmd === 'zoomIn') change(1.25)
+      if (cmd === 'fit') setZoom(null)
+      if (cmd === 'actual') setZoom(1)
+      if (cmd === 'rotate') setRotation((v) => (v + 90) % 360)
+    }
+    return () => {
+      commands.current = null
+    }
+  }, [commands, visible, fullscreen, scale, w])
+  function change(factor: number, clientX?: number, clientY?: number, dx = 0, dy = 0) {
     const node = frame.current!
     const rect = node.getBoundingClientRect()
     const canvas = node.firstElementChild!.getBoundingClientRect()
@@ -45,8 +332,8 @@ export function ImagePreview({
     const y = clientY ?? rect.top + node.clientHeight / 2
     if (!canvas.width || !canvas.height) return
     anchor.current = {
-      x,
-      y,
+      x: x + dx,
+      y: y + dy,
       u: (x - canvas.left) / canvas.width,
       v: (y - canvas.top) / canvas.height,
     }
@@ -64,7 +351,8 @@ export function ImagePreview({
     )
   }, [scale])
   useEffect(() => {
-    const node = frame.current!
+    const node = frame.current
+    if (!node) return
     function wheel(event: WheelEvent) {
       if (!(event.ctrlKey || event.metaKey || event.altKey) || !event.deltaY) return
       event.preventDefault()
@@ -73,62 +361,64 @@ export function ImagePreview({
     node.addEventListener('wheel', wheel, { passive: false })
     return () => node.removeEventListener('wheel', wheel)
   })
+  const percent = Math.round(scale * 100)
+  const fitted = zoom === null
+  useLayoutEffect(() => {
+    if (fullscreen && visible && scale) onToolsChange?.({ percent, fitted, upgradeFailed })
+  }, [fullscreen, visible, scale, percent, fitted, upgradeFailed, onToolsChange])
+  if (!visible) return <PhotoPlaceholder previous={previous} entry={entry} />
   return (
     <>
-      <div className="media-tools" role="toolbar" aria-label="图片工具">
-        <button className="icon-btn" title="缩小" aria-label="缩小" onClick={() => change(0.8)}>
-          <ZoomOut />
-        </button>
-        <button
-          className="text-btn"
-          title="原始尺寸"
-          aria-label="原始尺寸"
-          onClick={() => setZoom(1)}
-        >
-          {Math.round(scale * 100)}%
-        </button>
-        <button className="icon-btn" title="放大" aria-label="放大" onClick={() => change(1.25)}>
-          <ZoomIn />
-        </button>
-        <button
-          className="icon-btn"
-          title="适应窗口"
-          aria-label="适应窗口"
-          aria-pressed={zoom === null}
-          onClick={() => setZoom(null)}
-        >
-          <Maximize />
-        </button>
-        <button
-          className="icon-btn"
-          title="旋转 90°"
-          aria-label="旋转 90°"
-          onClick={() => setRotation((rotation + 90) % 360)}
-        >
-          <RotateCw />
-        </button>
-        <button
-          className="icon-btn"
-          title="透明背景棋盘格"
-          aria-label="透明背景棋盘格"
-          aria-pressed={checked}
-          onClick={() => onCheckerboard(!checked)}
-        >
-          <Grid2X2 />
-        </button>
-        {!!w && (
+      {!fullscreen && (
+        <div className="media-tools" role="toolbar" aria-label="图片工具">
+          <ImageTools
+            state={{ percent, fitted, upgradeFailed }}
+            commands={commands}
+            checked={checked}
+            onCheckerboard={onCheckerboard}
+            playing={playing}
+            togglePlay={togglePlay}
+            coverAction={coverAction}
+          />
           <small>
             {size[0]} × {size[1]}
           </small>
-        )}
-      </div>
+        </div>
+      )}
       <div
         className="image-frame"
         ref={frame}
+        onDoubleClick={(e) => {
+          const rect = e.currentTarget.firstElementChild!.getBoundingClientRect()
+          if (
+            e.clientX < rect.left ||
+            e.clientX > rect.right ||
+            e.clientY < rect.top ||
+            e.clientY > rect.bottom
+          )
+            return
+          e.preventDefault()
+          e.stopPropagation()
+          if (zoom !== null) setZoom(null)
+          else change(Math.max(2, 1 / scale), e.clientX, e.clientY)
+        }}
+        onMouseDown={(e) => {
+          if (e.button === 1) {
+            e.preventDefault()
+            setZoom(zoom === 1 ? null : 1)
+          }
+        }}
+        onAuxClick={(e) => {
+          if (e.button === 1) e.preventDefault()
+        }}
         onPointerDown={(e) => {
           const node = e.currentTarget
+          if (e.pointerType === 'touch') {
+            touches.current.set(e.pointerId, { x: e.clientX, y: e.clientY })
+            node.setPointerCapture(e.pointerId)
+            return
+          }
           if (
-            e.pointerType !== 'mouse' ||
             e.button !== 0 ||
             (node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight)
           )
@@ -137,31 +427,44 @@ export function ImagePreview({
           node.setPointerCapture(e.pointerId)
         }}
         onPointerMove={(e) => {
-          if (drag.current && e.currentTarget.hasPointerCapture(e.pointerId))
+          const points = touches.current
+          const prev = points.get(e.pointerId)
+          if (prev) {
+            const dx = e.clientX - prev.x
+            const dy = e.clientY - prev.y
+            const other = [...points].find(([id]) => id !== e.pointerId)?.[1]
+            if (other && points.size === 2) {
+              const old = Math.hypot(other.x - prev.x, other.y - prev.y)
+              const distance = Math.hypot(other.x - e.clientX, other.y - e.clientY)
+              if (old > 2 && distance > 2)
+                change(
+                  distance / old,
+                  (prev.x + other.x) / 2,
+                  (prev.y + other.y) / 2,
+                  dx / 2,
+                  dy / 2,
+                )
+            } else if (!other) e.currentTarget.scrollBy(-dx, -dy)
+            points.set(e.pointerId, { x: e.clientX, y: e.clientY })
+          } else if (drag.current && e.currentTarget.hasPointerCapture(e.pointerId))
             e.currentTarget.scrollTo(drag.current[0] - e.clientX, drag.current[1] - e.clientY)
         }}
-        onLostPointerCapture={() => {
+        onLostPointerCapture={(e) => {
+          touches.current.delete(e.pointerId)
           drag.current = null
         }}
       >
         <div
           className={'image-canvas' + (checked ? ' checkerboard' : '')}
-          style={{ width: w * scale, height: h * scale }}
+          style={{ width: (w + facingWidth) * scale + gap, height: h * scale }}
         >
-          <img
-            src={url}
-            alt={name}
-            crossOrigin={crossOrigin}
-            draggable={false}
-            style={{
-              width: size[0] * scale,
-              height: size[1] * scale,
-              transform: 'translate(-50%, -50%) rotate(' + rotation + 'deg)',
-            }}
-            onLoad={(e) => setSize([e.currentTarget.naturalWidth, e.currentTarget.naturalHeight])}
-            onError={onError}
-          />
+          <div ref={host} />
         </div>
+        {right.state.failed && (
+          <span className="speed-hint" role="status">
+            右页加载失败
+          </span>
+        )}
       </div>
     </>
   )

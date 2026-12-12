@@ -1,53 +1,20 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { readFile, readdir } from 'node:fs/promises'
-import { createServer } from 'node:http'
-import { extname, sep } from 'node:path'
+import { readFile } from 'node:fs/promises'
+import { listen, serveStatic } from './static-server.mjs'
 import { test } from 'node:test'
 import { chromium } from 'playwright'
 import { byteRange } from '../../apps/desktop/src/sharing/byte-range.mjs'
 
-const web = new URL('../../apps/web/dist/', import.meta.url)
 const fixtures = new URL('./fixtures/', import.meta.url)
-
-async function listen(t, handler) {
-  const server = createServer(handler)
-  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve))
-  t.after(
-    () =>
-      new Promise((resolve, reject) => {
-        server.close((error) => (error ? reject(error) : resolve()))
-        server.closeAllConnections()
-      }),
-  )
-  return 'http://127.0.0.1:' + server.address().port
-}
-
-async function serveStatic(t, requests) {
-  const files = new Set((await readdir(web, { recursive: true })).map(name => name.replaceAll(sep, '/')))
-  const types = {
-    '.html': 'text/html',
-    '.js': 'text/javascript',
-    '.mjs': 'text/javascript',
-    '.json': 'application/json',
-    '.css': 'text/css',
-    '.woff': 'font/woff',
-  }
-  return listen(t, async (req, res) => {
-    requests.push({ url: req.url, auth: req.headers.authorization })
-    const pathname = new URL(req.url, 'http://localhost').pathname
-    if (!pathname.startsWith('/view/')) return res.writeHead(404).end()
-    const name = pathname.slice('/view/'.length) || 'index.html'
-    if (!files.has(name)) return res.writeHead(404).end()
-    const body = await readFile(new URL(name, web))
-    res.writeHead(200, { 'Content-Type': types[extname(name)] ?? 'application/octet-stream' }).end(body)
-  })
-}
 
 async function serveDav(t, app, authorization, requests) {
   // seek.webm is a three-second 48×32 VP8 test pattern generated with FFmpeg testsrc2.
   const items = new Map([
     ['photo.png', ['image/png', await readFile(new URL('magika/magika_test.png', fixtures))]],
+    ['large.png', ['image/png', Buffer.concat([
+      await readFile(new URL('magika/magika_test.png', fixtures)), Buffer.alloc(64 * 1024),
+    ])]],
     ['seek.webm', ['video/webm', await readFile(new URL('seek.webm', fixtures))]],
     ['notes.html', ['text/html', Buffer.from('<h1>Private DAV reading notes</h1>')]],
     ['plans/doc.pdf', ['application/pdf', await readFile(new URL('magika/magika_test.pdf', fixtures))]],
@@ -55,7 +22,8 @@ async function serveDav(t, app, authorization, requests) {
   const fileEntry = ([name, [mime, data]]) => `
     <d:response><d:href>/private/${name}</d:href>
       <d:propstat><d:prop><d:resourcetype/><d:getcontenttype>${mime}</d:getcontenttype>
-      <d:getcontentlength>${name === 'notes.html' ? '' : data.length}</d:getcontentlength></d:prop>
+      <d:getcontentlength>${name === 'notes.html' ? '' : data.length}</d:getcontentlength>
+      <d:getlastmodified>Fri, 04 Dec 2026 10:00:00 GMT</d:getlastmodified></d:prop>
       <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
   const folderEntry =
     '<d:response><d:href>/private/plans/</d:href><d:propstat><d:prop>' +
@@ -193,6 +161,11 @@ test(
       await node.decode()
       return [node.naturalWidth, node.naturalHeight]
     }), [48, 32])
+    await page.getByRole('button', { name: '瀑布流视图' }).click()
+    await page.locator('.masonry-block:not([data-pending])').waitFor()
+    assert(davRequests.some((r) => r.url === '/private/large.png' && r.range === 'bytes=0-32767' &&
+      r.auth === 'Basic ' + token && r.status === 206))
+    await page.waitForFunction(() => localStorage.getItem('view.imageRatios.v1'))
     await page.getByRole('button', { name: '列表视图' }).click()
     assert(!appRequests.some((r) => r.url.includes('/__view_dav__/')))
     await page.locator('.inspector').getByRole('button', { name: '收藏文件' }).click()
@@ -226,6 +199,7 @@ test(
     await video.evaluate(
       (node) =>
         new Promise((resolve) => {
+          node.pause()
           node.addEventListener('seeked', resolve, { once: true })
           node.currentTime = 2
         }),
@@ -334,8 +308,12 @@ test(
     await otherTab.getByRole('button', { name: /photo\.png/ }).waitFor()
     assert.equal(await otherTab.evaluate(async (url) => (await fetch(url)).status, photoUrl), 401)
     await otherTab.close()
+    const plans = page.getByRole('treeitem', { name: 'plans' })
+    await page.getByRole('button', { name: '定位当前目录' }).click()
+    await plans.waitFor()
     await page.getByRole('button', { name: '退出登录' }).click()
     await login.waitFor()
+    assert.equal(await plans.count(), 0)
     assert.equal(await page.evaluate(async (url) => (await fetch(url)).status, photoUrl), 401)
   },
 )

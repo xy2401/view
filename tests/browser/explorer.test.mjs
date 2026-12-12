@@ -6,6 +6,7 @@ import { chromium } from 'playwright'
 import { startSharing } from '../../apps/desktop/src/sharing/server.mjs'
 
 const webRoot = fileURLToPath(new URL('../../apps/web/dist/', import.meta.url))
+const locate = (page) => page.getByRole('button', { name: '定位当前目录', exact: true })
 
 async function explorer(t, init, arg) {
   const server = await startSharing({
@@ -28,6 +29,7 @@ async function explorer(t, init, arg) {
       state: async () => ({ favorites: [root], shares: [], server: null }),
       takeOpenTarget: async () => null,
       onOpenTarget: () => () => {},
+      openFolderAddress: async (localPath) => ({ ...root, localPath }),
       list: () => [],
     }
   })
@@ -36,6 +38,381 @@ async function explorer(t, init, arg) {
   await page.locator('.location-open').click()
   return page
 }
+
+test('one toolbar keeps navigation, fullscreen and settings accessible at desktop and phone widths', async (t) => {
+  const page = await explorer(t, () => {})
+  const bar = page.locator('.topbar')
+  const button = (name) => bar.getByRole('button', { name, exact: true })
+  await button('应用全屏').waitFor()
+  await button('设置').waitFor()
+  assert.equal(await page.getByText('Browser is only you have').count(), 0)
+  const address = bar.getByLabel('地址栏', { exact: true })
+  assert((await bar.boundingBox()).y < 12)
+  for (const width of [1920, 1180, 880, 640, 390, 320]) {
+    await page.setViewportSize({ width, height: 760 })
+    const box = await bar.boundingBox()
+    assert(box.height < (width >= 640 ? 60 : 100))
+    assert(await bar.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    const input = await address.boundingBox()
+    const fullscreen = await button('应用全屏').boundingBox()
+    const settings = await button('设置').boundingBox()
+    assert(fullscreen.x < settings.x && settings.x + settings.width <= width)
+    if (width >= 640) {
+      assert(input.x + input.width < fullscreen.x)
+      assert(Math.abs(input.y + input.height / 2 - settings.y - settings.height / 2) < 2)
+    }
+  }
+  await button('设置').click()
+  await page.getByRole('dialog', { name: '设置' }).waitFor()
+  await page.keyboard.press('Escape')
+  await button('返回首页').click()
+  await page.locator('.location-open').waitFor()
+  assert.equal(await address.inputValue(), '')
+})
+
+test('the address bar edits the path and navigates visible and collapsed parents', async (t) => {
+  const page = await explorer(t, () => {})
+  const bar = page.locator('.topbar')
+  const address = bar.getByLabel('地址栏', { exact: true })
+  const path = bar.getByRole('navigation', { name: '当前位置' })
+  const folder = (name) => path.getByRole('button', { name, exact: true })
+  await page.keyboard.press('Control+l')
+  assert(
+    await address.evaluate(
+      (el) => el === document.activeElement && el.selectionStart === 0 && el.selectionEnd === el.value.length,
+    ),
+  )
+  await address.fill('D:/Documents/旅行/相册')
+  await address.press('Enter')
+  await folder('旅行').click()
+  assert.equal(await address.inputValue(), 'D:\\Documents\\旅行')
+  await folder('旅行').click()
+  await address.fill('D:/Documents/取消')
+  await address.press('Escape')
+  assert.equal(await address.inputValue(), 'D:\\Documents\\旅行')
+  await bar.getByRole('button', { name: '编辑地址' }).click()
+  await address.fill('D:/Documents/旅行/十二月/风景照片/西湖与苏堤的冬日相册')
+  await bar.getByRole('button', { name: '前往', exact: true }).click()
+  const current = folder('西湖与苏堤的冬日相册')
+  await current.waitFor()
+  await page.setViewportSize({ width: 350, height: 740 })
+  const parents = path.getByLabel('跳转到上级目录')
+  await parents.waitFor()
+  assert(await current.isVisible())
+  await page.setViewportSize({ width: 1400, height: 800 })
+  await folder('十二月').waitFor()
+  assert.equal(await parents.count(), 0)
+  await page.setViewportSize({ width: 350, height: 740 })
+  await parents.selectOption('1')
+  await folder('旅行').waitFor()
+  assert.equal(await address.inputValue(), 'D:\\Documents\\旅行')
+})
+
+test('the desktop address bar opens an HTTP index temporarily without opening the picker', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.openFolder = window.viewDesktop.openFolderAddress = async () => {
+      window.localOpen = true
+    }
+  })
+  const url = 'https://files.example.test/album/'
+  await page.route(url, (route) =>
+    route.fulfill({
+      headers: { 'Access-Control-Allow-Origin': '*' },
+      contentType: 'text/html',
+      body: '<title>Index of /album/</title><pre><a href="page.jpg">page.jpg</a></pre>',
+    }),
+  )
+  const address = page.getByLabel('地址栏', { exact: true })
+  await page.keyboard.press('Control+l')
+  await address.fill(url.slice(0, -1))
+  await address.press('Enter')
+  await page.locator('[data-entry-url$="/page.jpg"]').first().waitFor()
+  assert.equal(await address.inputValue(), url)
+  assert.equal(await page.evaluate(() => window.localOpen), undefined)
+  assert.equal(await page.getByRole('button', { name: 'HTTP 共享' }).count(), 0)
+  assert.equal(await page.getByRole('button', { name: '收藏当前文件夹' }).count(), 0)
+  await page.reload()
+  await page.getByRole('navigation', { name: '当前位置' }).waitFor()
+  assert.equal(await address.inputValue(), 'D:\\Documents')
+})
+
+test('the star beside the edit button toggles the current folder without submitting the address', async (t) => {
+  const page = await explorer(t, () => {
+    const state = window.viewDesktop.state
+    let favorite
+    window.viewDesktop.state = async () => {
+      const result = await state()
+      if (favorite) result.favorites.push(favorite)
+      return result
+    }
+    window.viewDesktop.setFavorite = async (url, active) => {
+      favorite = active ? { name: 'Album', url, localPath: 'D:\\Documents\\Album' } : null
+    }
+  })
+  const field = page.locator('.address-field')
+  const address = field.getByLabel('地址栏', { exact: true })
+  const button = (name) => field.getByRole('button', { name, exact: true })
+  const edit = button('编辑地址')
+  const add = button('收藏当前文件夹')
+  const remove = button('取消收藏当前文件夹')
+  assert.equal(await remove.getAttribute('aria-pressed'), 'true')
+  await address.fill('D:/Documents/Album')
+  await address.press('Enter')
+  assert.equal(await add.getAttribute('aria-pressed'), 'false')
+  assert.equal(await page.locator('.directory-actions .star-button').count(), 0)
+  for (const width of [1280, 320]) {
+    await page.setViewportSize({ width, height: 760 })
+    const star = await add.boundingBox()
+    const pencil = await edit.boundingBox()
+    assert(Math.abs(star.x + star.width - pencil.x) < 1 && star.y === pencil.y)
+  }
+  await add.click()
+  assert.equal(await remove.getAttribute('aria-pressed'), 'true')
+  await edit.click()
+  await address.fill('D:/Documents/Other')
+  assert.equal(await field.locator('.star-button').count(), 0)
+  await address.press('Escape')
+  await remove.click()
+  await add.waitFor()
+  assert.equal(await address.inputValue(), 'D:\\Documents\\Album')
+  await button('返回首页').click()
+  assert.equal(await field.locator('.star-button').count(), 0)
+})
+
+test('one compact directory toolbar leaves room for files and adapts to narrow panes', async (t) => {
+  const page = await explorer(t, () => {
+    localStorage.setItem(
+      'view.explorer.v1',
+      JSON.stringify({ layout: 'grid', sources: false, preview: false }),
+    )
+  })
+  const tools = page.locator('.directory-toolbar')
+  await tools.getByRole('group', { name: '文件视图' }).waitFor()
+  assert.equal(await page.locator('.workspace .pane-heading').count(), 0)
+  for (const width of [934, 792, 692, 640, 480, 350, 320]) {
+    await page.setViewportSize({ width, height: 760 })
+    const height = (await tools.boundingBox()).height
+    if (width >= 692) assert(height + (await page.locator('.topbar').boundingBox()).height < 100)
+    else assert(height < 85)
+    assert((await tools.getByRole('searchbox').boundingBox()).width >= 50)
+    assert(await tools.evaluate((el) => el.scrollWidth <= el.clientWidth))
+  }
+  await tools.getByRole('searchbox').fill('test')
+  const status = tools.getByRole('status')
+  await status.waitFor()
+  assert((await status.boundingBox()).y > (await tools.getByRole('searchbox').boundingBox()).y)
+  await tools.getByRole('button', { name: '清除筛选' }).click()
+  assert.equal(await status.count(), 0)
+})
+
+test('sidebar tree expands one level without reading file details or changing the current view', async (t) => {
+  const page = await explorer(t, () => {
+    window.indexed = []
+    window.details = []
+    window.viewDesktop.directoryIndex = async (url) => {
+      const path = new URL(url).pathname
+      window.indexed.push(path)
+      if (path === '/')
+        return [
+          ['Photos #1', 1],
+          ['notes.txt', 0],
+          ['Work', 1],
+        ]
+      if (path === '/Photos%20%231/')
+        return [
+          ['Day 10', 1],
+          ['Day 2', 1],
+          ['cover.png', 2],
+        ]
+      return [['readme.txt', 0]]
+    }
+    window.viewDesktop.directoryDetails = async (url, names) => {
+      window.details.push(new URL(url).pathname)
+      return names.map(() => ({}))
+    }
+  })
+  const tree = page.getByRole('tree', { name: 'Documents 目录树' })
+  const button = (name) => tree.getByRole('button', { name, exact: true })
+  const current = tree.locator('[aria-current=page]')
+  const address = page.getByLabel('地址栏')
+  await locate(page).click()
+  await button('展开目录树 Photos #1').click()
+  await button('Day 2').waitFor()
+  assert.deepEqual(await tree.locator('.sidebar-place').allTextContents(), [
+    'Documents',
+    'Photos #1',
+    'Day 2',
+    'Day 10',
+    'Work',
+  ])
+  assert.equal(await current.textContent(), 'Documents')
+  assert.equal(await address.inputValue(), 'D:\\Documents')
+  assert.equal(await page.locator('.file-scroll [data-entry-url]').count(), 3)
+  assert.deepEqual(await page.evaluate(() => window.indexed), ['/', '/Photos%20%231/'])
+  assert.deepEqual(await page.evaluate(() => window.details), ['/'])
+  await button('Photos #1').press('ArrowRight')
+  assert(await button('Day 2').evaluate((el) => el === document.activeElement))
+  await page.keyboard.press('ArrowDown')
+  assert(await button('Day 10').evaluate((el) => el === document.activeElement))
+  await page.keyboard.press('Enter')
+  await page.locator('[data-entry-url][title="readme.txt"]').waitFor()
+  assert.equal(await address.inputValue(), 'D:\\Documents\\Photos #1\\Day 10')
+  assert.equal(await current.textContent(), 'Day 10')
+  await button('收起目录树 Photos #1').click()
+  assert.equal(await button('Day 10').count(), 0)
+  assert.equal(await address.inputValue(), 'D:\\Documents\\Photos #1\\Day 10')
+  await page.keyboard.press('Alt+ArrowLeft')
+  await button('Photos #1').waitFor()
+  assert.equal(await current.count(), 0)
+  await locate(page).click()
+  assert.equal(await current.textContent(), 'Documents')
+  await page.keyboard.press('Alt+ArrowRight')
+  await page.locator('[data-entry-url][title="readme.txt"]').waitFor()
+  assert.equal(await button('Day 10').count(), 0)
+  await locate(page).click()
+  await button('Day 10').waitFor()
+  assert.equal(await current.textContent(), 'Day 10')
+  await button('Work').click()
+  assert.equal(await address.inputValue(), 'D:\\Documents\\Work')
+  assert.equal(await current.textContent(), 'Work')
+})
+
+test('middle navigation leaves tree selection, branches and scroll alone until locate is pressed', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.list = async (url) => {
+      const folder = (name) => ({ name, url: url + name + '/', directory: true })
+      if (url === 'view-file://test/')
+        return [folder('Album'), ...Array.from({ length: 60 }, (_, i) => folder('Set' + i))]
+      if (url.endsWith('/Album/')) return [folder('June')]
+      if (url.endsWith('/Album/June/')) return [folder('Day')]
+      return []
+    }
+  })
+  const tree = page.getByRole('tree')
+  const sidebar = page.locator('.sidebar')
+  const selected = tree.locator('[aria-selected=true] > .tree-row .sidebar-place')
+  const button = (name) => tree.getByRole('button', { name, exact: true })
+  const middle = (name) => page.locator('.file-scroll [data-entry-url][title="' + name + '"]')
+  await middle('Album').waitFor()
+  assert.equal(await tree.getByRole('treeitem').count(), 1)
+  assert.equal(await selected.count(), 0)
+  await locate(page).click()
+  await button('Album').waitFor()
+  assert.equal(await selected.textContent(), 'Documents')
+  await sidebar.evaluate((node) => { node.scrollTop = 840 })
+  const previous = await sidebar.evaluate((node) => node.scrollTop)
+  assert(previous > 500)
+  await middle('Album').dblclick()
+  await middle('June').dblclick()
+  await middle('Day').waitFor()
+  assert.equal(await selected.textContent(), 'Documents')
+  assert.equal(await button('June').count(), 0)
+  assert.equal(await sidebar.evaluate((node) => node.scrollTop), previous)
+  await locate(page).click()
+  await button('Day').waitFor()
+  assert.equal(await selected.textContent(), 'June')
+  assert((await sidebar.evaluate((node) => node.scrollTop)) < previous)
+  assert.equal(await page.getByLabel('地址栏').inputValue(), 'D:\\Documents\\Album\\June')
+  await button('收起目录树 Album').click()
+  assert.equal(await selected.count(), 0)
+  await locate(page).click()
+  await button('June').waitFor()
+  assert.equal(await selected.textContent(), 'June')
+  await button('Documents').click()
+  await middle('Album').waitFor()
+  assert.equal(await selected.textContent(), 'Documents')
+})
+
+test('sidebar tree shares inline results, drops stale requests and retries just the failed folder', async (t) => {
+  const page = await explorer(t, () => {
+    window.reads = []
+    window.viewDesktop.list = async (url) => {
+      const path = new URL(url).pathname
+      window.reads.push(path)
+      const folder = (name) => ({ name, url: url + name + '/', directory: true })
+      if (path === '/') return [folder('Album'), folder('Slow')]
+      if (path === '/Album/') return [folder('June')]
+      const count = window.reads.filter((value) => value === path).length
+      if (count === 1)
+        return new Promise((resolve) => {
+          window.late = () => resolve([folder('Stale')])
+        })
+      if (count === 2) throw new Error('Folder unavailable')
+      return [folder('Fresh')]
+    }
+  })
+  const tree = page.getByRole('tree')
+  const button = (name) => tree.getByRole('button', { name, exact: true })
+  await page.getByRole('main').getByRole('button', { name: '展开 Album' }).click()
+  await page.locator('[data-entry-url][title="June"]').waitFor()
+  await locate(page).click()
+  await button('展开目录树 Album').click()
+  await button('June').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.reads), ['/', '/Album/'])
+  await button('展开目录树 Slow').click()
+  await tree.getByRole('status').waitFor()
+  await button('收起目录树 Slow').click()
+  await button('展开目录树 Slow').click()
+  await button('读取失败，重试').click()
+  await button('Fresh').waitFor()
+  await page.evaluate(() => window.late())
+  await button('收起目录树 Album').click()
+  assert.equal(await button('Stale').count(), 0)
+  assert(await button('Fresh').isVisible())
+  assert(await page.locator('[data-entry-url][title="June"]').isVisible())
+  assert.equal(await page.getByLabel('地址栏').inputValue(), 'D:\\Documents')
+})
+
+test('sidebar tree bounds large levels and reveals a direct path in the narrow drawer', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.list = async (url) => {
+      const folder = (name) => ({ name, url: url + name + '/', directory: true })
+      if (new URL(url).pathname === '/')
+        return Array.from({ length: 3000 }, (_, i) => folder('Folder' + i))
+      if (url.endsWith('/Folder2510/')) {
+        const siblings = Array.from({ length: 58 }, (_, i) => folder('A' + i))
+        return [...siblings, folder('Child'), folder('Sibling')]
+      }
+      return []
+    }
+  })
+  const tree = page.getByRole('tree')
+  const select = (name) => tree.getByRole('button', { name, exact: true })
+  const drawer = page.getByRole('button', { name: '数据源栏' })
+  await locate(page).click()
+  await select('Folder0').waitFor()
+  assert.equal(await tree.getByRole('treeitem').count(), 65)
+  await tree.getByRole('button', { name: /显示更多文件夹/ }).click()
+  await select('Folder100').waitFor()
+  await page.setViewportSize({ width: 375, height: 680 })
+  await tree.waitFor({ state: 'hidden' })
+  const address = page.getByLabel('地址栏')
+  await address.fill('D:\\Documents\\Folder2510\\Child')
+  await address.press('Enter')
+  await page.getByRole('heading', { name: '空文件夹' }).waitFor()
+  await drawer.click()
+  assert.equal(await select('Folder2510').count(), 0)
+  await locate(page).click()
+  await select('Sibling').waitFor()
+  assert.equal(await tree.locator('[aria-current=page]').textContent(), 'Child')
+  assert((await tree.getByRole('treeitem').count()) < 200)
+  assert(
+    await select('Child').evaluate((node) => {
+      const pane = node.closest('.sidebar')
+      const bounds = pane.getBoundingClientRect()
+      const row = node.getBoundingClientRect()
+      return (
+        row.top >= bounds.top && row.bottom <= bounds.bottom && pane.scrollWidth <= pane.clientWidth
+      )
+    }),
+  )
+  await select('收起目录树 Folder2510').click()
+  assert(await tree.isVisible())
+  await select('展开目录树 Folder2510').click()
+  await select('Sibling').click()
+  await tree.waitFor({ state: 'hidden' })
+  assert.equal(await address.inputValue(), 'D:\\Documents\\Folder2510\\Sibling')
+})
 
 test('entering a changed folder updates its expanded branch on return', async (t) => {
   const page = await explorer(t, () => {
@@ -127,6 +504,33 @@ test('a 100,000-item folder mounts just the viewport and supports cross-window n
   }
 })
 
+test('default suffix order groups photos and videos, and switching back to name works', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.list = async (url) =>
+      ['10.JPG', '4.webm', '3.PNG', '2.jpg', '1.mp4', 'b.2/', 'a.3/'].map((name) => ({
+        name: name.replace(/\/$/, ''),
+        directory: name.endsWith('/'),
+        url: url + name,
+      }))
+  })
+  const sort = page.getByLabel('排序依据')
+  const items = () =>
+    page.locator('[data-entry-url]').evaluateAll((rows) => rows.map((r) => r.title))
+  const grouped = ['a.3', 'b.2', '2.jpg', '10.JPG', '3.PNG', '1.mp4', '4.webm']
+  const named = ['a.3', 'b.2', '1.mp4', '2.jpg', '3.PNG', '4.webm', '10.JPG']
+  await page.locator('.entry-row[data-entry-url]').first().waitFor()
+  assert.equal(await sort.inputValue(), 'type')
+  assert.deepEqual(await items(), grouped)
+  await sort.selectOption('name')
+  assert.deepEqual(await items(), named)
+  await page.reload()
+  await page.locator('.entry-row[data-entry-url]').first().waitFor()
+  assert.equal(await sort.inputValue(), 'name')
+  assert.deepEqual(await items(), named)
+  await sort.selectOption('type')
+  assert.deepEqual(await items(), grouped)
+})
+
 test('search, type filters and sorting work together and recursive search is cancellable', async (t) => {
   const page = await explorer(t, () => {
     const modified = '2025-01-02T00:00:00Z'
@@ -184,6 +588,7 @@ test('search, type filters and sorting work together and recursive search is can
   await input.press('Escape')
   assert.equal((await items()).length, 5)
   await page.setViewportSize({ width: 350, height: 760 })
+  await page.locator('.sidebar').waitFor({ state: 'hidden' })
   assert(await page.locator('.workspace').evaluate((e) => e.scrollWidth <= e.clientWidth))
 })
 
@@ -259,11 +664,122 @@ test('back, forward, up and recent folders restore a virtual row, scroll positio
   assert(await button('后退').isDisabled())
 })
 
-function twoPagePdf() {
+test('fullscreen PDF fits facing pages, turns within the document and keeps the chosen page', async (t) => {
+  const page = await explorer(t, () => {
+    localStorage.setItem('view.explorer.v1', JSON.stringify({ right: 25 }))
+    window.viewDesktop.list = async () =>
+      ['magazine.pdf', 'other.pdf'].map((name) => ({
+        name,
+        directory: false,
+        url: location.origin + '/docs/' + name,
+        fileId: 'stable-' + name,
+        size: 10000,
+      }))
+  })
+  await page.route('**/docs/*', (route) =>
+    route.fulfill({ contentType: 'application/pdf', body: samplePdf(76, 600, 840) }),
+  )
+  const button = (name) => page.getByRole('button', { name, exact: true })
+  await page.locator('[data-entry-url]').filter({ hasText: 'magazine.pdf' }).click()
+  await button('下一页').click()
+  await page.locator('canvas[aria-label="第 2 页"]').waitFor()
+  const footer = page.locator('.preview-footer')
+  await footer.getByText('文件 1 / 2', { exact: true }).waitFor()
+  assert.equal(await footer.locator('button').count(), 2)
+  for (const selector of ['.pdf-pagination', '.preview-footer']) {
+    const box = await page.locator(selector).boundingBox()
+    assert(box.width <= 320 && box.height < 50, selector + ' should fit in a single row')
+  }
+  await button('预览全屏').click()
+  const bar = page.getByRole('toolbar', { name: '全屏操作' })
+  await bar.waitFor()
+  const canvas = page.locator('.pdf-page canvas')
+  const expectPages = (...numbers) =>
+    page.waitForFunction(
+      (labels) => {
+        const pages = document.querySelectorAll('.pdf-page canvas')
+        return (
+          pages.length === labels.length &&
+          labels.every((label, i) => pages[i].getAttribute('aria-label') === label)
+        )
+      },
+      numbers.map((n) => '第 ' + n + ' 页'),
+    )
+  const pane = page.locator('.pdf-page')
+  const hasScroll = (el) => el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight
+  await expectPages(2, 3)
+  assert.equal(await bar.count(), 1)
+  const fixedBars = page.locator('.preview-heading:visible, .preview-footer:visible, .pdf-pagination:visible')
+  assert.equal(await fixedBars.count(), 0)
+  assert.deepEqual(await pane.boundingBox(), { x: 0, y: 0, ...page.viewportSize() })
+  const left = await canvas.first().boundingBox()
+  const right = await canvas.last().boundingBox()
+  assert.equal(left.height, page.viewportSize().height)
+  assert.equal(right.height, left.height)
+  assert(left.x + left.width <= right.x)
+  assert.equal(await pane.evaluate(hasScroll), false)
+
+  await button('上一页').click()
+  await expectPages(1)
+  await page.keyboard.press('ArrowRight')
+  await expectPages(2, 3)
+  await page.mouse.move(400, 400)
+  await page.mouse.wheel(0, 100)
+  await expectPages(4, 5)
+  await page.setViewportSize({ width: 390, height: 780 })
+  await expectPages(4)
+  assert.equal(await pane.evaluate(hasScroll), false)
+  await page.setViewportSize({ width: 1920, height: 1080 })
+  await expectPages(4, 5)
+  await page.keyboard.press('End')
+  await expectPages(76)
+  await page.keyboard.press('PageUp')
+  await expectPages(74, 75)
+
+  const position = bar.getByLabel('全屏工具栏')
+  const number = bar.getByTitle('跳转到页码')
+  assert.equal(await number.innerText(), '第 74–75 / 76 页')
+  await position.selectOption('left')
+  const side = await bar.boundingBox()
+  assert(side.width <= 64)
+  assert.equal(await number.innerText(), '74–75\n共 76 页')
+  await number.click()
+  assert.deepEqual(await bar.boundingBox(), side)
+  await bar.getByLabel('跳转到页码').fill('3')
+  await page.keyboard.press('Enter')
+  await expectPages(2, 3)
+  assert.deepEqual(await bar.boundingBox(), side)
+  await position.selectOption('right')
+  await button('双页阅读').click()
+  await expectPages(3)
+  assert.equal(await number.innerText(), '3\n共 76 页')
+  assert.equal((await bar.boundingBox()).width, side.width)
+  await position.selectOption('bottom')
+  assert.equal(await number.innerText(), '第 3 / 76 页')
+  await button('适应宽度').click()
+  await page.waitForFunction(() => document.querySelector('.pdf-page').scrollHeight > innerHeight)
+  await bar.getByTitle('适应整页').click()
+  await page.waitForFunction(() => document.querySelector('.pdf-page').scrollHeight === innerHeight)
+  await button('放大 PDF').click()
+  await page.waitForFunction(() => document.querySelector('.pdf-page').scrollHeight > innerHeight)
+  await button('退出预览全屏').click()
+  await page.locator('.pdf-pagination').getByText('第 3 / 76 页').waitFor()
+  await button('预览全屏').click()
+  await bar.getByText('整页').waitFor()
+  await page.waitForFunction(
+    () => document.querySelector('.pdf-page canvas').clientHeight === innerHeight,
+  )
+  assert.equal(await pane.evaluate(hasScroll), false)
+})
+
+function samplePdf(count = 2, width = 200, height = 200) {
+  const kids = Array.from({ length: count }, (_, i) => (i + 3) + ' 0 R').join(' ')
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
-    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
-    ...Array(2).fill('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>'),
+    `<< /Type /Pages /Kids [${kids}] /Count ${count} >>`,
+    ...Array(count).fill(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << >> >>`,
+    ),
   ]
   let data = '%PDF-1.4\n'
   const offsets = objects.map((object, i) => {
@@ -274,9 +790,9 @@ function twoPagePdf() {
   const start = data.length
   return (
     data +
-    'xref\n0 5\n0000000000 65535 f \n' +
+    `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` +
     offsets.join('') +
-    'trailer\n<< /Root 1 0 R /Size 5 >>\nstartxref\n' +
+    `trailer\n<< /Root 1 0 R /Size ${objects.length + 1} >>\nstartxref\n` +
     start +
     '\n%%EOF\n'
   )
@@ -295,7 +811,7 @@ test('recent files reopen PDF pages and text/Markdown progress across refresh, a
   })
   await page.route('**/docs/*', (route) =>
     route.request().url().endsWith('.pdf')
-      ? route.fulfill({ contentType: 'application/pdf', body: twoPagePdf() })
+      ? route.fulfill({ contentType: 'application/pdf', body: samplePdf() })
       : route.fulfill({ contentType: 'text/plain', body: 'Long paragraph\n\n'.repeat(1000) }),
   )
   const choose = (name) => page.locator('[data-entry-url]').filter({ hasText: name }).click()
@@ -330,4 +846,110 @@ test('recent files reopen PDF pages and text/Markdown progress across refresh, a
   await page.getByRole('button', { name: '清除历史' }).click()
   await page.getByRole('button', { name: '确认清除' }).click()
   assert.equal(await page.evaluate(() => localStorage.getItem('view.reading.v1')), null)
+})
+
+test('masonry keeps the visible photo anchored when late portrait thumbnails change the group height', async (t) => {
+  const page = await explorer(t, () => {
+    localStorage.setItem('view.explorer.v1', JSON.stringify({
+      layout: 'masonry', sources: false, preview: false, sizes: { masonry: 150 },
+      viewer: { browsing: { screens: 3, warm: 'off' } },
+    }))
+    window.viewDesktop.list = async (url) => {
+      await new Promise((resolve) => { window.releaseListing = resolve })
+      return Array.from({ length: 57 }, (_, i) => ({
+        name: String(i).padStart(2, '0') + '.jpg',
+        directory: false,
+        url: url + i,
+        thumbnailUrl: location.origin + '/portrait/' + i,
+      }))
+    }
+    window.viewDesktop.imageDimensions = async (urls) =>
+      urls.map((url) => Number(new URL(url).pathname.slice(1)) < 29 ? null : { width: 2, height: 3 })
+  })
+  const gate = Promise.withResolvers()
+  await page.route('**/portrait/*', async (route) => {
+    const i = Number(new URL(route.request().url()).pathname.split('/').pop())
+    if (i < 29) await gate.promise
+    return route.fulfill({
+      contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300"></svg>',
+    })
+  })
+  await page.setViewportSize({ width: 1048, height: 660 })
+  await page.waitForFunction(() => !!window.releaseListing)
+  await page.evaluate(() => window.releaseListing())
+  const groups = page.locator('.masonry-block:not([data-pending])')
+  await groups.nth(1).waitFor()
+  const first = groups.first()
+  assert.equal(await first.locator('[data-fallback]').count(), 29)
+  const anchor = await page.locator('.file-scroll').evaluate((scroller) => {
+    scroller.scrollTop = 180
+    const top = scroller.getBoundingClientRect().top
+    const tile = [...scroller.querySelectorAll('.masonry-photo')].find((item) =>
+      item.getBoundingClientRect().bottom > top,
+    )
+    const rect = tile.getBoundingClientRect()
+    return { name: tile.getAttribute('aria-label'), fraction: (top - rect.top) / rect.height }
+  })
+  gate.resolve()
+  await first.locator('[data-fallback]').first().waitFor({ state: 'detached' })
+  const offset = await first.getByRole('button', { name: anchor.name, exact: true }).evaluate(
+    (node, fraction) => {
+      const rect = node.getBoundingClientRect()
+      return rect.top + rect.height * fraction - node.closest('.file-scroll').getBoundingClientRect().top
+    }, anchor.fraction,
+  )
+  assert(Math.abs(offset) < 1, 'the photo moved by ' + offset + 'px')
+  const [a, b] = await Promise.all([first.boundingBox(), groups.nth(1).boundingBox()])
+  assert(Math.abs(a.y + a.height - b.y) < 1)
+  const tiles = await first.locator('.masonry-photo').evaluateAll((items) =>
+    items.map((item) => {
+      const { x, width, height } = item.getBoundingClientRect()
+      return { x, ratio: height / width }
+    }),
+  )
+  assert.equal(new Set(tiles.map((tile) => tile.x)).size, 7)
+  assert(tiles.every((tile) => Math.abs(tile.ratio - 1.5) < 0.01))
+})
+
+test('dense masonry reveals concurrent groups in order and skips distant image headers', async (t) => {
+  const page = await explorer(t, () => {
+    localStorage.setItem('view.explorer.v1', JSON.stringify({
+      layout: 'masonry', preview: false, sizes: { masonry: 60 },
+    }))
+    window.viewDesktop.list = async (url) =>
+      Array.from({ length: 4800 }, (_, i) => ({
+        name: String(i).padStart(4, '0') + '.png',
+        directory: false,
+        url: url + i,
+        thumbnailUrl: 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=',
+      }))
+    window.reads = []
+    window.viewDesktop.imageDimensions = async (urls) => {
+      const first = Number(new URL(urls[0]).pathname.slice(1))
+      window.reads.push(first)
+      if (first === 0) await new Promise((resolve) => setTimeout(resolve, 145))
+      return urls.map(() => ({ width: 1, height: first === 0 ? 2 : 1 }))
+    }
+    window.outOfOrder = false
+    const observer = new MutationObserver(() => {
+      const blocks = document.querySelectorAll('.masonry-block')
+      if (blocks[0]?.hasAttribute('data-pending') && blocks[1] && !blocks[1].hasAttribute('data-pending'))
+        window.outOfOrder = true
+    })
+    observer.observe(document, { subtree: true, childList: true, attributeFilter: ['data-pending'] })
+  })
+  const blocks = page.locator('.masonry-block:not([data-pending])')
+  await blocks.nth(1).waitFor()
+  const { outOfOrder, reads } = await page.evaluate(() => ({
+    outOfOrder: window.outOfOrder,
+    reads: window.reads,
+  }))
+  assert.equal(outOfOrder, false)
+  assert(reads.includes(0) && reads.includes(48))
+  assert(reads.every((first) => first < 480))
+  const first = await blocks.first().boundingBox()
+  const second = await blocks.nth(1).boundingBox()
+  assert(Math.abs(first.y + first.height - second.y) < 1)
+  assert(Math.abs(first.height / second.height - 2) < 0.01)
 })

@@ -1,7 +1,7 @@
 import type { Entry } from '../sources'
 
 const storage = 'view.reading.v1'
-type Kind = 'pdf' | 'media' | 'text' | 'markdown'
+type Kind = 'pdf' | 'media' | 'text' | 'markdown' | 'comic' | 'epub'
 type Record = { id: string; value: number }
 
 function records(): Record[] {
@@ -18,7 +18,7 @@ function records(): Record[] {
 export function progressId(entry: Entry, kind: Kind) {
   const url = new URL(entry.sourceUrl ?? entry.url)
   // Local IDs survive a fresh grant. Never persist a signed URL or DAV playback handle.
-  if (!entry.fileId && (url.search || url.protocol === 'view-file:')) return ''
+  if (!entry.fileId && (url.search || url.protocol === 'view-file:' || url.protocol === 'blob:')) return ''
   return JSON.stringify([kind, entry.fileId ?? url.href, entry.size, entry.modified])
 }
 

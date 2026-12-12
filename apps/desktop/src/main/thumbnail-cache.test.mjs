@@ -22,8 +22,8 @@ async function fixture(t) {
     await writeFile(filename, 'source')
     return filename
   }
-  function openCache(generate, getSettings) {
-    const cache = createThumbnailCache({ directory, generate, getSettings })
+  function openCache(generate, getSettings, probe) {
+    const cache = createThumbnailCache({ directory, generate, getSettings, probe })
     caches.push(cache)
     return cache
   }
@@ -33,6 +33,49 @@ async function fixture(t) {
 function image(text) {
   return { data: Buffer.from(text), mime: 'image/jpeg' }
 }
+
+test('dimensions are independent of encoding, persist by file version and share cache cleanup', async (t) => {
+  const { root, file, openCache } = await fixture(t)
+  const photo = await file('album/a.jpg')
+  const video = await file('clip.mp4')
+  let probes = 0,
+    renders = 0
+  const generate = async () => ({ ...image('frame' + ++renders), width: 320, height: 180 })
+  const probe = async () => ({ width: ++probes * 100, height: 120 })
+  const first = openCache(generate, undefined, probe)
+  assert.deepEqual(
+    await first.dimensions(root, [photo, video, null, path.join(root, '..', 'out.jpg')]),
+    [{ width: 100, height: 120 }, null, null, null],
+  )
+  assert.equal(renders, 0)
+  await first.get(root, video)
+  first.close()
+  const second = openCache(generate, () => ({ format: 'webp', size: 128, quality: 75, cacheLimitMB: 2048 }), probe)
+  assert.deepEqual(await second.dimensions(root, [photo, video]), [
+    { width: 100, height: 120 },
+    { width: 320, height: 180 },
+  ])
+  assert.equal(probes, 1)
+  assert.equal(renders, 1)
+  await writeFile(photo, 'changed contents')
+  assert.deepEqual(await second.dimensions(root, [photo]), [{ width: 200, height: 120 }])
+  second.clear()
+  assert.deepEqual(await second.dimensions(root, [photo, video]), [
+    { width: 300, height: 120 },
+    null,
+  ])
+})
+
+test('clearing a cache while reading headers prevents late writes', async (t) => {
+  const { root, file, openCache } = await fixture(t)
+  const photo = await file('stale.png')
+  const cache = openCache(undefined, undefined, async () => {
+    cache.clear()
+    return { width: 128, height: 64 }
+  })
+  assert.deepEqual(await cache.dimensions(root, [photo]), [null])
+  assert.equal(cache.info().roots.length, 0)
+})
 
 test('creates one SQLite file per requested root and reuses only current thumbnails across restarts', async (t) => {
   const { root, directory, file, openCache } = await fixture(t)
@@ -72,11 +115,11 @@ test('creates one SQLite file per requested root and reuses only current thumbna
   assert.deepEqual((await readdir(path.dirname(first))).sort(), ['name.jpg', 'unseen.jpg'])
 })
 
-test('switching only the format replaces the old WebP row and reuses the new AVIF on restart', async (t) => {
+test('switching only the format replaces the current WebP row and reuses the new AVIF on restart', async (t) => {
   const { root, file, openCache, directory } = await fixture(t)
   const source = await file('photo.jpg')
   let format = 'webp'
-  const settings = () => ({ format, size: 320, quality: 78 })
+  const settings = () => ({ format, size: 320, quality: 78, cacheLimitMB: 2048 })
   const renders = []
   const generate = async (_filename, options) => {
     renders.push(options.format)
@@ -88,7 +131,7 @@ test('switching only the format replaces the old WebP row and reuses the new AVI
     readOnly: true,
   })
   try {
-    assert.match(db.prepare('SELECT stamp FROM thumbnails').get().stamp, /^v1:/)
+    assert.match(db.prepare('SELECT stamp FROM thumbnails').get().stamp, /^image:webp-320-78:/)
     format = 'avif'
     assert.equal((await cache.get(root, source)).mime, 'image/avif')
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM thumbnails').get().n, 1)
@@ -108,7 +151,7 @@ test('resolution and quality refresh individual rows and late decodes cannot rep
   const source = await file('photo.jpg')
   const entered = Promise.withResolvers()
   const release = Promise.withResolvers()
-  let settings = { size: 320, quality: 78 }
+  let settings = { format: 'avif', size: 320, quality: 78, cacheLimitMB: 2048 }
   const renders = []
   const generate = async (_filename, { size, quality }) => {
     const label = size + '-' + quality
@@ -122,12 +165,12 @@ test('resolution and quality refresh individual rows and late decodes cannot rep
   const cache = openCache(generate, () => settings)
   const slow = cache.get(root, source)
   await entered.promise
-  settings = { size: 512, quality: 78 }
+  settings = { ...settings, size: 512 }
   assert.deepEqual(await cache.get(root, source), image('512-78'))
   release.resolve()
   await slow
   assert.deepEqual(await cache.get(root, source), image('512-78'))
-  settings = { size: 512, quality: 90 }
+  settings = { ...settings, quality: 90 }
   assert.deepEqual(await cache.get(root, source), image('512-90'))
   cache.close()
   const restored = openCache(generate, () => settings)
@@ -263,6 +306,25 @@ test('inspect and clear only selected thumbnail databases, including inactive al
   await Promise.all([access(a), access(b)])
 })
 
+test('unmarked SQLite files are never listed, upgraded or cleared as thumbnail caches', async (t) => {
+  const { directory, openCache } = await fixture(t)
+  await mkdir(directory)
+  const filename = path.join(directory, 'b'.repeat(64) + '.sqlite')
+  const db = new DatabaseSync(filename)
+  db.exec('CREATE TABLE thumbnails (path TEXT PRIMARY KEY, stamp TEXT, mime TEXT, data BLOB)')
+  db.close()
+  const cache = openCache(async () => image('unused'))
+  assert.deepEqual(cache.info().roots, [])
+  cache.clear()
+  await access(filename)
+  const untouched = new DatabaseSync(filename, { readOnly: true })
+  try {
+    assert.equal(untouched.prepare('PRAGMA table_info(thumbnails)').all().length, 4)
+  } finally {
+    untouched.close()
+  }
+})
+
 test('clearing cancels older decodes and in-flight stat calls but permits fresh work on the same file', async (t) => {
   const { root, file, openCache } = await fixture(t)
   const a = await file('a.jpg')
@@ -317,4 +379,137 @@ test('disk limit evicts older entries, leaves newer ones and works when lowered 
   assert.equal(restored.info().misses, 1)
   assert(restored.info().bytes <= 1024 ** 2)
   assert.equal(restored.info().count, 2)
+})
+
+test('separate databases can fill their own limits without evicting other albums', async (t) => {
+  const { file, openCache } = await fixture(t)
+  const [a, b] = await Promise.all(
+    ['a', 'b'].map((name) => Promise.all([1, 2, 3].map((i) => file(name + '/' + i + '.jpg')))),
+  )
+  const settings = { format: 'webp', size: 320, quality: 78, cacheLimitMB: 1 }
+  const cache = openCache(async () => image(Buffer.alloc(400 * 1024, 1)), () => settings)
+  const album = (name) => cache.info().roots.find((r) => r.name === name)
+  for (const pathName of [b[0], b[1], a[0], a[1]]) await cache.get(path.dirname(pathName), pathName)
+  const other = album('b')
+  assert.equal(cache.info().count, 4)
+  assert(cache.info().bytes > 1024 ** 2)
+  cache.enforceLimit()
+  assert.equal(cache.info().count, 4)
+  await cache.get(path.dirname(a[2]), a[2], undefined, { priority: 3, warm: true })
+  assert.equal(album('a').count, 2)
+  assert(album('a').bytes <= 1024 ** 2)
+  assert.deepEqual(album('b'), other)
+  await cache.get(path.dirname(b[0]), b[0])
+  await cache.get(path.dirname(a[2]), a[2])
+  assert.equal(cache.info().hits, 2)
+})
+
+test('album overrides work with unlimited defaults, inactive databases and changes to the default', async (t) => {
+  const { file, openCache } = await fixture(t)
+  const settings = { format: 'avif', size: 320, quality: 78, cacheLimitMB: 0 }
+  const open = () => openCache(async () => image(Buffer.alloc(400 * 1024)), () => settings)
+  const cache = open()
+  for (const name of ['a', 'b', 'c']) {
+    for (const i of [1, 2, 3]) {
+      const item = await file(name + '/' + i + '.jpg')
+      await cache.get(path.dirname(item), item)
+    }
+  }
+  const ids = Object.fromEntries(cache.info().roots.map((r) => [r.name, r.id]))
+  cache.close()
+  settings.rootLimitsMB = { [ids.a]: 1, [ids.b]: 0 }
+  const restored = open()
+  const counts = () => Object.fromEntries(restored.info().roots.map((r) => [r.name, r.count]))
+  restored.enforceLimit()
+  assert.deepEqual(counts(), { a: 2, b: 3, c: 3 })
+  settings.cacheLimitMB = 1
+  restored.enforceLimit()
+  assert.deepEqual(counts(), { a: 2, b: 3, c: 2 })
+  const extra = await file('b/4.jpg')
+  await restored.get(path.dirname(extra), extra)
+  assert.deepEqual(counts(), { a: 2, b: 4, c: 2 })
+  delete settings.rootLimitsMB[ids.b]
+  restored.enforceLimit()
+  assert.deepEqual(counts(), { a: 2, b: 2, c: 2 })
+})
+
+test('a folder cover stores ordered choices and counts and invalidates after changes', async (t) => {
+  const { root, directory, file, openCache } = await fixture(t)
+  await Promise.all(
+    ['10.jpg', '3.png', '2.webp', '7.jpeg', '4.avif', '1.mp4', 'note.txt', 'nested/0.png'].map(
+      file,
+    ),
+  )
+  const first = openCache()
+  const expected = { names: ['2.webp', '3.png', '4.avif', '7.jpeg'], images: 5, videos: 1 }
+  assert.deepEqual(await first.cover(root, root), expected)
+  first.close()
+  const db = new DatabaseSync(
+    path.join(
+      directory,
+      (await readdir(directory)).find((f) => f.endsWith('.sqlite')),
+    ),
+    { readOnly: true },
+  )
+  try {
+    assert.deepEqual(JSON.parse(db.prepare('SELECT summary FROM covers').get().summary), expected)
+  } finally {
+    db.close()
+  }
+  const second = openCache()
+  assert.deepEqual(await second.cover(root, root), expected)
+  await file('1.jpg')
+  await utimes(root, new Date(), new Date(Date.now() + 2000))
+  assert.deepEqual(await second.cover(root, root), {
+    names: ['1.jpg', '2.webp', '3.png', '4.avif'],
+    images: 6,
+    videos: 1,
+  })
+  assert.equal(await second.cover(root, path.dirname(root)), null)
+  assert.equal(await second.cover(root, root, AbortSignal.abort()), null)
+})
+
+test('preview and visible requests overtake idle jobs without overwriting the disk thumbnail', async (t) => {
+  const { root, file, openCache } = await fixture(t)
+  const [busy, idle, near, visible] = await Promise.all(
+    ['busy.jpg', 'idle.jpg', 'near.jpg', 'visible.jpg'].map(file),
+  )
+  const started = Promise.withResolvers(),
+    release = Promise.withResolvers()
+  const order = []
+  const cache = openCache(async (filename, settings) => {
+    order.push(path.basename(filename) + '-' + settings.size)
+    if (filename === busy) {
+      started.resolve()
+      await release.promise
+    }
+    return image(String(settings.size))
+  })
+  cache.setWorkers(1)
+  const running = cache.get(root, busy)
+  await started.promise
+  const { signal } = new AbortController()
+  const jobs = [
+    cache.get(root, idle, signal, { priority: 3 }),
+    cache.get(root, near, signal, { priority: 2 }),
+    cache.get(root, visible, signal),
+    cache.get(root, visible, signal, { priority: 0, preview: 2048 }),
+  ]
+  // Each job probes the source asynchronously before it can enter the queue.
+  const { getEventListeners } = await import('node:events')
+  for (let i = 0; i < 100 && getEventListeners(signal, 'abort').length < 4; i++)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  release.resolve()
+  const results = await Promise.all([running, ...jobs])
+  assert.deepEqual(order, [
+    'busy.jpg-320',
+    'visible.jpg-2048',
+    'visible.jpg-320',
+    'near.jpg-320',
+    'idle.jpg-320',
+  ])
+  assert.equal(results.at(-1).data.toString(), '2048')
+  assert.equal((await cache.get(root, visible)).data.toString(), '320')
+  assert.equal(cache.info().writes, 4)
+  assert.equal(cache.info().hits, 1)
 })

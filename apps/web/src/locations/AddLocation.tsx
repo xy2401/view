@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Globe, X } from 'lucide-react'
 import { normalizeRemoteUrl, type Place } from '../sources'
+import { siteAddress } from '../sources/sites'
 import { Modal } from './Modal'
 
 export function AddLocation({
@@ -12,7 +13,7 @@ export function AddLocation({
   onSave: (p: Place) => void
   initialAddress?: string
 }) {
-  const [kind, setKind] = useState<'autoindex' | 'webdav'>('autoindex')
+  const [kind, setKind] = useState<'autoindex' | 'webdav' | 'site'>('autoindex')
   const [name, setName] = useState('')
   const [address, setAddress] = useState(initialAddress)
   const [error, setError] = useState('')
@@ -29,8 +30,11 @@ export function AddLocation({
         onSubmit={(event) => {
           event.preventDefault()
           try {
-            const url = normalizeRemoteUrl(address.trim())
-            onSave({ name: name.trim() || new URL(url).hostname, url, kind })
+            const site = kind === 'webdav' ? undefined : siteAddress(address.trim())
+            if (!site && kind === 'site')
+              throw new Error('请输入 site.json、subject_top.json 或 libr.2401.xyz 首页地址。')
+            const url = site || normalizeRemoteUrl(address.trim())
+            onSave({ name: name.trim() || new URL(url).hostname, url, kind: site ? 'site' : kind })
           } catch (err) {
             setError(err instanceof Error ? err.message : '地址无效')
           }
@@ -41,6 +45,7 @@ export function AddLocation({
           <select value={kind} onChange={(e) => setKind(e.target.value as typeof kind)}>
             <option value="autoindex">HTTP autoindex</option>
             <option value="webdav">WebDAV</option>
+            <option value="site">虚拟书架 · site.json / libr</option>
           </select>
         </label>
         <label className="field">
@@ -48,7 +53,7 @@ export function AddLocation({
           <input
             autoFocus
             type="url"
-            placeholder="https://example.com/photos/"
+            placeholder={kind === 'site' ? 'https://libr.2401.xyz/' : 'https://example.com/photos/'}
             required
             value={address}
             aria-describedby={kind === 'webdav' ? 'dav-login-hint' : undefined}

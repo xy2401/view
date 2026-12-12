@@ -1,8 +1,20 @@
-import { ChevronDown, ChevronRight, Folder, Play } from 'lucide-react'
+import {
+  BookOpen,
+  Presentation,
+  Layers,
+  BookImage,
+  ChevronDown,
+  ChevronRight,
+  CornerDownRight,
+  Folder,
+} from 'lucide-react'
+import { VideoBadge } from './VideoBadge'
 import { captureVideoFrame } from './captureVideoFrame'
 import SetiIcon from './SetiIcon'
 import {
   useEffect,
+  useLayoutEffect,
+  useEffectEvent,
   useRef,
   useState,
   type KeyboardEvent,
@@ -10,13 +22,18 @@ import {
   type RefObject,
 } from 'react'
 import { useFileWindow } from './useFileWindow'
+import { useThumbnailWindow, type Proximity } from './useThumbnailWindow'
+import type { Browsing } from '../settings/browsing'
+import { markThumbnail } from './usePreparation'
+import { FolderCover } from './FolderCover'
+import { rememberThumbnail, takeThumbnail } from '../viewers/photoCache'
 import type { ZoomAnchor } from './ThumbnailZoom'
 import type { FileLayout } from './Panes'
 import { MasonryBlock, masonryNeighbor } from './Masonry'
-import type { Entry } from '../sources'
+import { networkPlace, type Entry, type Place } from '../sources'
 import type { TreeRow } from './useTree'
 
-import { mediaKind, fields, type FileOrder, type SortField } from '../sources/fileQuery'
+import { formatOf, mediaKind, fields, type FileOrder, type SortField } from '../sources/fileQuery'
 export { mediaKind, type MediaKind } from '../sources/fileQuery'
 
 export function readableSize(size?: number) {
@@ -29,6 +46,23 @@ export function readableSize(size?: number) {
 
 export function FileIcon({ entry }: { entry: Entry }) {
   const kind = entry.directory ? 'folder' : mediaKind(entry.name)
+  const format = entry.bookRoot ? 'epub' : formatOf(entry.name)
+  const Icon =
+    format === 'epub'
+      ? BookOpen
+      : format === 'slides'
+        ? Presentation
+        : format === 'psd'
+          ? Layers
+          : format === 'comic'
+            ? BookImage
+            : null
+  if (!entry.directory && Icon)
+    return (
+      <span className={'file-icon registered ' + format}>
+        <Icon />
+      </span>
+    )
   return (
     <span className={'file-icon ' + kind}>
       {entry.directory ? <Folder size={22} /> : <SetiIcon name={entry.name} />}
@@ -47,18 +81,22 @@ function decodeNext() {
   }
 }
 
-function VideoBadge() {
-  return <Play aria-hidden className="video-badge" fill="currentColor" size={20} />
+function imageReady(img: HTMLImageElement, onRatio?: (ratio: number) => void) {
+  img.dataset.loaded = 'true'
+  if (img.naturalWidth && img.naturalHeight) onRatio?.(img.naturalHeight / img.naturalWidth)
 }
 
 function RemoteFrame({ entry, onRatio }: { entry: Entry; onRatio?: (ratio: number) => void }) {
-  const [src, setSrc] = useState<string>()
+  const [frame, setFrame] = useState<{ image: string; duration?: number }>()
+  const failed = useEffectEvent(() => onRatio?.(0))
   useEffect(() => {
     const controller = new AbortController()
     const start = () => {
       void captureVideoFrame(entry.url, 320, 'image/webp', controller.signal)
         .then((data) => {
-          if (data && !controller.signal.aborted) setSrc(data)
+          if (controller.signal.aborted) return
+          if (data) setFrame(data)
+          else failed()
         })
         .finally(() => {
           decoding--
@@ -72,22 +110,86 @@ function RemoteFrame({ entry, onRatio }: { entry: Entry; onRatio?: (ratio: numbe
       controller.abort()
     }
   }, [entry.url])
-  if (!src) return <FileIcon entry={entry} />
+  if (!frame) return <FileIcon entry={entry} />
   return (
     <>
       <img
         alt=""
-        src={src}
-        onLoad={({ currentTarget }) =>
-          onRatio?.(currentTarget.naturalHeight / currentTarget.naturalWidth)
-        }
+        src={frame.image}
+        onLoad={({ currentTarget }) => imageReady(currentTarget, onRatio)}
+        onError={() => onRatio?.(0)}
       />
-      <VideoBadge />
+      <VideoBadge url={entry.url} duration={frame.duration} />
     </>
   )
 }
 
-function Thumbnail({
+function LocalThumbnail({
+  source,
+  video,
+  priority,
+  loaded,
+  failed,
+}: {
+  source: string
+  video: boolean
+  priority: Proximity
+  loaded: (img: HTMLImageElement) => void
+  failed: () => void
+}) {
+  const host = useRef<HTMLSpanElement>(null)
+  const success = useEffectEvent(loaded)
+  const error = useEffectEvent(failed)
+  const initialPriority = useEffectEvent(() => priority)
+  useLayoutEffect(() => {
+    const cached = takeThumbnail(source)
+    const image = cached ?? new Image()
+    image.alt = ''
+    image.decoding = 'async'
+    image.fetchPriority = initialPriority() === 'visible' ? 'high' : 'low'
+    const done = () => {
+      rememberThumbnail(source, image)
+      success(image)
+    }
+    host.current!.replaceChildren(image)
+    let objectUrl: string | undefined
+    const controller = new AbortController()
+    if (cached) done()
+    else {
+      image.onload = done
+      image.onerror = () => error()
+      const url = new URL(source)
+      if (initialPriority() !== 'visible' && url.searchParams.has('thumbnail'))
+        url.searchParams.set('priority', initialPriority() === 'near' ? 'near' : 'idle')
+      if (video) {
+        // Read the cached duration from the same response as the frame.
+        void fetch(url, { signal: controller.signal })
+          .then(async (response) => {
+            if (!response.ok) throw new Error('无法加载视频封面')
+            const blob = await response.blob()
+            if (controller.signal.aborted) return
+            image.dataset.duration = response.headers.get('X-Video-Duration') ?? ''
+            objectUrl = URL.createObjectURL(blob)
+            image.src = objectUrl
+          })
+          .catch(() => {
+            if (!controller.signal.aborted) error()
+          })
+      } else image.src = url.href
+    }
+    return () => {
+      controller.abort()
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      image.onload = null
+      image.onerror = null
+      if (!image.complete) image.removeAttribute('src')
+      image.remove()
+    }
+  }, [source, video])
+  return <span ref={host} style={{ display: 'contents' }} />
+}
+
+export function Thumbnail({
   entry,
   nearby,
   allowOriginal,
@@ -95,19 +197,23 @@ function Thumbnail({
   onRatio,
 }: {
   entry: Entry
-  nearby: boolean
+  nearby?: Proximity
   allowOriginal: boolean
   thumbnailVersion?: string
   onRatio?: (ratio: number) => void
 }) {
+  const [duration, setDuration] = useState<number>()
+  const video = mediaKind(entry.name) === 'video'
   const [failedSource, setFailedSource] = useState<string>()
+  if (!nearby && onRatio) return null
   if (!nearby || entry.directory) return <FileIcon entry={entry} />
 
   let source: string
   if (entry.thumbnailUrl) {
     const thumbnail = new URL(entry.thumbnailUrl)
     if (thumbnailVersion) thumbnail.searchParams.set('profile', thumbnailVersion)
-    if (entry.size !== undefined || entry.modified !== undefined) {
+    if (entry.scan !== undefined) thumbnail.searchParams.set('v', String(entry.scan))
+    else if (entry.size !== undefined || entry.modified !== undefined) {
       thumbnail.searchParams.set('v', (entry.size ?? '') + ':' + (entry.modified ?? ''))
     }
     source = thumbnail.href
@@ -121,67 +227,41 @@ function Thumbnail({
   if (failedSource === source) return <FileIcon entry={entry} />
   return (
     <>
-      <img
-        alt=""
-        key={source}
-        decoding="async"
-        src={source}
-        onLoad={
-          onRatio &&
-          ((event) => {
-            const { naturalWidth, naturalHeight } = event.currentTarget
-            if (naturalWidth && naturalHeight) onRatio(naturalHeight / naturalWidth)
-          })
-        }
-        onError={() => setFailedSource(source)}
-      />
-      {mediaKind(entry.name) === 'video' && <VideoBadge />}
+      {entry.thumbnailUrl ? (
+        <LocalThumbnail
+          source={source}
+          video={video}
+          priority={nearby}
+          loaded={(img) => {
+            if (video) setDuration(Number(img.dataset.duration))
+            markThumbnail(entry, thumbnailVersion)
+            imageReady(img, onRatio)
+          }}
+          failed={() => {
+            setFailedSource(source)
+            onRatio?.(0)
+          }}
+        />
+      ) : (
+        <img
+          alt=""
+          key={source}
+          decoding="async"
+          fetchPriority={nearby === 'visible' ? 'high' : 'low'}
+          src={source}
+          onLoad={({ currentTarget }) => {
+            markThumbnail(entry, thumbnailVersion)
+            imageReady(currentTarget, onRatio)
+          }}
+          onError={() => {
+            setFailedSource(source)
+            onRatio?.(0)
+          }}
+        />
+      )}
+      {video && <VideoBadge url={entry.url} duration={duration} />}
     </>
   )
-}
-
-function useNearbyEntries(
-  container: RefObject<HTMLDivElement | null>,
-  entries: unknown[],
-  layout: FileLayout,
-) {
-  const [nearby, setNearby] = useState<Set<string>>(() => new Set())
-  useEffect(() => {
-    const parent = container.current
-    if (layout === 'list' || !parent) return
-    let active = true
-    let observer: IntersectionObserver
-    function observe() {
-      observer?.disconnect()
-      const tiles = parent!.querySelectorAll<HTMLElement>('[data-entry-url]')
-      const mounted = new Set(Array.from(tiles, (tile) => tile.dataset.entryUrl))
-      setNearby((previous) => new Set([...previous].filter((url) => mounted.has(url))))
-      observer = new IntersectionObserver(
-        (changes, current) => {
-          if (!active || current !== observer) return
-          setNearby((previous) => {
-            const next = new Set(previous)
-            for (const change of changes) {
-              const url = (change.target as HTMLElement).dataset.entryUrl!
-              if (change.isIntersecting) next.add(url)
-              else next.delete(url)
-            }
-            return next
-          })
-        },
-        { root: parent!.closest('.file-scroll'), rootMargin: window.innerHeight + 'px 0px' },
-      )
-      tiles.forEach((tile) => observer.observe(tile))
-    }
-    observe()
-    window.addEventListener('resize', observe)
-    return () => {
-      active = false
-      observer.disconnect()
-      window.removeEventListener('resize', observe)
-    }
-  }, [container, entries, layout])
-  return nearby
 }
 
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -196,39 +276,59 @@ function modified(value?: string) {
 
 function typeName(entry: Entry) {
   if (entry.directory) return '文件夹'
+  if (entry.bookRoot) return 'EPUB'
   const ext = entry.name.match(/\.([a-z0-9]{1,9})$/i)?.[1]
   return ext?.toUpperCase() ?? '文件'
 }
 
-type Gallery = { parent?: string; photos: TreeRow[]; other: TreeRow[] }
-
 // Keep each folder's files together, including when several branches are expanded.
 export function groupForMasonry(rows: TreeRow[], allowOriginal: boolean) {
-  const groups: (TreeRow | Gallery)[] = []
-  let group: Gallery | undefined
+  const folders: TreeRow[] = []
+  const albums = new Map<string | undefined, { blocks: TreeRow[][]; other: TreeRow[] }[]>()
+  let photos: TreeRow[] = []
+  let other: TreeRow[] = []
   let largestAlbum = 0
+  // Keep blocks stable across zoom and resize. Evenly distribute the tail
+  // so a final single photo doesn't become huge.
+  function finishAlbum() {
+    const first = photos[0] ?? other[0]
+    if (!first) return
+    const parent = first.result ? undefined : first.parents.at(-1)?.url
+    const count = Math.ceil(photos.length / 48)
+    const boundary = (i: number) => Math.round((i * photos.length) / count)
+    const blocks = Array.from({ length: count }, (_, i) =>
+      photos.slice(boundary(i), boundary(i + 1)),
+    )
+    const group = albums.get(parent)
+    if (group) group.push({ blocks, other })
+    else albums.set(parent, [{ blocks, other }])
+    largestAlbum = Math.max(largestAlbum, photos.length)
+    photos = []
+    other = []
+  }
   for (const row of rows) {
+    // A search can mix directories. Keep metadata requests scoped to one
+    // source directory even when displaying the matches at the same level.
+    const previous = photos[0] ?? other[0]
+    if (previous && previous.siblings !== row.siblings) finishAlbum()
     if (row.entry.directory) {
-      groups.push(row)
-      group = undefined
+      folders.push(row)
       continue
-    }
-    const parent = row.parents.at(-1)?.url
-    if (!group || group.parent !== parent) {
-      group = { parent, photos: [], other: [] }
-      groups.push(group)
     }
     const kind = allowOriginal && mediaKind(row.entry.name)
     if (row.entry.thumbnailUrl || kind === 'image' || kind === 'video') {
-      group.photos.push(row)
-      largestAlbum = Math.max(largestAlbum, group.photos.length)
-    } else group.other.push(row)
+      photos.push(row)
+    } else other.push(row)
   }
-  return { groups, largestAlbum }
+  finishAlbum()
+  // Folder rows can have vacant cells, even in a directory with no photos.
+  return { folders, albums, columnLimit: folders.length ? Infinity : largestAlbum }
 }
 
 export function Files({
+  place,
   order,
+  browsing,
   sortBy,
   rows,
   layout,
@@ -241,10 +341,13 @@ export function Files({
   selected,
   onSelect,
   onOpen,
+  onMenu,
   onToggle,
   renderStar,
 }: {
   order: FileOrder
+  place: Place
+  browsing: Browsing
   sortBy: (field: SortField) => void
   rows: TreeRow[]
   layout: FileLayout
@@ -257,12 +360,17 @@ export function Files({
   selected: string | null
   onSelect: (row: TreeRow) => void
   onOpen: (row: TreeRow) => void
+  onMenu: (target: { row: TreeRow; x: number; y: number }) => void
   onToggle: (row: TreeRow) => void
   renderStar: (entry: Entry) => React.ReactNode
 }) {
-  const grid = layout === 'grid'
+  const cards = layout !== 'list'
   const masonry = layout === 'masonry'
   const container = useRef<HTMLDivElement>(null)
+  // A hosted thumbnail is small. A static server may send the original.
+  const screens = networkPlace(place)
+    ? Math.min(browsing.screens, allowOriginalThumbnails && !browsing.network ? 0 : 1)
+    : browsing.screens
   const view = useFileWindow(
     container,
     rows,
@@ -272,15 +380,16 @@ export function Files({
     columns,
     selected,
     zoomAnchor,
+    screens,
   )
-  const nearby = useNearbyEntries(container, view.visible, layout)
+  const nearby = useThumbnailWindow(container, view.visible, layout, screens)
   function move(current: HTMLButtonElement, key: string) {
     const buttons = Array.from(
       container.current!.querySelectorAll<HTMLButtonElement>('[data-entry-url]'),
     )
     const index = buttons.indexOf(current)
     let next = index + (key === 'ArrowUp' || key === 'ArrowLeft' ? -1 : 1)
-    if (grid && (key === 'ArrowUp' || key === 'ArrowDown')) {
+    if (layout === 'grid' && (key === 'ArrowUp' || key === 'ArrowDown')) {
       const origin = buttons[index].getBoundingClientRect()
       const step = key === 'ArrowUp' ? -1 : 1
       while (buttons[next] && buttons[next].getBoundingClientRect().top === origin.top) next += step
@@ -294,7 +403,10 @@ export function Files({
           next += step
       }
     }
-    const target = masonry ? masonryNeighbor(buttons, current, key) : buttons[next]
+    const horizontalCard =
+      current.classList.contains('entry-card') && (key === 'ArrowLeft' || key === 'ArrowRight')
+    const target =
+      masonry && !horizontalCard ? masonryNeighbor(buttons, current, key) : buttons[next]
     if (!target) return
     const row = rows.find((item) => item.entry.url === target.dataset.entryUrl)
     if (!row) return
@@ -309,10 +421,17 @@ export function Files({
       type: 'button' as const,
       'data-entry-url': entry.url,
       'aria-pressed': selected === entry.url,
+      'aria-keyshortcuts': cards && entry.directory && !row.result ? 'Space' : undefined,
       title:
         row.result && row.parents.length
           ? [...row.parents, entry].map((p) => p.name).join(' / ')
           : entry.name,
+      onContextMenu: (event: MouseEvent<HTMLButtonElement>) => {
+        event.preventDefault()
+        event.currentTarget.focus({ preventScroll: true })
+        const box = event.currentTarget.getBoundingClientRect()
+        onMenu({ row, x: event.clientX || box.left, y: event.clientY || box.bottom })
+      },
       onClick: (event: MouseEvent<HTMLButtonElement>) =>
         event.detail > 1 ? onOpen(row) : onSelect(row),
       onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => {
@@ -323,10 +442,15 @@ export function Files({
           onOpen(row)
           return
         }
+        if (cards && entry.directory && !row.result && key === ' ') {
+          event.preventDefault()
+          if (!event.repeat) onToggle(row)
+          return
+        }
         if (key === 'Home' || key === 'End') {
           event.preventDefault()
-          const next = rows[key === 'Home' ? 0 : rows.length - 1]
-          if (next !== row) {
+          const next = key === 'Home' ? rows[0] : view.last
+          if (next && next !== row) {
             view.focusAfterMove.current = true
             onSelect(next)
           }
@@ -335,6 +459,7 @@ export function Files({
         if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(key)) return
         event.preventDefault()
         if (
+          !cards &&
           entry.directory &&
           !row.result &&
           (key === 'ArrowLeft' || key === 'ArrowRight') &&
@@ -346,15 +471,30 @@ export function Files({
     }
   }
 
-  function bandContents(band: (typeof view.visible)[number]) {
+  const firstPending = view.visible.findIndex(
+    (band, n) =>
+      band.type === 'photos' &&
+      !view.layouts.has(band.items) &&
+      view.priority(view.start + n) === 0,
+  )
+  function bandContents(band: (typeof view.visible)[number], i: number) {
     if (band.type === 'photos')
       return (
         <MasonryBlock
           rows={band.items}
           columns={columns}
-          ratios={view.ratios.current}
-          render={(row, style, onRatio) => (
-            <div key={row.entry.url} className="photo-wrap" style={style}>
+          ratios={view.layouts.get(band.items)}
+          nearby={nearby}
+          waitForPrevious={firstPending >= 0 && i > view.start + firstPending}
+          priority={view.priority(i)}
+          onReady={(values) => view.commitLayout(i, values)}
+          render={(row, style, onRatio, fallback) => (
+            <div
+              key={row.entry.url}
+              className="photo-wrap"
+              data-fallback={fallback || undefined}
+              style={style}
+            >
               <button
                 {...buttonProps(row)}
                 aria-label={row.entry.name}
@@ -363,7 +503,7 @@ export function Files({
                 <Thumbnail
                   entry={row.entry}
                   thumbnailVersion={thumbnailVersion}
-                  nearby={nearby.has(row.entry.url)}
+                  nearby={nearby.get(row.entry.url)}
                   allowOriginal={allowOriginalThumbnails}
                   onRatio={onRatio}
                 />
@@ -390,32 +530,69 @@ export function Files({
           ))}
         </div>
       )
+    if (band.type === 'section' && band.parent)
+      return (
+        <div className="grid-section">
+          <div className="group-label" title={band.parent.entry.name}>
+            <CornerDownRight size={14} />
+            <span>{band.parent.entry.name}</span>
+          </div>
+          {branchStatus(band.parent)}
+        </div>
+      )
     if (band.type === 'grid')
       return (
-        <>
-          {band.label && <div className="group-label">{band.label}</div>}
-          <div
-            className="grid-band"
-            style={{ gridTemplateColumns: 'repeat(' + view.gridColumns + ', minmax(0,1fr))' }}
-          >
-            {band.items.map(renderRow)}
-          </div>
-        </>
+        <div
+          className="grid-band"
+          style={{ gridTemplateColumns: 'repeat(' + view.gridColumns + ', minmax(0,1fr))' }}
+        >
+          {band.items.map(renderRow)}
+        </div>
       )
     return renderRow(band.items[0])
+  }
+  function branchStatus(row: TreeRow) {
+    const { branch } = row
+    if (!branch?.open || branch.children?.length) return null
+    return (
+      <div className="branch-status" role="status">
+        {branch.error ? (
+          <>
+            {branch.error}{' '}
+            <button className="text-btn" onClick={() => onOpen(row)}>
+              进入目录
+            </button>
+          </>
+        ) : branch.children ? (
+          '空文件夹'
+        ) : (
+          '正在读取…'
+        )}
+      </div>
+    )
   }
   function renderRow(row: TreeRow) {
     const { entry, parents, branch } = row
     const expanded = !!branch?.open
     const active = selected === entry.url
-    const tile = grid && !entry.directory
+    const cover = entry.directory && cards ? browsing.cover : 'off'
+    const art = cover !== 'off' && (
+      <FolderCover
+        key={entry.url + (entry.scan ?? entry.modified)}
+        entry={entry}
+        place={place}
+        visible={nearby.get(entry.url) === 'visible'}
+        mode={cover}
+        profile={thumbnailVersion}
+      />
+    )
     return (
-      <div key={entry.url} className={tile ? 'tile-wrap' : 'tree-item'}>
+      <div key={entry.url} className={cards ? 'tile-wrap' : 'tree-item'}>
         <div
-          className={'entry-wrap' + (active ? ' selected' : '') + (tile ? ' tile' : '')}
+          className={'entry-wrap' + (active ? ' selected' : '') + (cards ? ' tile' : '')}
           style={{ '--depth': row.result ? 0 : Math.min(parents.length, 9) } as React.CSSProperties}
         >
-          {entry.directory && !row.result && (
+          {!cards && entry.directory && !row.result && (
             <button
               className="disclosure"
               aria-expanded={expanded}
@@ -427,61 +604,47 @@ export function Files({
           )}
           <button
             {...buttonProps(row)}
-            className={(tile ? 'entry-card' : 'entry-row') + (active ? ' selected' : '')}
+            className={(cards ? 'entry-card' : 'entry-row') + (active ? ' selected' : '')}
           >
-            {tile ? (
-              <>
-                <span className="thumbnail">
-                  <Thumbnail
-                    entry={entry}
-                    thumbnailVersion={thumbnailVersion}
-                    nearby={nearby.has(entry.url)}
-                    allowOriginal={allowOriginalThumbnails}
-                  />
-                </span>
-                <span className="entry-name">{entry.name}</span>
-              </>
-            ) : (
-              <>
-                <span className="entry-name">
-                  <FileIcon entry={entry} />
-                  <span>
-                    {entry.name}
-                    {row.result && parents.length > 0 && (
-                      <small> · {parents.map((p) => p.name).join(' / ')}</small>
-                    )}
+            {art ||
+              (cards ? (
+                <>
+                  <span className="thumbnail">
+                    <Thumbnail
+                      entry={entry}
+                      thumbnailVersion={thumbnailVersion}
+                      nearby={nearby.get(entry.url)}
+                      allowOriginal={allowOriginalThumbnails}
+                    />
                   </span>
-                </span>
-                <span className="entry-meta">
-                  {entry.directory
-                    ? expanded && branch?.children
-                      ? branch.children.length + ' 项'
-                      : '—'
-                    : readableSize(entry.size)}
-                </span>
-                <span className="entry-meta date">{modified(entry.modified)}</span>
-                <span className="entry-meta type">{typeName(entry)}</span>
-              </>
-            )}
+                  <span className="entry-name">{entry.name}</span>
+                </>
+              ) : (
+                <>
+                  <span className="entry-name">
+                    <FileIcon entry={entry} />
+                    <span>
+                      {entry.name}
+                      {row.result && parents.length > 0 && (
+                        <small> · {parents.map((p) => p.name).join(' / ')}</small>
+                      )}
+                    </span>
+                  </span>
+                  <span className="entry-meta">
+                    {entry.directory
+                      ? expanded && branch?.children
+                        ? branch.children.length + ' 项'
+                        : '—'
+                      : readableSize(entry.size)}
+                  </span>
+                  <span className="entry-meta date">{modified(entry.modified)}</span>
+                  <span className="entry-meta type">{typeName(entry)}</span>
+                </>
+              ))}
           </button>
           {!entry.directory && renderStar(entry)}
         </div>
-        {expanded && !branch?.children?.length && (
-          <div className="branch-status" role="status">
-            {branch?.error ? (
-              <>
-                {branch.error}{' '}
-                <button className="text-btn" onClick={() => onOpen(row)}>
-                  进入目录
-                </button>
-              </>
-            ) : branch?.children ? (
-              '空文件夹'
-            ) : (
-              '正在读取…'
-            )}
-          </div>
-        )}
+        {!cards && branchStatus(row)}
       </div>
     )
   }
@@ -489,7 +652,11 @@ export function Files({
     <div
       ref={container}
       className={'entry-' + layout}
-      style={grid ? ({ '--thumbnail-scale': gridZoom / 100 } as React.CSSProperties) : undefined}
+      style={
+        cards
+          ? ({ '--thumbnail-height': view.thumbnailHeight + 'px' } as React.CSSProperties)
+          : undefined
+      }
     >
       {layout === 'list' && (
         <div className="entry-row entry-header">
@@ -510,16 +677,19 @@ export function Files({
       <div className="file-bands" style={{ height: view.total }}>
         {view.visible.map((band, n) => {
           const i = view.start + n
-          const branch = band.items[0].branch
-          const measure = band.type === 'photos' || (branch?.open && !branch.children?.length)
+          const branch = band.items[0]?.branch
+          const measure =
+            band.type === 'photos' ||
+            band.type === 'section' ||
+            (band.type === 'row' && branch?.open && !branch.children?.length)
           return (
             <div
-              className="file-band"
-              key={band.items[0].entry.url}
+              className={band.parent ? 'file-band grid-children' : 'file-band'}
+              key={band.items[0]?.entry.url ?? 'status:' + band.parent?.entry.url}
               data-measure={measure ? i : undefined}
               style={{ top: view.offsets[i] }}
             >
-              {bandContents(band)}
+              {bandContents(band, i)}
             </div>
           )
         })}

@@ -10,3 +10,17 @@ export function isVideo(filename) {
 export function supportsThumbnail(filename) {
   return supported.has(extname(filename).toLowerCase()) || isVideo(filename)
 }
+
+export function thumbnailOptions(url, filename) {
+  const params = new URL(url, 'http://localhost').searchParams
+  const edge = Number(params.get('preview'))
+  const preview = [1280, 2048, 3072].includes(edge) && /\.(jpe?g|png)$/i.test(filename) ? edge : 0
+  const priority = preview
+    ? 0
+    : params.get('priority') === 'idle'
+      ? 3
+      : params.get('priority') === 'near'
+        ? 2
+        : 1
+  return { preview, priority }
+}

@@ -49,7 +49,7 @@ function onWorkerRequest(event: MessageEvent) {
   reply.close()
 }
 
-async function prepareWorker() {
+export async function prepareWorker() {
   if (!window.isSecureContext || !navigator.serviceWorker || !/^https?:$/.test(location.protocol)) {
     throw new Error('需要通过 HTTPS 或 localhost 打开 View 才能连接需要账户的 WebDAV。')
   }

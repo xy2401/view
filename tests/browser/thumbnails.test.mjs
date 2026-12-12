@@ -302,12 +302,24 @@ test('desktop thumbnail settings validate, refresh visible images and retain the
   await page.addInitScript(() => {
     const folder = { name: 'Album', url: 'view-file://album/' }
     const defaults = { format: 'avif', size: 320, quality: 78 }
+    let roots = ['Album', 'Videos'].map(name => ({ name, id: name.toLowerCase(), bytes: 1024, count: 2 }))
+    const info = () => ({
+      roots, count: roots.length * 2, bytes: roots.length * 1024, directory: '/cache',
+      hits: 3, misses: 1, writes: 1, writeMs: 3,
+    })
     window.viewDesktop = {
       state: async () => ({
         favorites: [folder], shares: [], fileFavorites: [], server: null,
         thumbnailSettings: window.saved ?? defaults,
-        thumbnailPolicy: { defaults, minSize: 64, maxSize: 2048, minQuality: 40, maxQuality: 100 },
+        thumbnailPolicy: { defaults, minSize: 64, maxSize: 2048, minQuality: 40, maxQuality: 100,
+          cacheLimitsMB: [256, 512, 2048, 0], defaultCacheLimitMB: 2048 },
       }),
+      thumbnailCacheInfo: async () => info(),
+      openThumbnailCache: async () => { window.openedCache = true },
+      clearThumbnailCache: async (id) => {
+        roots = id === undefined ? [] : roots.filter(r => r.id !== id)
+        return info()
+      },
       takeOpenTarget: async () => null,
       onOpenTarget: () => () => {},
       list: async () => [{
@@ -354,7 +366,29 @@ test('desktop thumbnail settings validate, refresh visible images and retain the
   assert.deepEqual(await page.evaluate(() => window.saved), { format: 'webp', size: 640, quality: 90 })
   assert.match(await image.getAttribute('src'), /profile=webp-640-90/)
   await page.getByRole('button', { name: '设置', exact: true }).click()
+  const capacity = dialog.getByLabel('缓存容量上限')
+  assert.equal(await capacity.inputValue(), '2048')
+  await capacity.selectOption('512')
+  await dialog.getByText('2.0 KB · 4 张').waitFor()
+  await dialog.getByText(/命中率 75%/).waitFor()
+  await dialog.getByRole('button', { name: '清理 Album' }).click()
+  await dialog.getByRole('button', { name: '取消清理' }).click()
+  await dialog.getByRole('button', { name: '清理 Album' }).click()
+  await dialog.getByRole('button', { name: '确认清理', exact: true }).click()
+  await dialog.getByText('1.0 KB · 2 张').waitFor()
+  await dialog.getByRole('button', { name: '清理 Videos' }).waitFor()
+  await dialog.getByRole('button', { name: '清空缓存' }).click()
+  await dialog.getByRole('button', { name: '确认清理', exact: true }).click()
+  await dialog.getByText('0 B · 0 张').waitFor()
+  await dialog.getByRole('button', { name: '打开缓存文件夹' }).click()
+  assert(await page.evaluate(() => window.openedCache))
+  await save.click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.equal(await page.evaluate(() => window.saved.cacheLimitMB), 512)
+  assert.match(await image.getAttribute('src'), /profile=webp-640-90/)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
   await dialog.getByRole('button', { name: '恢复本页默认值' }).click()
+  assert.equal(await capacity.inputValue(), '2048')
   assert.equal(await avif.getAttribute('aria-pressed'), 'true')
   await save.click()
   await dialog.waitFor({ state: 'hidden' })

@@ -84,7 +84,9 @@ test('switching only the format replaces the old WebP row and reuses the new AVI
   }
   const cache = openCache(generate, settings)
   assert.equal((await cache.get(root, source)).mime, 'image/webp')
-  const db = new DatabaseSync(path.join(directory, (await readdir(directory))[0]), { readOnly: true })
+  const db = new DatabaseSync(path.join(directory, (await readdir(directory))[0]), {
+    readOnly: true,
+  })
   try {
     assert.match(db.prepare('SELECT stamp FROM thumbnails').get().stamp, /^v1:/)
     format = 'avif'
@@ -225,4 +227,94 @@ test('retiring a nested root removes only its database and prevents late request
   assert.equal(await cache.get(child, first), null)
   await assert.rejects(access(path.join(directory, childDatabase)), { code: 'ENOENT' })
   assert.equal((await readdir(directory)).length, 2)
+})
+
+test('inspect and clear only selected thumbnail databases, including inactive albums after restart', async (t) => {
+  const { root, directory, file, openCache } = await fixture(t)
+  const a = await file('a.jpg')
+  const b = await file('videos/b.webm')
+  const generate = async () => image('thumb')
+  const cache = openCache(generate)
+  await cache.get(root, a)
+  await cache.get(root, a)
+  await cache.get(path.dirname(b), b)
+  const info = cache.info()
+  assert.deepEqual([info.count, info.hits, info.misses, info.writes], [2, 1, 2, 2])
+  assert(info.bytes > 0 && info.writeMs >= 0)
+  assert.deepEqual(info.roots.map((r) => r.name).sort(), ['photos', 'videos'])
+  cache.close()
+  const restored = openCache(generate)
+  await writeFile(path.join(directory, 'other.sqlite'), 'unrelated')
+  const unrelated = path.join(directory, 'f'.repeat(64) + '.sqlite')
+  await writeFile(unrelated, 'not a thumbnail database')
+  assert.throws(() => restored.clear('../photos/a.jpg'))
+  assert.throws(() => restored.clear('f'.repeat(64)))
+  const selected = info.roots.find((r) => r.name === 'photos')
+  restored.clear(selected.id)
+  assert.equal(restored.info().count, 1)
+  assert.equal(restored.info().bytes, info.bytes - selected.bytes)
+  await restored.get(path.dirname(b), b)
+  assert.equal(restored.info().hits, 1)
+  await restored.get(root, a)
+  assert.equal(restored.info().misses, 1)
+  restored.clear()
+  assert.equal(restored.info().bytes, 0)
+  assert.deepEqual((await readdir(directory)).sort(), [path.basename(unrelated), 'other.sqlite'])
+  await Promise.all([access(a), access(b)])
+})
+
+test('clearing cancels older decodes and in-flight stat calls but permits fresh work on the same file', async (t) => {
+  const { root, file, openCache } = await fixture(t)
+  const a = await file('a.jpg')
+  const started = Promise.withResolvers()
+  const finish = Promise.withResolvers()
+  let calls = 0
+  const cache = openCache(async () => {
+    calls++
+    if (calls > 1) return image('after')
+    started.resolve()
+    await finish.promise
+    return image('before')
+  })
+  const first = cache.get(root, a)
+  await started.promise
+  const checking = cache.get(root, a)
+  cache.clear(cache.info().roots[0].id)
+  assert.deepEqual(await Promise.all([first, checking]), [null, null])
+  assert.equal(cache.info().count, 0)
+  assert.deepEqual(await cache.get(root, a), image('after'))
+  finish.resolve()
+  assert.deepEqual(await cache.get(root, a), image('after'))
+  assert.equal(calls, 2)
+})
+
+test('disk limit evicts older entries, leaves newer ones and works when lowered after restart', async (t) => {
+  const { root, file, openCache } = await fixture(t)
+  const paths = await Promise.all(['1.jpg', '2.jpg', '3.jpg'].map(file))
+  let limit = 0
+  const open = () =>
+    openCache(
+      async () => image(Buffer.alloc(400 * 1024, 1)),
+      () => ({
+        format: 'webp',
+        size: 320,
+        quality: 78,
+        cacheLimitMB: limit,
+      }),
+    )
+  const cache = open()
+  for (const file of paths) await cache.get(root, file)
+  assert(cache.info().bytes > 1024 ** 2)
+  cache.close()
+  limit = 1
+  const restored = open()
+  restored.enforceLimit()
+  assert(restored.info().bytes <= 1024 ** 2)
+  assert.equal(restored.info().count, 2)
+  await restored.get(root, paths[2])
+  assert.equal(restored.info().hits, 1)
+  await restored.get(root, paths[0])
+  assert.equal(restored.info().misses, 1)
+  assert(restored.info().bytes <= 1024 ** 2)
+  assert.equal(restored.info().count, 2)
 })

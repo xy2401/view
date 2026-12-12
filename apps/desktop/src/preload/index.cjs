@@ -23,6 +23,9 @@ window.addEventListener(
 contextBridge.exposeInMainWorld('viewDesktop', {
   state: () => ipcRenderer.invoke('view:state'),
   setThumbnailSettings: (settings) => ipcRenderer.invoke('view:setThumbnailSettings', settings),
+  thumbnailCacheInfo: () => ipcRenderer.invoke('view:thumbnailCacheInfo'),
+  clearThumbnailCache: (id) => ipcRenderer.invoke('view:clearThumbnailCache', id),
+  openThumbnailCache: () => ipcRenderer.invoke('view:openThumbnailCache'),
   openFile: () => ipcRenderer.invoke('view:openFile'),
   takeOpenTarget: () => ipcRenderer.invoke('view:takeOpenTarget'),
   onOpenTarget(callback) {

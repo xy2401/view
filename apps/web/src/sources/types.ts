@@ -27,12 +27,26 @@ export interface ThumbnailSettings {
   format: 'avif' | 'webp'
   size: number
   quality: number
+  cacheLimitMB?: number
+}
+
+export interface ThumbnailCacheInfo {
+  directory: string
+  roots: { id: string; name: string; count: number; bytes: number }[]
+  count: number
+  bytes: number
+  hits: number
+  misses: number
+  writes: number
+  writeMs: number
 }
 
 export interface DesktopState {
   thumbnailSettings: ThumbnailSettings
   thumbnailPolicy: {
     defaults: ThumbnailSettings
+    defaultCacheLimitMB: number
+    cacheLimitsMB: number[]
     minSize: number
     maxSize: number
     minQuality: number
@@ -47,6 +61,9 @@ export interface DesktopState {
 interface DesktopBridge {
   state(): Promise<DesktopState>
   setThumbnailSettings(settings: ThumbnailSettings): Promise<ThumbnailSettings>
+  thumbnailCacheInfo(): Promise<ThumbnailCacheInfo>
+  clearThumbnailCache(id?: string): Promise<ThumbnailCacheInfo>
+  openThumbnailCache(): Promise<void>
   openFolder(defaultPath?: string): Promise<LocationRef | null>
   openFile(): Promise<OpenTarget | null>
   takeOpenTarget(): Promise<OpenTarget | null>

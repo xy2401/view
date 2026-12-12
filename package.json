@@ -11,7 +11,7 @@
     "desktop": "pnpm build && pnpm --filter @view/desktop start",
     "package:desktop": "pnpm build && pnpm --filter @view/desktop package",
     "test": "pnpm --filter @view/web test && pnpm --filter @view/desktop test",
-    "test:video": "pnpm build && pnpm --filter @view/desktop exec electron scripts/check-video.mjs",
+    "test:video": "pnpm build && pnpm --filter @view/desktop exec node scripts/run-video.mjs",
     "test:browser": "pnpm build && node --test tests/browser/*.test.mjs"
   },
   "devDependencies": {

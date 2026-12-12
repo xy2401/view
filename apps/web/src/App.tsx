@@ -1347,7 +1347,8 @@ export default function App() {
               next &&
               (next.format !== thumbnails?.format ||
                 next.size !== thumbnails?.size ||
-                next.quality !== thumbnails?.quality)
+                next.quality !== thumbnails?.quality ||
+                next.cacheLimitMB !== thumbnails?.cacheLimitMB)
             ) {
               const saved = await bridge.setThumbnailSettings(next)
               setDesktop((state) => state && { ...state, thumbnailSettings: saved })

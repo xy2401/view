@@ -1,5 +1,6 @@
-import { app, BrowserWindow, dialog, ipcMain, net, protocol, session } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, net, protocol, session, shell } from 'electron'
 import { randomBytes } from 'node:crypto'
+import { mkdir } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -134,6 +135,11 @@ async function initialize() {
     thumbnails.close()
     decoder.close()
   })
+  try {
+    thumbnails.enforceLimit()
+  } catch (error) {
+    console.warn('无法检查缩略图缓存', error)
+  }
   const library = await openLibrary(path.join(app.getPath('userData'), 'locations.json'), {
     onThumbnailRootRemoved: (root) => thumbnails.discardRoot(root),
   })
@@ -174,8 +180,19 @@ async function initialize() {
   }))
   register('setThumbnailSettings', (value) => queueService(async () => {
     thumbnailSettings = await saveThumbnailSettings(settingsPath, value)
+    thumbnails.enforceLimit()
     return thumbnailSettings
   }))
+  register('thumbnailCacheInfo', () => thumbnails.info())
+  register('clearThumbnailCache', (id) => queueService(() => {
+    thumbnails.clear(id)
+    return thumbnails.info()
+  }))
+  register('openThumbnailCache', async () => {
+    await mkdir(thumbnailCacheDirectory, { recursive: true, mode: 0o700 })
+    const message = await shell.openPath(thumbnailCacheDirectory)
+    if (message) throw new Error(message)
+  })
   register('openFile', async () => {
     const result = await dialog.showOpenDialog(window, { title: '打开文件', properties: ['openFile'] })
     return result.canceled || !result.filePaths.length ? null : library.openFile(result.filePaths[0])

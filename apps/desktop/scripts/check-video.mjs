@@ -1,8 +1,6 @@
 // Run with Electron after building web/dist. No visible window or real profile.
 import assert from 'node:assert/strict'
-import { mkdtempSync } from 'node:fs'
-import { copyFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { copyFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app, net, protocol } from 'electron'
@@ -13,7 +11,8 @@ import { openLibrary } from '../src/main/library.mjs'
 import { encodeThumbnail } from '../src/main/render-thumbnail.mjs'
 import { createThumbnailCache } from '../src/main/thumbnail-cache.mjs'
 
-const dir = mkdtempSync(path.join(tmpdir(), 'view-video-'))
+const dir = process.argv[2]
+assert.ok(dir && path.isAbsolute(dir), 'Invoke via pnpm test:video')
 app.setPath('userData', dir)
 protocol.registerSchemesAsPrivileged(
   ['view-app', 'view-file'].map((scheme) => ({
@@ -71,10 +70,8 @@ app
     },
   )
 
-async function finish(code) {
+function finish(code) {
   decoder.close()
   cache?.close()
-  // Chromium may still own files in the temporary profile on Windows.
-  await rm(dir, { recursive: true, force: true }).catch(() => {})
   app.exit(code)
 }

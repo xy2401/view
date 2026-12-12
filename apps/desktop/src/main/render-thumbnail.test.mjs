@@ -55,7 +55,7 @@ test('thumbnail settings migrate to AVIF, persist WebP and reject unsupported va
     size: 768,
     quality: 88,
   })
-  const saved = { format: 'webp', size: 768, quality: 88 }
+  const saved = { format: 'webp', size: 768, quality: 88, cacheLimitMB: 512 }
   await saveThumbnailSettings(filename, saved)
   for (const invalid of [
     { format: 'png' },
@@ -64,6 +64,8 @@ test('thumbnail settings migrate to AVIF, persist WebP and reject unsupported va
     { size: 95.5 },
     { quality: 101 },
     { quality: '80' },
+    { cacheLimitMB: -1 },
+    { cacheLimitMB: '512' },
   ]) {
     await assert.rejects(saveThumbnailSettings(filename, { ...saved, ...invalid }))
   }

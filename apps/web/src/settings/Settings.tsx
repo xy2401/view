@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react'
 import { Modal } from '../locations/Modal'
+import { CacheManager } from './CacheManager'
 import { defaults, type Preferences } from '../browser/Panes'
 import type { DesktopState, ThumbnailSettings } from '../sources/types'
 import {
@@ -253,6 +254,33 @@ export function Settings({
           },
         ]
 
+  if (thumb && policy?.cacheLimitsMB && window.viewDesktop?.thumbnailCacheInfo) {
+    generation.push(
+      {
+        name: '缓存容量上限',
+        hint: '所有目录共用，超出后优先回收较久未使用的缩略图。',
+        control: (
+          <select
+            aria-label="缓存容量上限"
+            value={thumb.cacheLimitMB ?? policy.defaultCacheLimitMB}
+            onChange={(event) => setThumb({ ...thumb, cacheLimitMB: Number(event.target.value) })}
+          >
+            {policy.cacheLimitsMB.map((mb) => (
+              <option key={mb} value={mb}>
+                {!mb ? '不限' : mb >= 1024 ? mb / 1024 + ' GB' : mb + ' MB'}
+              </option>
+            ))}
+          </select>
+        ),
+      },
+      {
+        name: '缓存占用与清理',
+        hint: '清理确认后立即生效。下次浏览时会重新生成所需缩略图。',
+        wide: true,
+        control: <CacheManager />,
+      },
+    )
+  }
   const groups: Record<Section, { title: string; note?: string; rows: Row[] }[]> = {
     thumbnails: [
       {

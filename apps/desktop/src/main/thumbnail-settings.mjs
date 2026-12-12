@@ -4,6 +4,8 @@ import path from 'node:path'
 
 export const thumbnailPolicy = {
   defaults: { format: 'avif', size: 320, quality: 78 },
+  defaultCacheLimitMB: 2048,
+  cacheLimitsMB: [256, 512, 1024, 2048, 5120, 10240, 0],
   minSize: 64,
   maxSize: 2048,
   minQuality: 40,
@@ -24,7 +26,10 @@ function validate(value) {
     quality > maxQuality
   )
     throw new Error('缩略图分辨率或质量超出范围。')
-  return { format, size, quality }
+  const { cacheLimitMB } = value
+  if (cacheLimitMB === undefined) return { format, size, quality }
+  if (!thumbnailPolicy.cacheLimitsMB.includes(cacheLimitMB)) throw new Error('缩略图缓存上限无效。')
+  return { format, size, quality, cacheLimitMB }
 }
 
 export async function loadThumbnailSettings(filename) {

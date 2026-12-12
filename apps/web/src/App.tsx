@@ -25,6 +25,8 @@ import { Panes, usePanes } from './browser/Panes'
 import { useThumbnailZoom } from './browser/ThumbnailZoom'
 import { findDirectory, type Directory } from './browser/navigation'
 import { useTree, type TreeRow } from './browser/useTree'
+import { FileFilters, useFileSearch } from './browser/FileFilters'
+import { initialQuery, type FileQuery } from './sources/fileQuery'
 import {
   listEntries,
   normalizeRemoteUrl,
@@ -212,6 +214,7 @@ export default function App() {
   const [directory, setDirectory] = useState<Directory | null>(null)
   const [section, setSection] = useState<'home' | 'sharing' | 'favorites'>('home')
   const [entries, setEntries] = useState<Entry[]>([])
+  const [query, setQuery] = useState(initialQuery)
   const [loading, setLoading] = useState(true)
   const [rootLoading, setRootLoading] = useState(true)
   const [rootError, setRootError] = useState('')
@@ -272,10 +275,19 @@ export default function App() {
     setEntries([])
     setRootLoading(false)
   }, [setMobilePreview])
-  const tree = useTree(directory?.place, entries, sessionLost)
+  const tree = useTree(directory?.place, entries, sessionLost, query)
+  const search = useFileSearch(
+    directory?.place,
+    current?.url,
+    entries,
+    tree.rows,
+    query,
+    sessionLost,
+  )
+  const rows = search.rows
   const galleries = useMemo(
-    () => (panes.prefs.layout === 'masonry' ? groupForMasonry(tree.rows, mode === 'static') : null),
-    [panes.prefs.layout, tree.rows, mode],
+    () => (panes.prefs.layout === 'masonry' ? groupForMasonry(rows, mode === 'static') : null),
+    [panes.prefs.layout, rows, mode],
   )
   const thumbnailZoom = useThumbnailZoom(
     directory && !showDavLogin ? panes.prefs.layout : 'list',
@@ -287,15 +299,27 @@ export default function App() {
   useEffect(() => {
     if (locked) clear()
   }, [locked, clear])
-  const visibleEntries = useMemo(() => tree.rows.map((row) => row.entry), [tree.rows])
-  const selectedRow = tree.rows.find((row) => row.entry.url === selected?.url)
+  const visibleEntries = useMemo(() => rows.map((row) => row.entry), [rows])
+  const selectedRow = selected ? rows.find((row) => row.entry.url === selected.url) : undefined
   const file = selected && !selected.directory ? selected : null
   const parent = selectedRow?.parents.at(-1)
-  const directoryEntries = parent
-    ? (tree.rows.find((row) => row.entry.url === parent.url)?.branch?.children ?? [])
-    : entries
+  const directoryEntries = selectedRow?.siblings ?? entries
+  function changeQuery(next: FileQuery) {
+    if (
+      next.text !== query.text ||
+      next.kind !== query.kind ||
+      next.recursive !== query.recursive
+    ) {
+      setSelected(null)
+      setMobilePreview(false)
+      if (tree.scanning) stop()
+    }
+    document.querySelector('.file-scroll')?.scrollTo(0, 0)
+    setQuery(next)
+  }
 
   function home(next: typeof section = 'home') {
+    setQuery(initialQuery)
     pendingFavorite.current = null
     setFeed(null)
     returnFocus.current = null
@@ -315,6 +339,7 @@ export default function App() {
   const navigate = useCallback(
     (next: Directory, target?: Entry, fromChild?: Entry) => {
       stop()
+      setQuery((q) => ({ ...initialQuery, sort: q.sort, descending: q.descending }))
       pendingFavorite.current = null
       setFeed(null)
       returnFocus.current = target?.url ?? fromChild?.url ?? null
@@ -593,7 +618,7 @@ export default function App() {
       target.scrollIntoView({ block: 'nearest' })
       returnFocus.current = null
     }
-  }, [expanded, loading, selected, tree.rows, panes.phone, panes.preview, previewFullscreen])
+  }, [expanded, loading, selected, rows, panes.phone, panes.preview, previewFullscreen])
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (event.defaultPrevented) return
@@ -801,7 +826,7 @@ export default function App() {
             ? entries.length
             : undefined
       }
-      canExpand={!!selectedRow || entries.some((e) => e.directory)}
+      canExpand={!search.active && (!!selectedRow || entries.some((e) => e.directory))}
       scanning={tree.scanning}
       onExpand={(depth) =>
         void tree.expandLevels(selectedRow ? [selectedRow.entry] : entries, depth)
@@ -1011,6 +1036,9 @@ export default function App() {
               {thumbnailZoom.controls}
             </div>
           )}
+          {directory && !showDavLogin && !locked && (
+            <FileFilters query={query} change={changeQuery} search={search} />
+          )}
           <div className="file-scroll" ref={thumbnailZoom.setScroll} key={current?.url ?? section}>
             {locked && (
               <form
@@ -1091,12 +1119,20 @@ export default function App() {
                     重试
                   </button>
                 </Empty>
-              ) : entries.length ? (
+              ) : rows.length ? (
                 <Files
+                  order={query}
+                  sortBy={(sort) =>
+                    changeQuery({
+                      ...query,
+                      sort,
+                      descending: query.sort === sort && !query.descending,
+                    })
+                  }
                   thumbnailVersion={
                     thumbnails && [thumbnails.format, thumbnails.size, thumbnails.quality].join('-')
                   }
-                  rows={tree.rows}
+                  rows={rows}
                   renderStar={renderStar}
                   layout={panes.prefs.layout}
                   galleries={galleries}
@@ -1116,7 +1152,12 @@ export default function App() {
                   }}
                 />
               ) : (
-                <Empty icon={<FolderOpen />} title="空文件夹" />
+                <Empty
+                  icon={<FolderOpen />}
+                  title={
+                    search.scanning ? '正在搜索…' : search.active ? '没有匹配的文件' : '空文件夹'
+                  }
+                />
               ))}
           </div>
         </Panes>
@@ -1130,7 +1171,9 @@ export default function App() {
                   ? entries.length + ' 个项目'
                   : places.length + ' 个位置'}
           </span>
-          {tree.rows.length > entries.length && <span>展开后 {tree.rows.length} 项</span>}
+          {!search.active && tree.rows.length > entries.length && (
+            <span>展开后 {tree.rows.length} 项</span>
+          )}
           {selected && <span className="selection">已选择 {selected.name}</span>}
           {tree.scanning && (
             <button className="text-btn" onClick={tree.stop}>

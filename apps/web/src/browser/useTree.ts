@@ -1,10 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { listEntries, type Entry, type LocationRef, type Place } from '../sources'
+import { compareEntries, type FileOrder } from '../sources/fileQuery'
 
 type Branch = { open: boolean; children?: Entry[]; error?: string }
-export type TreeRow = { entry: Entry; parents: LocationRef[]; branch?: Branch }
+export type TreeRow = {
+  entry: Entry
+  parents: LocationRef[]
+  branch?: Branch
+  siblings: Entry[]
+  result?: boolean
+}
 
-export function useTree(place: Place | undefined, entries: Entry[], onUnauthorized: () => void) {
+export function useTree(
+  place: Place | undefined,
+  entries: Entry[],
+  onUnauthorized: () => void,
+  { sort, descending }: FileOrder,
+) {
   const [branches, setBranches] = useState(new Map<string, Branch>())
   const active = useRef(new Map<string, AbortController>())
   const scan = useRef<AbortController | null>(null)
@@ -29,7 +41,7 @@ export function useTree(place: Place | undefined, entries: Entry[], onUnauthoriz
   const remember = useCallback((url: string, children?: Entry[]) => {
     setBranches((prev) => {
       const branch = prev.get(url)
-      if (!branch || branch.children === children && !branch.error) return prev
+      if (!branch || (branch.children === children && !branch.error)) return prev
       const next = new Map(prev)
       if (children) next.set(url, { open: branch.open, children })
       else next.delete(url)
@@ -46,16 +58,17 @@ export function useTree(place: Place | undefined, entries: Entry[], onUnauthoriz
 
   const rows = useMemo(() => {
     const result: TreeRow[] = []
+    const compare = sort === 'name' && !descending ? null : compareEntries({ sort, descending })
     const visit = (items: Entry[], parents: LocationRef[]) => {
-      for (const entry of items) {
+      for (const entry of compare ? [...items].sort(compare) : items) {
         const branch = entry.directory ? branches.get(entry.url) : undefined
-        result.push({ entry, parents, branch })
+        result.push({ entry, parents, branch, siblings: items })
         if (branch?.open && branch.children) visit(branch.children, [...parents, entry])
       }
     }
     visit(entries, [])
     return result
-  }, [branches, entries])
+  }, [branches, entries, sort, descending])
 
   function update(url: string, branch: Branch) {
     setBranches((prev) => new Map(prev).set(url, branch))

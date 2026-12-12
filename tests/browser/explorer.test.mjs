@@ -108,3 +108,63 @@ test('a 100,000-item folder mounts just the viewport and supports cross-window n
     await first.waitFor()
   }
 })
+
+test('search, type filters and sorting work together and recursive search is cancellable', async (t) => {
+  const page = await explorer(t, () => {
+    const modified = '2025-01-02T00:00:00Z'
+    window.reads = []
+    window.viewDesktop.list = async (url) => {
+      window.reads.push(url)
+      const folder = (name) => ({ name, directory: true, url: url + name + '/' })
+      const file = (name, size, modified) => ({
+        name,
+        size,
+        modified,
+        url: url + name,
+        directory: false,
+      })
+      if (url.endsWith('/slow/')) return new Promise(() => {})
+      if (url.endsWith('/Album/')) return [file('Trip 3.jpg', 32, modified), folder('slow')]
+      return [
+        folder('Album'),
+        file('Trip 2.png', 100, modified),
+        file('Trip 10.png', 50, '2026-01-02T00:00:00Z'),
+        file('readme.txt'),
+        file('trip.pdf', 12),
+      ]
+    }
+  })
+  const items = () =>
+    page.locator('[data-entry-url]').evaluateAll((rows) => rows.map((r) => r.title))
+  await page.getByRole('button', { name: '按大小排序' }).click()
+  assert.deepEqual(await items(), ['Album', 'trip.pdf', 'Trip 10.png', 'Trip 2.png', 'readme.txt'])
+  await page.getByRole('button', { name: '切换为降序' }).click()
+  assert.deepEqual(await items(), ['Album', 'Trip 2.png', 'Trip 10.png', 'trip.pdf', 'readme.txt'])
+  await page.getByLabel('排序依据').selectOption('modified')
+  assert.equal((await items())[1], 'Trip 10.png')
+  await page.getByLabel('筛选文件类型').selectOption('document')
+  assert.deepEqual(await items(), ['trip.pdf', 'readme.txt'])
+  await page.getByLabel('筛选文件类型').selectOption('image')
+  await page.keyboard.press('Control+f')
+  const input = page.getByLabel('搜索文件', { exact: true })
+  assert(await input.evaluate((node) => document.activeElement === node))
+  await input.fill('10 TRIP')
+  assert.deepEqual(await items(), ['Trip 10.png'])
+  assert.equal(await page.evaluate(() => window.reads.length), 1)
+  await input.fill('trip')
+  await page.getByRole('button', { name: '搜索包含子目录' }).click()
+  await page.waitForFunction(() => window.reads.length === 3)
+  await page.getByRole('button', { name: '停止搜索' }).click()
+  await page
+    .locator('.filter-status')
+    .getByText(/已停止/)
+    .waitFor()
+  await input.fill('3')
+  assert.deepEqual(await items(), ['Album / Trip 3.jpg'])
+  await page.getByRole('button', { name: '网格视图' }).click()
+  assert.deepEqual(await items(), ['Album / Trip 3.jpg'])
+  await input.press('Escape')
+  assert.equal((await items()).length, 5)
+  await page.setViewportSize({ width: 350, height: 760 })
+  assert(await page.locator('.workspace').evaluate((e) => e.scrollWidth <= e.clientWidth))
+})

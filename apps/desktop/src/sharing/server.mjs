@@ -198,9 +198,9 @@ function escapeHTML(value) {
 
 function sendIndex(response, name, entries) {
   const links = entries.map(({ name, href, thumbnail, size, modified }) => {
-    const preview = thumbnail
-      ? ` data-thumbnail="${escapeHTML(thumbnail)}" data-size="${size}" data-modified="${modified}"`
-      : ''
+    const preview = (thumbnail ? ` data-thumbnail="${escapeHTML(thumbnail)}"` : '') +
+      (size !== undefined ? ` data-size="${size}"` : '') +
+      (modified ? ` data-modified="${modified}"` : '')
     return `<li><a href="${escapeHTML(href)}" data-name="${escapeHTML(name)}"${preview}>${escapeHTML(name)}</a></li>`
   })
   const title = 'Index of ' + escapeHTML(name)
@@ -226,7 +226,8 @@ async function readEntry(item, target, root, withThumbnails, excludedRoot) {
       itemPath = await realpath(itemPath)
       if (!contained(root, itemPath) || (excludedRoot && contained(excludedRoot, itemPath))) return null
       info = await stat(itemPath)
-    } else if (item.isFile() && eligible) {
+      if (info.isDirectory() && contained(itemPath, target)) return null
+    } else if (item.isFile() || item.isDirectory()) {
       info = await lstat(itemPath)
     }
   } catch (error) {
@@ -236,11 +237,10 @@ async function readEntry(item, target, root, withThumbnails, excludedRoot) {
   }
   if (!info.isDirectory() && !info.isFile()) return null
   const href = encodeURIComponent(item.name) + (info.isDirectory() ? '/' : '')
-  const entry = { name: item.name, href }
+  const entry = { name: item.name, href, modified: info.mtime.toISOString() }
+  if (info.isFile()) entry.size = info.size
   if (info.isFile() && eligible && supportsThumbnail(itemPath)) {
     entry.thumbnail = href + '?thumbnail=1'
-    entry.size = info.size
-    entry.modified = info.mtime.toISOString()
   }
   return entry
 }

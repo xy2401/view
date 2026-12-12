@@ -153,6 +153,8 @@ test('advertise thumbnails lazily and serve them only from a current, authorized
     ),
   )
   assert.doesNotMatch(listing, /data-thumbnail="(?:notes.txt|album.jpg)/)
+  assert.match(listing, /data-name="notes.txt" data-size="4" data-modified="/)
+  assert.match(listing, /data-name="album.jpg" data-modified="/)
   assert.equal((await read('/files/home/notes.txt?thumbnail=1')).status, 404)
   assert.deepEqual(calls, [])
 

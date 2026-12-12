@@ -115,6 +115,34 @@ button[aria-pressed=true], .sidebar button[aria-current=page] { color: var(--blu
 .directory-actions { padding: 5px 12px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .directory-actions .btn { min-height: 27px; padding: 3px 8px; font-size: 12px; }
 .directory-actions svg { width: 14px; height: 14px; }
+.file-filters {
+  flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+  padding: 6px 10px; border-bottom: 1px solid var(--line); font-size: 12px;
+}
+.file-search, .file-sort, .file-filters select, .file-filters .scope-toggle {
+  border: 1px solid var(--line); border-radius: 5px; display: flex; align-items: center;
+  background: white; color: var(--ink); height: 30px;
+}
+.file-search { flex: 1 1 106px; gap: 5px; padding: 0 7px; min-width: 0; color: var(--muted); }
+.file-search:focus-within { border-color: var(--blue); }
+.file-search input { padding: 0; border: 0; outline: 0; color: var(--ink); }
+.file-filters svg { flex: none; width: 15px; height: 15px; }
+.file-filters select { width: auto; padding: 3px 5px; }
+.file-filters .scope-toggle[aria-pressed=true] { color: var(--blue); background: var(--selected); }
+.file-sort select { border: 0; height: 100%; }
+.file-sort button { padding: 4px; color: var(--blue); }
+.filter-status { flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; color: var(--muted); }
+.filter-status span { margin-right: auto; }
+.filter-status button { color: var(--blue); padding: 3px 5px; gap: 3px; }
+@container files (max-width: 362px) {
+  .file-search { flex-basis: calc(100% - 44px); }
+  .file-filters > select, .file-sort { flex: 1; }
+  .file-sort select { flex: 1; }
+}
+@media (pointer: coarse) {
+  .file-filters :is(.file-search, .file-sort, .scope-toggle, select) { height: 36px; }
+  .file-filters select { font-size: 13px; }
+}
 .thumbnail-zoom {
   display: flex; align-items: center; gap: 2px; margin-left: auto;
   flex: 1 1 180px; max-width: 260px; min-width: 0;
@@ -166,6 +194,7 @@ button[aria-pressed=true], .sidebar button[aria-current=page] { color: var(--blu
 }
 .entry-wrap .entry-row, .entry-wrap .entry-row:hover:enabled { color: inherit; background: transparent; }
 .entry-header { min-height: 31px; padding-left: 14px; position: sticky; top: 0; z-index: 2; font-size: 11.5px; color: var(--muted); background: #f8fafc; border-bottom: 1px solid var(--line); font-weight: 600; }
+.entry-header button { font-size: inherit; padding: 3px 0; justify-content: flex-start; color: inherit; white-space: nowrap; }
 .entry-name { display: flex; gap: 7px; align-items: center; }
 .entry-row .entry-name { padding-left: calc(min(16cqw, var(--depth) * var(--indent)) + var(--toggle)); }
 .entry-meta { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; }

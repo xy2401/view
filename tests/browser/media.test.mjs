@@ -109,6 +109,8 @@ test('temporary fullscreen works with a closed pane and leaves text input alone'
   await page.getByRole('img', { name: 'second.png' }).waitFor()
   await page.keyboard.press('Escape')
   await page.locator('.inspector').waitFor({ state: 'hidden' })
+  // The browser removes the fullscreen layout before React unmounts the image.
+  await page.locator('.inspector img').waitFor({ state: 'detached' })
   assert.equal(await page.locator('.inspector img').count(), 0)
   await page.keyboard.press('f')
   await page.getByRole('img', { name: 'second.png' }).waitFor()
@@ -158,6 +160,7 @@ test('zoom, checkerboard and native fullscreen are independent of the thumbnail 
   assert.deepEqual(await frame.boundingBox(), { x: 0, y: 0, ...page.viewportSize() })
   await button(page, '退出预览全屏').click()
   await page.waitForFunction(() => !document.fullscreenElement)
+  await button(page, '预览全屏').waitFor()
   assert.equal(await scale.innerText(), paneScale)
   await button(page, '预览全屏').click()
   await button(page, '退出预览全屏').waitFor()

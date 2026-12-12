@@ -1,6 +1,7 @@
 import { davProperties, normalizeRemoteUrl, parseAutoindex, parseWebdav } from './remote'
 import { davFetch, davFileUrl, hasDavSession } from './davSession'
 import type { Entry, Place } from './types'
+import { compareEntries, initialQuery } from './fileQuery'
 
 export type { DesktopState, Entry, LocationRef, Place } from './types'
 export { normalizeRemoteUrl } from './remote'
@@ -14,7 +15,7 @@ export class SourceError extends Error {
   }
 }
 
-const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
+const byName = compareEntries(initialQuery)
 
 function insidePlace(place: Place, url: string): URL {
   const root = new URL(normalizeRemoteUrl(place.url))
@@ -57,7 +58,5 @@ export async function listEntries(place: Place, url: string, signal?: AbortSigna
         )
       : parseAutoindex(content, base, place.kind === 'hosted')
   }
-  return entries.sort(
-    (a, b) => Number(b.directory) - Number(a.directory) || byName.compare(a.name, b.name),
-  )
+  return entries.sort(byName)
 }

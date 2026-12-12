@@ -14,57 +14,8 @@ import { MasonryBlock, masonryNeighbor } from './Masonry'
 import type { Entry } from '../sources'
 import type { TreeRow } from './useTree'
 
-const extensions = {
-  image: ['avif', 'bmp', 'gif', 'ico', 'jpeg', 'jpg', 'png', 'webp'],
-  video: ['m4v', 'mkv', 'mov', 'mp4', 'ogv', 'webm'],
-  audio: ['aac', 'flac', 'm4a', 'mp3', 'oga', 'ogg', 'opus', 'wav', 'weba'],
-  pdf: ['pdf'],
-  text: [
-    'c',
-    'cc',
-    'conf',
-    'cpp',
-    'css',
-    'csv',
-    'go',
-    'h',
-    'html',
-    'ini',
-    'java',
-    'js',
-    'json',
-    'jsx',
-    'log',
-    'md',
-    'markdown',
-    'mjs',
-    'py',
-    'rs',
-    'ass',
-    'lrc',
-    'srt',
-    'ssa',
-    'vtt',
-    'sh',
-    'toml',
-    'ts',
-    'tsx',
-    'txt',
-    'xml',
-    'yaml',
-    'yml',
-  ],
-}
-
-export type MediaKind = keyof typeof extensions | 'other'
-export function mediaKind(name: string): MediaKind {
-  const ext = name.toLowerCase().split('.').pop() ?? ''
-  return (
-    (Object.keys(extensions) as (keyof typeof extensions)[]).find((key) =>
-      extensions[key].includes(ext),
-    ) ?? 'other'
-  )
-}
+import { mediaKind, fields, type FileOrder, type SortField } from '../sources/fileQuery'
+export { mediaKind, type MediaKind } from '../sources/fileQuery'
 
 export function readableSize(size?: number) {
   if (size == null) return '—'
@@ -218,6 +169,8 @@ export function groupForMasonry(rows: TreeRow[], allowOriginal: boolean) {
 }
 
 export function Files({
+  order,
+  sortBy,
   rows,
   layout,
   galleries,
@@ -231,6 +184,8 @@ export function Files({
   onToggle,
   renderStar,
 }: {
+  order: FileOrder
+  sortBy: (field: SortField) => void
   rows: TreeRow[]
   layout: FileLayout
   galleries: ReturnType<typeof groupForMasonry> | null
@@ -284,7 +239,10 @@ export function Files({
       type: 'button' as const,
       'data-entry-url': entry.url,
       'aria-pressed': selected === entry.url,
-      title: entry.name,
+      title:
+        row.result && row.parents.length
+          ? [...row.parents, entry].map((p) => p.name).join(' / ')
+          : entry.name,
       onClick: (event: MouseEvent<HTMLButtonElement>) =>
         event.detail > 1 ? onOpen(row) : onSelect(row),
       onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => {
@@ -307,6 +265,7 @@ export function Files({
         event.preventDefault()
         if (
           entry.directory &&
+          !row.result &&
           (key === 'ArrowLeft' || key === 'ArrowRight') &&
           !!branch?.open !== (key === 'ArrowRight')
         )
@@ -383,9 +342,9 @@ export function Files({
       <div key={entry.url} className={tile ? 'tile-wrap' : 'tree-item'}>
         <div
           className={'entry-wrap' + (active ? ' selected' : '') + (tile ? ' tile' : '')}
-          style={{ '--depth': Math.min(parents.length, 9) } as React.CSSProperties}
+          style={{ '--depth': row.result ? 0 : Math.min(parents.length, 9) } as React.CSSProperties}
         >
-          {entry.directory && (
+          {entry.directory && !row.result && (
             <button
               className="disclosure"
               aria-expanded={expanded}
@@ -415,7 +374,12 @@ export function Files({
               <>
                 <span className="entry-name">
                   <FileIcon entry={entry} />
-                  <span>{entry.name}</span>
+                  <span>
+                    {entry.name}
+                    {row.result && parents.length > 0 && (
+                      <small> · {parents.map((p) => p.name).join(' / ')}</small>
+                    )}
+                  </span>
                 </span>
                 <span className="entry-meta">
                   {entry.directory
@@ -458,10 +422,18 @@ export function Files({
     >
       {layout === 'list' && (
         <div className="entry-row entry-header">
-          <span>名称</span>
-          <span>大小</span>
-          <span className="date">修改时间</span>
-          <span className="type">类型</span>
+          {(Object.keys(fields) as SortField[]).map((field) => (
+            <button
+              key={field}
+              className={field === 'modified' ? 'date' : field}
+              aria-label={'按' + fields[field] + '排序'}
+              title={'按' + fields[field] + '排序'}
+              onClick={() => sortBy(field)}
+            >
+              {fields[field]}
+              {field === order.sort && (order.descending ? ' ↓' : ' ↑')}
+            </button>
+          ))}
         </div>
       )}
       <div className="file-bands" style={{ height: view.total }}>

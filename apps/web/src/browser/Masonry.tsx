@@ -7,17 +7,19 @@ import type { TreeRow } from './useTree'
 export function MasonryBlock({
   rows,
   columns,
+  ratios,
   render,
 }: {
   rows: TreeRow[]
   columns: number
+  ratios: Map<string, number>
   render: (
     row: TreeRow,
     style: CSSProperties,
     onRatio: (heightOverWidth: number) => void,
   ) => ReactNode
 }) {
-  const [ratios, setRatios] = useState(new Map<string, number>())
+  const [, redraw] = useState(0)
   const heights = Array<number>(Math.min(columns, rows.length)).fill(0)
   const tiles = rows.map((row) => {
     const column = heights.indexOf(Math.min(...heights))
@@ -44,7 +46,10 @@ export function MasonryBlock({
         }
         return render(row, style, (ratio) => {
           const url = row.entry.url
-          setRatios((prev) => (prev.get(url) === ratio ? prev : new Map(prev).set(url, ratio)))
+          if (ratios.get(url) !== ratio) {
+            ratios.set(url, ratio)
+            redraw((n) => n + 1)
+          }
         })
       })}
     </div>

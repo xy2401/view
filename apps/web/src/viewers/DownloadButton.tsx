@@ -19,9 +19,10 @@ async function saveOriginal(entry: Entry, signal: AbortSignal) {
     return
   }
   const picker = (window as SaveWindow).showSaveFilePicker
-  const file = picker && (entry.size == null || entry.size >= 32 * 1024 ** 2)
-    ? await picker.call(window, { suggestedName: entry.name })
-    : undefined
+  const file =
+    picker && (entry.size == null || entry.size >= 32 * 1024 ** 2)
+      ? await picker.call(window, { suggestedName: entry.name })
+      : undefined
   const response = await fetch(entry.url, { signal })
   if (response.status !== 200 || !response.body) {
     await response.body?.cancel()

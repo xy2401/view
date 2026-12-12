@@ -9,7 +9,10 @@ const webRoot = fileURLToPath(new URL('../../apps/web/dist/', import.meta.url))
 
 async function explorer(t, init, arg) {
   const server = await startSharing({
-    host: '127.0.0.1', webRoot, getShares: () => [], accessKey: randomUUID(),
+    host: '127.0.0.1',
+    webRoot,
+    getShares: () => [],
+    accessKey: randomUUID(),
   })
   t.after(() => server.stop())
   const browser = await chromium.launch({ executablePath: process.env.VIEW_CHROMIUM_PATH })
@@ -38,7 +41,8 @@ test('entering a changed folder updates its expanded branch on return', async (t
   const page = await explorer(t, () => {
     let reads = 0
     window.viewDesktop.list = async (url) => {
-      if (url === 'view-file://test/') return [{ name: 'Album', directory: true, url: url + 'album/' }]
+      if (url === 'view-file://test/')
+        return [{ name: 'Album', directory: true, url: url + 'album/' }]
       const name = ++reads === 1 ? 'before.txt' : 'after.txt'
       return [{ name, directory: false, url: url + name }]
     }
@@ -55,4 +59,52 @@ test('entering a changed folder updates its expanded branch on return', async (t
   await disclosure.click()
   await page.getByText('after.txt', { exact: true }).waitFor()
   assert.equal(await page.getByText('before.txt', { exact: true }).count(), 0)
+})
+
+test('a 100,000-item folder mounts just the viewport and supports cross-window navigation in each layout', async (t) => {
+  const page = await explorer(t, () => {
+    localStorage.setItem('view.explorer.v1', JSON.stringify({ preview: false }))
+    window.viewDesktop.list = async (url) =>
+      Array.from({ length: 100000 }, (_, i) => ({
+        name: i + '.png',
+        directory: false,
+        url: url + i,
+        thumbnailUrl: 'data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=',
+      }))
+  })
+  const scroller = page.locator('.file-scroll')
+  const rows = scroller.locator('[data-entry-url]')
+  const first = scroller.locator('[title="0.png"]')
+  const last = scroller.locator('[title="99999.png"]')
+  for (const [label, limit] of [
+    ['列表视图', 200],
+    ['网格视图', 240],
+    ['瀑布流视图', 360],
+  ]) {
+    await page.getByRole('button', { name: label }).click()
+    await first.waitFor()
+    assert((await rows.count()) < limit)
+    assert.equal(await last.count(), 0)
+    await first.press('End')
+    await last.waitFor()
+    await page.waitForFunction(() => document.activeElement?.title === '99999.png')
+    assert.equal(await first.count(), 0)
+    assert.equal(await last.getAttribute('aria-pressed'), 'true')
+    await last.press('Home')
+    await first.waitFor()
+    await scroller.evaluate((e) => {
+      e.scrollTop = e.scrollHeight / 2
+    })
+    await first.waitFor({ state: 'detached' })
+    await page.waitForFunction(() =>
+      [...document.querySelectorAll('[data-entry-url]')].some(
+        (el) => Math.abs(parseInt(el.title) - 50000) < 100,
+      ),
+    )
+    assert((await rows.count()) < limit)
+    await scroller.evaluate((e) => {
+      e.scrollTop = 0
+    })
+    await first.waitFor()
+  }
 })

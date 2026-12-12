@@ -55,7 +55,7 @@ async function serveDav(t, app, authorization, requests) {
   const fileEntry = ([name, [mime, data]]) => `
     <d:response><d:href>/private/${name}</d:href>
       <d:propstat><d:prop><d:resourcetype/><d:getcontenttype>${mime}</d:getcontenttype>
-      <d:getcontentlength>${data.length}</d:getcontentlength></d:prop>
+      <d:getcontentlength>${name === 'notes.html' ? '' : data.length}</d:getcontentlength></d:prop>
       <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
   const folderEntry =
     '<d:response><d:href>/private/plans/</d:href><d:propstat><d:prop>' +
@@ -186,6 +186,14 @@ test(
     const feed = page.getByRole('dialog', { name: '媒体流' })
     await checkDownload(feed.getByRole('button', { name: '下载原文件' }))
     await feed.getByRole('button', { name: /退出媒体流/ }).click()
+    await page.getByRole('button', { name: '网格视图' }).click()
+    const clip = page.locator('button[data-entry-url]').filter({ hasText: 'seek.webm' })
+    await clip.locator('.video-badge').waitFor({timeout: 6000})
+    assert.deepEqual(await clip.locator('img').evaluate(async node => {
+      await node.decode()
+      return [node.naturalWidth, node.naturalHeight]
+    }), [48, 32])
+    await page.getByRole('button', { name: '列表视图' }).click()
     assert(!appRequests.some((r) => r.url.includes('/__view_dav__/')))
     await page.locator('.inspector').getByRole('button', { name: '收藏文件' }).click()
     const bookmarks = await page.evaluate(() => localStorage.getItem('view.favorites.v1'))
@@ -251,6 +259,23 @@ test(
     assert.equal(headers['content-type'], 'application/octet-stream')
     assert.equal(headers['x-content-type-options'], 'nosniff')
     assert.match(headers['content-security-policy'], /sandbox/)
+    // Unknown length uses the streaming path when a file picker is available.
+    await page.evaluate(() => {
+      window.showSaveFilePicker = async ({ suggestedName }) => ({
+        createWritable: async () => {
+          const chunks = []
+          return new WritableStream({
+            write(chunk) { chunks.push(chunk) },
+            async close() { window.savedStream = [suggestedName, await new Blob(chunks).text()] },
+          })
+        },
+      })
+    })
+    await details.click()
+    await page.getByRole('button', {name:'下载原文件'}).click()
+    await page.waitForFunction(() => !!window.savedStream, undefined, {timeout: 5000})
+    assert.deepEqual(await page.evaluate(() => window.savedStream), ['notes.html', '<h1>Private DAV reading notes</h1>'])
+    await details.click()
     await page.getByRole('button', { name: '关闭预览栏' }).click()
 
     // A second location on the same DAV host must get its own independent session.
@@ -273,6 +298,9 @@ test(
       JSON.stringify(sessionStorage),
     ])
     assert(stored[0].includes('收藏文档'))
+    assert(stored[0].includes('view.recent.static.v1'))
+    assert(stored[0].includes('view.reading.v1'))
+    assert(!stored[0].includes('__view_dav__'))
     stored.push(JSON.stringify(await context.storageState({ indexedDB: true })))
     for (const value of [
       ...stored,

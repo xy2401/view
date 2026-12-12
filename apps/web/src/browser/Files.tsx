@@ -1,12 +1,15 @@
-import { Folder } from 'lucide-react'
+import { ChevronDown, ChevronRight, Folder } from 'lucide-react'
 import SetiIcon from './SetiIcon'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react'
+import type { FileLayout } from './Panes'
+import { MasonryBlock, masonryNeighbor } from './Masonry'
 import type { Entry } from '../sources'
+import type { TreeRow } from './useTree'
 
 const extensions = {
   image: ['avif', 'bmp', 'gif', 'ico', 'jpeg', 'jpg', 'png', 'webp'],
-  video: ['m4v', 'mov', 'mp4', 'ogv', 'webm'],
-  audio: ['aac', 'flac', 'm4a', 'mp3', 'oga', 'ogg', 'wav'],
+  video: ['m4v', 'mkv', 'mov', 'mp4', 'ogv', 'webm'],
+  audio: ['aac', 'flac', 'm4a', 'mp3', 'oga', 'ogg', 'opus', 'wav', 'weba'],
   pdf: ['pdf'],
   text: [
     'c',
@@ -25,9 +28,15 @@ const extensions = {
     'jsx',
     'log',
     'md',
+    'markdown',
     'mjs',
     'py',
     'rs',
+    'ass',
+    'lrc',
+    'srt',
+    'ssa',
+    'vtt',
     'sh',
     'toml',
     'ts',
@@ -70,10 +79,14 @@ function Thumbnail({
   entry,
   nearby,
   allowOriginal,
+  thumbnailVersion,
+  onRatio,
 }: {
   entry: Entry
   nearby: boolean
   allowOriginal: boolean
+  thumbnailVersion?: string
+  onRatio?: (ratio: number) => void
 }) {
   const [failedSource, setFailedSource] = useState<string>()
   if (!nearby || entry.directory) return <FileIcon entry={entry} />
@@ -81,6 +94,7 @@ function Thumbnail({
   let source: string
   if (entry.thumbnailUrl) {
     const thumbnail = new URL(entry.thumbnailUrl)
+    if (thumbnailVersion) thumbnail.searchParams.set('profile', thumbnailVersion)
     if (entry.size !== undefined || entry.modified !== undefined) {
       thumbnail.searchParams.set('v', (entry.size ?? '') + ':' + (entry.modified ?? ''))
     }
@@ -92,16 +106,29 @@ function Thumbnail({
   }
   if (failedSource === source) return <FileIcon entry={entry} />
   return (
-    <img alt="" key={source} decoding="async" src={source} onError={() => setFailedSource(source)} />
+    <img
+      alt=""
+      key={source}
+      decoding="async"
+      src={source}
+      onLoad={
+        onRatio &&
+        ((event) => {
+          const { naturalWidth, naturalHeight } = event.currentTarget
+          if (naturalWidth && naturalHeight) onRatio(naturalHeight / naturalWidth)
+        })
+      }
+      onError={() => setFailedSource(source)}
+    />
   )
 }
 
-function useNearbyEntries(entries: Entry[], grid: boolean) {
+function useNearbyEntries(entries: TreeRow[], layout: FileLayout) {
   const container = useRef<HTMLDivElement>(null)
   const [nearby, setNearby] = useState<Set<string>>(() => new Set())
   useEffect(() => {
     const parent = container.current
-    if (!grid || !parent || !window.IntersectionObserver) return
+    if (layout === 'list' || !parent) return
     let active = true
     let observer: IntersectionObserver
     function observe() {
@@ -119,7 +146,7 @@ function useNearbyEntries(entries: Entry[], grid: boolean) {
             return next
           })
         },
-        { rootMargin: window.innerHeight + 'px 0px' },
+        { root: parent!.closest('.file-scroll'), rootMargin: window.innerHeight + 'px 0px' },
       )
       parent!.querySelectorAll('[data-entry-url]').forEach((tile) => observer.observe(tile))
     }
@@ -131,7 +158,7 @@ function useNearbyEntries(entries: Entry[], grid: boolean) {
       window.removeEventListener('resize', observe)
       setNearby(new Set())
     }
-  }, [entries, grid])
+  }, [entries, layout])
   return { container, nearby }
 }
 
@@ -145,59 +172,289 @@ function modified(value?: string) {
   return Number.isFinite(time) ? dateFormat.format(time) : '—'
 }
 
+function typeName(entry: Entry) {
+  if (entry.directory) return '文件夹'
+  const ext = entry.name.match(/\.([a-z0-9]{1,9})$/i)?.[1]
+  return ext?.toUpperCase() ?? '文件'
+}
+
+type Gallery = { parent?: string; photos: TreeRow[]; other: TreeRow[] }
+
+// Keep each folder's files together, including when several branches are expanded.
+export function groupForMasonry(rows: TreeRow[], allowOriginal: boolean) {
+  const groups: (TreeRow | Gallery)[] = []
+  let group: Gallery | undefined
+  let largestAlbum = 0
+  for (const row of rows) {
+    if (row.entry.directory) {
+      groups.push(row)
+      group = undefined
+      continue
+    }
+    const parent = row.parents.at(-1)?.url
+    if (!group || group.parent !== parent) {
+      group = { parent, photos: [], other: [] }
+      groups.push(group)
+    }
+    if (row.entry.thumbnailUrl || (allowOriginal && mediaKind(row.entry.name) === 'image')) {
+      group.photos.push(row)
+      largestAlbum = Math.max(largestAlbum, group.photos.length)
+    } else group.other.push(row)
+  }
+  return { groups, largestAlbum }
+}
+
 export function Files({
-  entries,
+  rows,
   layout,
+  galleries,
+  gridZoom,
+  thumbnailVersion,
+  columns,
   allowOriginalThumbnails,
   selected,
+  onSelect,
   onOpen,
+  onToggle,
+  renderStar,
 }: {
-  entries: Entry[]
-  layout: 'list' | 'grid'
+  rows: TreeRow[]
+  layout: FileLayout
+  galleries: ReturnType<typeof groupForMasonry> | null
+  gridZoom: number
+  thumbnailVersion?: string
+  columns: number
   allowOriginalThumbnails: boolean
   selected: string | null
-  onOpen: (e: Entry) => void
+  onSelect: (row: TreeRow) => void
+  onOpen: (row: TreeRow) => void
+  onToggle: (row: TreeRow) => void
+  renderStar: (entry: Entry) => React.ReactNode
 }) {
-  const { container, nearby } = useNearbyEntries(entries, layout === 'grid')
+  const grid = layout === 'grid'
+  const masonry = layout === 'masonry'
+  const { container, nearby } = useNearbyEntries(rows, layout)
+  const items = galleries?.groups ?? rows
+  useEffect(() => {
+    if (!selected) return
+    // Wait for the first column measurement before locating a selection deep in an album.
+    const frame = requestAnimationFrame(() => {
+      container.current
+        ?.querySelector('button[data-entry-url].selected')
+        ?.scrollIntoView({ block: 'nearest' })
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [selected, layout, container])
+  function move(current: HTMLButtonElement, key: string) {
+    const buttons = Array.from(
+      container.current!.querySelectorAll<HTMLButtonElement>('[data-entry-url]'),
+    )
+    const index = buttons.indexOf(current)
+    let next = index + (key === 'ArrowUp' || key === 'ArrowLeft' ? -1 : 1)
+    if (grid && (key === 'ArrowUp' || key === 'ArrowDown')) {
+      const origin = buttons[index].getBoundingClientRect()
+      const step = key === 'ArrowUp' ? -1 : 1
+      while (buttons[next] && buttons[next].getBoundingClientRect().top === origin.top) next += step
+      if (buttons[next]) {
+        const y = buttons[next].getBoundingClientRect().top
+        while (
+          buttons[next + step]?.getBoundingClientRect().top === y &&
+          Math.abs(buttons[next + step].getBoundingClientRect().left - origin.left) <
+            Math.abs(buttons[next].getBoundingClientRect().left - origin.left)
+        )
+          next += step
+      }
+    }
+    const target = masonry ? masonryNeighbor(buttons, current, key) : buttons[next]
+    if (!target) return
+    const row = rows.find((item) => item.entry.url === target.dataset.entryUrl)
+    if (!row) return
+    target.focus({ preventScroll: true })
+    target.scrollIntoView({ block: 'nearest' })
+    onSelect(row)
+  }
+
+  function buttonProps(row: TreeRow) {
+    const { entry, branch } = row
+    return {
+      type: 'button' as const,
+      'data-entry-url': entry.url,
+      'aria-pressed': selected === entry.url,
+      title: entry.name,
+      onClick: (event: MouseEvent<HTMLButtonElement>) =>
+        event.detail > 1 ? onOpen(row) : onSelect(row),
+      onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => {
+        const key = event.key
+        if (key === 'Enter') {
+          event.preventDefault()
+          onOpen(row)
+          return
+        }
+        if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(key)) return
+        event.preventDefault()
+        if (
+          entry.directory &&
+          (key === 'ArrowLeft' || key === 'ArrowRight') &&
+          !!branch?.open !== (key === 'ArrowRight')
+        )
+          onToggle(row)
+        else move(event.currentTarget, key)
+      },
+    }
+  }
+
+  function gallery({ photos, other }: Gallery) {
+    const key = (photos[0] ?? other[0]).entry.url
+    // Distribute the tail evenly so one leftover photo doesn't become a full-width tile.
+    const blocks = Math.ceil(photos.length / 48)
+    const boundary = (i: number) => Math.round((i * photos.length) / blocks)
+    return (
+      <div className="masonry-gallery" key={key}>
+        {Array.from({ length: blocks }, (_, i) => (
+          <MasonryBlock
+            key={i}
+            rows={photos.slice(boundary(i), boundary(i + 1))}
+            columns={columns}
+            render={(row, style, onRatio) => (
+              <div key={row.entry.url} className="photo-wrap" style={style}>
+                <button
+                  {...buttonProps(row)}
+                  aria-label={row.entry.name}
+                  className={'masonry-photo' + (selected === row.entry.url ? ' selected' : '')}
+                >
+                  <Thumbnail
+                    entry={row.entry}
+                    thumbnailVersion={thumbnailVersion}
+                    nearby={nearby.has(row.entry.url)}
+                    allowOriginal={allowOriginalThumbnails}
+                    onRatio={onRatio}
+                  />
+                </button>
+                {renderStar(row.entry)}
+              </div>
+            )}
+          />
+        ))}
+        {other.length > 0 && (
+          <div className="masonry-other">
+            {other.map((row) => (
+              <div key={row.entry.url} className="other-wrap">
+                <button
+                  {...buttonProps(row)}
+                  aria-label={row.entry.name}
+                  className={selected === row.entry.url ? 'selected' : undefined}
+                >
+                  <FileIcon entry={row.entry} />
+                </button>
+                {renderStar(row.entry)}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    )
+  }
   return (
-    <div ref={container} className={layout === 'grid' ? 'entry-grid' : 'entry-list'}>
+    <div
+      ref={container}
+      className={'entry-' + layout}
+      style={grid ? ({ '--thumbnail-scale': gridZoom / 100 } as React.CSSProperties) : undefined}
+    >
       {layout === 'list' && (
         <div className="entry-row entry-header">
           <span>名称</span>
-          <span>修改日期</span>
           <span>大小</span>
+          <span className="date">修改时间</span>
+          <span className="type">类型</span>
         </div>
       )}
-      {entries.map((entry) => (
-        <button
-          key={entry.url}
-          type="button"
-          data-entry-url={entry.url}
-          className={
-            (layout === 'grid' ? 'entry-card' : 'entry-row') +
-            (selected === entry.url ? ' selected' : '')
-          }
-          onClick={() => onOpen(entry)}
-        >
-          {layout === 'grid' && (
-            <span className="thumbnail">
-              <Thumbnail
-                entry={entry}
-                nearby={nearby.has(entry.url)}
-                allowOriginal={allowOriginalThumbnails}
-              />
-            </span>
-          )}
-          <span className="entry-name">
-            {layout === 'list' && <FileIcon entry={entry} />}
-            <span>{entry.name}</span>
-          </span>
-          {layout === 'list' && <span className="entry-meta">{modified(entry.modified)}</span>}
-          <span className="entry-meta">
-            {entry.directory ? (layout === 'grid' ? '文件夹' : '—') : readableSize(entry.size)}
-          </span>
-        </button>
-      ))}
+      {items.map((row, index) => {
+        if ('photos' in row) return gallery(row)
+        const { entry, parents, branch } = row
+        const expanded = !!branch?.open
+        const active = selected === entry.url
+        const tile = grid && !entry.directory
+        const previous = rows[index - 1]
+        const backToParent =
+          grid &&
+          !entry.directory &&
+          previous &&
+          (previous.parents.length > parents.length ||
+            (previous.entry.directory && previous.parents.length === parents.length))
+        return (
+          <div key={entry.url} className={tile && !backToParent ? 'tile-wrap' : 'tree-item'}>
+            {backToParent && (
+              <div className="group-label">{parents.at(-1)?.name ?? '当前目录'}中的文件</div>
+            )}
+            <div
+              className={'entry-wrap' + (active ? ' selected' : '') + (tile ? ' tile' : '')}
+              style={{ '--depth': Math.min(parents.length, 9) } as React.CSSProperties}
+            >
+              {entry.directory && (
+                <button
+                  className="disclosure"
+                  aria-expanded={expanded}
+                  aria-label={(expanded ? '收起 ' : '展开 ') + entry.name}
+                  onClick={() => onToggle(row)}
+                >
+                  {expanded ? <ChevronDown /> : <ChevronRight />}
+                </button>
+              )}
+              <button
+                {...buttonProps(row)}
+                className={(tile ? 'entry-card' : 'entry-row') + (active ? ' selected' : '')}
+              >
+                {tile ? (
+                  <>
+                    <span className="thumbnail">
+                      <Thumbnail
+                        entry={entry}
+                        thumbnailVersion={thumbnailVersion}
+                        nearby={nearby.has(entry.url)}
+                        allowOriginal={allowOriginalThumbnails}
+                      />
+                    </span>
+                    <span className="entry-name">{entry.name}</span>
+                  </>
+                ) : (
+                  <>
+                    <span className="entry-name">
+                      <FileIcon entry={entry} />
+                      <span>{entry.name}</span>
+                    </span>
+                    <span className="entry-meta">
+                      {entry.directory
+                        ? expanded && branch?.children
+                          ? branch.children.length + ' 项'
+                          : '—'
+                        : readableSize(entry.size)}
+                    </span>
+                    <span className="entry-meta date">{modified(entry.modified)}</span>
+                    <span className="entry-meta type">{typeName(entry)}</span>
+                  </>
+                )}
+              </button>
+              {!entry.directory && renderStar(entry)}
+            </div>
+            {expanded && !branch?.children?.length && (
+              <div className="branch-status" role="status">
+                {branch?.error ? (
+                  <>
+                    {branch.error}{' '}
+                    <button className="text-btn" onClick={() => onOpen(row)}>
+                      进入目录
+                    </button>
+                  </>
+                ) : branch?.children ? (
+                  '空文件夹'
+                ) : (
+                  '正在读取…'
+                )}
+              </div>
+            )}
+          </div>
+        )
+      })}
     </div>
   )
 }

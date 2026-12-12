@@ -3,9 +3,13 @@ import { constants, mkdirSync, rmSync } from 'node:fs'
 import { open, realpath } from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { thumbnailPolicy } from './thumbnail-settings.mjs'
 
-// Bump this when the thumbnail dimensions, encoding or orientation rules change.
-const profile = 'v1'
+// The historical v1 stamps always mean WebP. Reuse them only for that encoder.
+function profileFor({ format = thumbnailPolicy.defaults.format, size, quality }) {
+  if (format === 'webp') return size === 320 && quality === 78 ? 'v1' : 'v1-' + size + '-' + quality
+  return 'v1-' + format + '-' + size + '-' + quality
+}
 const maxDecoders = 2
 const maxOpenDatabases = 8
 
@@ -26,13 +30,13 @@ async function stampOf(filename) {
   try {
     const info = await handle.stat({ bigint: true })
     if (!info.isFile()) return null
-    return [profile, info.size, info.mtimeNs, info.ctimeNs, info.dev, info.ino].join(':')
+    return [info.size, info.mtimeNs, info.ctimeNs, info.dev, info.ino].join(':')
   } finally {
     await handle.close()
   }
 }
 
-export function createThumbnailCache({ directory, generate }) {
+export function createThumbnailCache({ directory, generate, getSettings = () => thumbnailPolicy.defaults }) {
   const databases = new Map()
   const retired = new Set()
   const pending = new Map()
@@ -81,9 +85,11 @@ export function createThumbnailCache({ directory, generate }) {
   }
 
   async function render(job) {
-    const thumb = await generate(job.filename)
+    const thumb = await generate(job.filename, job.settings)
     if (closed || !job.clients.size || !validImage(thumb)) return null
-    if ((await stampOf(job.filename)) !== job.stamp || closed || !job.clients.size) return null
+    if ((await stampOf(job.filename)) !== job.sourceStamp || closed || !job.clients.size) return null
+    // A slow request from before a settings change must not overwrite the new image.
+    if (profileFor(getSettings()) !== profileFor(job.settings)) return thumb
     withDatabase(job.root, (db) =>
       db
         .prepare('INSERT OR REPLACE INTO thumbnails(path, stamp, mime, data) VALUES (?, ?, ?, ?)')
@@ -120,13 +126,15 @@ export function createThumbnailCache({ directory, generate }) {
         path.isAbsolute(relative)
       )
         return null
-      let stamp
+      let sourceStamp
       try {
-        stamp = await stampOf(filename)
+        sourceStamp = await stampOf(filename)
       } catch {
         return null
       }
-      if (!stamp || closed || retired.has(root) || signal?.aborted) return null
+      if (!sourceStamp || closed || retired.has(root) || signal?.aborted) return null
+      const settings = getSettings()
+      const stamp = profileFor(settings) + ':' + sourceStamp
       const key = JSON.stringify([root, relative, stamp])
       let job = pending.get(key)
       if (!job) {
@@ -136,7 +144,7 @@ export function createThumbnailCache({ directory, generate }) {
             .get(relative, stamp),
         )
         if (validImage(hit)) return { data: Buffer.from(hit.data), mime: hit.mime }
-        job = { key, root, filename, relative, stamp, clients: new Set() }
+        job = { key, root, filename, relative, stamp, sourceStamp, settings, clients: new Set() }
         pending.set(key, job)
         waiting.add(job)
       }

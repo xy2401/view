@@ -8,6 +8,7 @@ import { openLibrary } from './library.mjs'
 import { filesFromArgv } from './open-files.mjs'
 import { createAssetHandler, fileResponse } from './protocols.mjs'
 import { createThumbnailCache } from './thumbnail-cache.mjs'
+import { loadThumbnailSettings, saveThumbnailSettings, thumbnailPolicy } from './thumbnail-settings.mjs'
 
 const appUrl = 'view-app://app/index.html'
 const preload = fileURLToPath(new URL('../preload/index.cjs', import.meta.url))
@@ -79,7 +80,7 @@ function createWindow() {
     minWidth: 620,
     minHeight: 440,
     title: 'View',
-    backgroundColor: '#fbfaf7',
+    backgroundColor: '#e8edf4',
     autoHideMenuBar: true,
     webPreferences: {
       preload,
@@ -113,10 +114,14 @@ function thumbnailDirectory() {
 }
 
 async function initialize() {
+  const settingsPath = path.join(app.getPath('userData'), 'thumbnails.json')
+  let thumbnailSettings = await loadThumbnailSettings(settingsPath)
   const thumbnailCacheDirectory = thumbnailDirectory()
   const thumbnails = createThumbnailCache({
     directory: thumbnailCacheDirectory,
-    generate: async (filename) => (await import('./render-thumbnail.mjs')).renderThumbnail(filename),
+    getSettings: () => thumbnailSettings,
+    generate: async (filename, settings) =>
+      (await import('./render-thumbnail.mjs')).renderThumbnail(filename, settings),
   })
   app.once('will-quit', () => thumbnails.close())
   const library = await openLibrary(path.join(app.getPath('userData'), 'locations.json'), {
@@ -154,7 +159,13 @@ async function initialize() {
     })
   }
 
-  register('state', () => ({ ...library.state(), server: server?.info ?? null }))
+  register('state', () => ({
+    ...library.state(), server: server?.info ?? null, thumbnailSettings, thumbnailPolicy,
+  }))
+  register('setThumbnailSettings', (value) => queueService(async () => {
+    thumbnailSettings = await saveThumbnailSettings(settingsPath, value)
+    return thumbnailSettings
+  }))
   register('openFile', async () => {
     const result = await dialog.showOpenDialog(window, { title: '打开文件', properties: ['openFile'] })
     return result.canceled || !result.filePaths.length ? null : library.openFile(result.filePaths[0])
@@ -173,15 +184,24 @@ async function initialize() {
     if (unavailable) throw new Error('无法打开文件：' + unavailable)
     return null
   })
-  register('openFolder', async () => {
+  register('openFolder', async (defaultPath) => {
     const result = await dialog.showOpenDialog(window, {
       title: '打开文件夹',
+      defaultPath: typeof defaultPath === 'string' && path.isAbsolute(defaultPath) ? defaultPath : undefined,
       properties: ['openDirectory'],
     })
     return result.canceled || !result.filePaths.length ? null : library.select(result.filePaths[0])
   })
   register('list', (url) => library.list(url))
+  register('downloadFile', async (url) => {
+    if (typeof url !== 'string') throw new Error('文件地址无效。')
+    await library.resolveUrl(url)
+    window.webContents.downloadURL(url)
+  })
   register('setFavorite', (url, value) => library.setFlag(url, 'favorite', value))
+  register('addFileFavorite', (url) => library.addFileFavorite(url))
+  register('removeFileFavorite', (id) => library.removeFileFavorite(id))
+  register('openFileFavorite', (id) => library.openFileFavorite(id))
   register('setShared', (url, value) => library.setFlag(url, 'shared', value))
   register('startServer', () =>
     queueService(async () => {

@@ -1,39 +1,51 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import {
-  ArrowLeft,
   ArrowRight,
   ChevronRight,
   CircleAlert,
-  File,
-  FileStack,
+  Clapperboard,
   Folder,
   FolderOpen,
   Globe2,
   Grid2X2,
-  House,
+  HardDrive,
   KeyRound,
-  LayoutGrid,
-  List,
-  Menu,
+  LayoutDashboard,
+  Link,
+  ListTree,
   Monitor,
-  Plus,
-  RefreshCw,
+  Settings2,
   Share2,
   Star,
   Trash2,
   X,
 } from 'lucide-react'
-import { listEntries, normalizeRemoteUrl, type DesktopState, type Entry, type Place } from './sources'
-import { Files } from './browser/Files'
+import { ExplorerTools, FolderPreview } from './browser/ExplorerTools'
+import { Panes, usePanes } from './browser/Panes'
+import { useThumbnailZoom } from './browser/ThumbnailZoom'
+import { findDirectory, type Directory } from './browser/navigation'
+import { useTree, type TreeRow } from './browser/useTree'
+import {
+  listEntries,
+  normalizeRemoteUrl,
+  type DesktopState,
+  type Entry,
+  type Place,
+} from './sources'
+import { Files, groupForMasonry } from './browser/Files'
+import { Favorites, StarButton, useRemoteFavorites, type FavoriteRow } from './browser/Favorites'
+import { MediaFeed } from './viewers/MediaFeed'
+import { FullscreenButton, fullscreenShortcut, useFullscreen } from './viewers/FullscreenButton'
+import { asMedia, type FeedItem } from './viewers/useMediaFeed'
 import { AddLocation } from './locations/AddLocation'
 import { DavLogin } from './locations/DavLogin'
 import { closeDavSession, hasDavSession } from './sources/davSession'
 import { Sharing } from './locations/Sharing'
 import { Preview } from './viewers/Preview'
+import { Settings } from './settings/Settings'
 
 type Mode = 'static' | 'hosted' | 'desktop'
-type Crumb = { name: string; url: string }
-type Directory = { place: Place; trail: Crumb[] }
+type Crumb = Directory['trail'][number]
 const remoteKey = 'view.remote-locations.v1'
 function localPlace(p: Crumb): Place {
   return { ...p, kind: 'local' }
@@ -136,13 +148,11 @@ function Home({
   mode,
   onOpen,
   onRemove,
-  onAdd,
 }: {
   places: Place[]
   mode: Mode
   onOpen: (p: Place) => void
   onRemove: (p: Place) => void
-  onAdd: () => void
 }) {
   if (!places.length)
     return (
@@ -159,17 +169,10 @@ function Home({
           mode === 'hosted'
             ? '在电脑的 View 中开启文件夹的 HTTP 共享。'
             : mode === 'desktop'
-              ? '打开一个本地文件夹，点收藏即可固定在这里。'
+              ? '从上方打开文件夹，或将文件拖入窗口。收藏的目录会显示在这里。'
               : '添加 HTTP autoindex 或 WebDAV 地址，开始浏览文件。'
         }
-      >
-        {mode !== 'hosted' && (
-          <button className="btn primary" onClick={onAdd}>
-            {mode === 'desktop' ? <FolderOpen size={17} /> : <Plus size={17} />}
-            {mode === 'desktop' ? '打开文件夹' : '添加位置'}
-          </button>
-        )}
-      </Empty>
+      />
     )
   return (
     <div className="location-grid">
@@ -205,57 +208,141 @@ export default function App() {
   const [mode, setMode] = useState<Mode | null>(null)
   const [places, setPlaces] = useState<Place[]>([])
   const [desktop, setDesktop] = useState<DesktopState | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [directory, setDirectory] = useState<Directory | null>(null)
-  const [section, setSection] = useState<'home' | 'sharing'>('home')
+  const [section, setSection] = useState<'home' | 'sharing' | 'favorites'>('home')
   const [entries, setEntries] = useState<Entry[]>([])
   const [loading, setLoading] = useState(true)
   const [rootLoading, setRootLoading] = useState(true)
   const [rootError, setRootError] = useState('')
   const [error, setError] = useState('')
   const [dirError, setDirError] = useState('')
-  const [davChallenge, setDavChallenge] = useState<{ directory: Directory; notice: string } | null>(null)
+  const [davChallenge, setDavChallenge] = useState<{ directory: Directory; notice: string } | null>(
+    null,
+  )
   const [locked, setLocked] = useState(false)
   const [key, setKey] = useState('')
   const [version, setVersion] = useState(0)
   const [dirVersion, setDirVersion] = useState(0)
   const [busy, setBusy] = useState(false)
   const running = useRef(false)
-  const [showAdd, setShowAdd] = useState(false)
-  const [navOpen, setNavOpen] = useState(false)
-  const [layout, setLayout] = useState<'list' | 'grid'>('list')
-  const [preview, setPreview] = useState<Entry | null>(null)
-  const [selected, setSelected] = useState<string | null>(null)
+  const [addAddress, setAddAddress] = useState<string | null>(null)
+  const [selected, setSelected] = useState<Entry | null>(null)
+  const [feed, setFeed] = useState<{ start: FeedItem | null } | null>(null)
+  const pendingFavorite = useRef<string | null>(null)
+  const remoteFavorites = useRemoteFavorites(mode === 'hosted', setError)
+  const [expanded, setExpanded] = useState(false)
+  const previewFullscreen = useFullscreen('preview')
+  const [opened, setOpened] = useState<Place[]>([])
   const returnFocus = useRef<string | null>(null)
+  const panes = usePanes()
+  const bridge = window.viewDesktop
+  const thumbnails = desktop?.thumbnailSettings
+  const canConfigure = !!mode && (!bridge || !!desktop)
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (
+        !(event.ctrlKey || event.metaKey) ||
+        event.key !== ',' ||
+        !canConfigure ||
+        expanded ||
+        (document.fullscreenElement && document.fullscreenElement !== document.documentElement) ||
+        document.querySelector('dialog[open]')
+      )
+        return
+      event.preventDefault()
+      setSettingsOpen(true)
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  }, [canConfigure, expanded])
+  const { set: setPanePrefs, setDrawer, setMobilePreview } = panes
   const current = directory?.trail.at(-1)
   const showDavLogin = !!directory && davChallenge?.directory === directory
-  const pageTitle = current?.name ?? (section === 'sharing' ? '共享管理' : '文件位置')
-  const bridge = window.viewDesktop
-
-  function home(next: 'home' | 'sharing' = 'home') {
-    returnFocus.current = null
-    setNavOpen(false)
+  const sessionLost = useCallback(() => {
+    pendingFavorite.current = null
+    setFeed(null)
+    setSection('home')
+    setLocked(true)
+    setPlaces([])
     setDirectory(null)
+    setSelected(null)
+    setExpanded(false)
+    setMobilePreview(false)
+    setEntries([])
+    setRootLoading(false)
+  }, [setMobilePreview])
+  const tree = useTree(directory?.place, entries, sessionLost)
+  const galleries = useMemo(
+    () => (panes.prefs.layout === 'masonry' ? groupForMasonry(tree.rows, mode === 'static') : null),
+    [panes.prefs.layout, tree.rows, mode],
+  )
+  const thumbnailZoom = useThumbnailZoom(
+    directory && !showDavLogin ? panes.prefs.layout : 'list',
+    galleries?.largestAlbum ?? 0,
+    panes.prefs.sizes,
+    (change) => setPanePrefs((previous) => ({ ...previous, sizes: change(previous.sizes) })),
+  )
+  const { clear, stop } = tree
+  useEffect(() => {
+    if (locked) clear()
+  }, [locked, clear])
+  const visibleEntries = useMemo(() => tree.rows.map((row) => row.entry), [tree.rows])
+  const selectedRow = tree.rows.find((row) => row.entry.url === selected?.url)
+  const file = selected && !selected.directory ? selected : null
+  const parent = selectedRow?.parents.at(-1)
+  const directoryEntries = parent
+    ? (tree.rows.find((row) => row.entry.url === parent.url)?.branch?.children ?? [])
+    : entries
+
+  function home(next: typeof section = 'home') {
+    pendingFavorite.current = null
+    setFeed(null)
+    returnFocus.current = null
+    clear()
+    setDrawer(false)
+    setMobilePreview(false)
+    setDirectory(null)
+    setEntries([])
     setDavChallenge(null)
     setSection(next)
-    setPreview(null)
+    setExpanded(false)
     setSelected(null)
     setError('')
     setDirError('')
   }
-  const open = useCallback((p: Place, file?: Entry) => {
-    const next = { place: p, trail: [{ name: p.name, url: p.url }] }
-    returnFocus.current = null
-    setNavOpen(false)
-    setSection('home')
-    setDirectory(next)
-    setDavChallenge(null)
-    setSelected(file?.url ?? null)
-    setEntries([])
-    setPreview(file ?? null)
-    setError('')
-    setDirError('')
-    setLoading(true)
-  }, [])
+
+  const navigate = useCallback(
+    (next: Directory, target?: Entry, fromChild?: Entry) => {
+      stop()
+      pendingFavorite.current = null
+      setFeed(null)
+      returnFocus.current = target?.url ?? fromChild?.url ?? null
+      setDrawer(false)
+      setMobilePreview(!!target)
+      // A native open should show the file even when the user previously hid the pane.
+      if (target) setPanePrefs((p) => (p.preview ? p : { ...p, preview: true }))
+      setSection('home')
+      setDirectory(next)
+      setDavChallenge(null)
+      setSelected(target ?? fromChild ?? null)
+      setExpanded(false)
+      setEntries([])
+      setError('')
+      setDirError('')
+      setLoading(true)
+    },
+    [stop, setDrawer, setMobilePreview, setPanePrefs],
+  )
+
+  const open = useCallback(
+    (p: Place, file?: Entry) => {
+      clear()
+      if (p.kind === 'local') setOpened((prev) => [p, ...prev.filter((x) => x.url !== p.url)])
+      navigate({ place: p, trail: [p] }, file)
+    },
+    [clear, navigate],
+  )
 
   useEffect(() => {
     if (mode !== 'desktop' || !bridge) return
@@ -268,6 +355,7 @@ export default function App() {
             const target = await bridge!.takeOpenTarget()
             if (!active || !target) return
             open(localPlace(target.folder), target.file)
+            setVersion((v) => v + 1)
           }
         })
         .catch((err) => {
@@ -284,26 +372,13 @@ export default function App() {
   }, [mode, bridge, open])
 
   function crumb(index: number) {
-    if (!directory) return
-    if (index === directory.trail.length - 1) return
-    if (index < 0) {
-      home()
-      return
-    }
-    setEntries([])
-    setSelected(null)
-    setLoading(true)
-    setDirError('')
-    setDirectory({ ...directory, trail: directory.trail.slice(0, index + 1) })
+    if (!directory || index === directory.trail.length - 1) return
+    if (index < 0) return home()
+    navigate({ ...directory, trail: directory.trail.slice(0, index + 1) }, undefined, {
+      ...directory.trail[index + 1],
+      directory: true,
+    })
   }
-  const sessionLost = useCallback(() => {
-    setLocked(true)
-    setPlaces([])
-    setDirectory(null)
-    setPreview(null)
-    setEntries([])
-    setRootLoading(false)
-  }, [])
 
   useEffect(() => {
     if (mode) return
@@ -343,7 +418,9 @@ export default function App() {
         const roots = await listEntries(root, root.url, controller.signal)
         if (!controller.signal.aborted) {
           setLocked(false)
-          setPlaces(roots.filter((e) => e.directory).map((e) => ({ ...root, name: e.name, url: e.url })))
+          setPlaces(
+            roots.filter((e) => e.directory).map((e) => ({ ...root, name: e.name, url: e.url })),
+          )
         }
       } else setPlaces(placesFromStorage())
     }
@@ -382,6 +459,10 @@ export default function App() {
         ) {
           const expired = hasDavSession(directory.place.url) && err.status === 401
           if (expired) closeDavSession(directory.place.url)
+          clear()
+          setSelected(null)
+          setExpanded(false)
+          setMobilePreview(false)
           setDavChallenge({
             directory,
             notice: expired ? '登录已失效，请重新登录。' : err.status === 403 ? message(err) : '',
@@ -392,7 +473,24 @@ export default function App() {
         if (!controller.signal.aborted) setLoading(false)
       })
     return () => controller.abort()
-  }, [directory, current, mode, dirVersion, sessionLost])
+  }, [directory, current, mode, dirVersion, sessionLost, clear, setMobilePreview])
+
+  // Re-resolve favorites through the listing, including after a fresh WebDAV login.
+  useEffect(() => {
+    if (!pendingFavorite.current || loading || showDavLogin || dirError) return
+    const target = entries.find(
+      (e) => !e.directory && (e.sourceUrl ?? e.url) === pendingFavorite.current,
+    )
+    pendingFavorite.current = null
+    if (!target) {
+      setError('此目录中已找不到收藏的文件。')
+      return
+    }
+    returnFocus.current = target.url
+    setSelected(target)
+    setPanePrefs((p) => ({ ...p, preview: true }))
+    setMobilePreview(true)
+  }, [entries, loading, showDavLogin, dirError, setPanePrefs, setMobilePreview])
 
   async function run(action: () => Promise<unknown>) {
     if (running.current) return
@@ -413,14 +511,6 @@ export default function App() {
       setBusy(false)
     }
   }
-  function add() {
-    if (bridge)
-      void run(async () => {
-        const p = await bridge.openFolder()
-        if (p) open(localPlace(p))
-      })
-    else setShowAdd(true)
-  }
   function savePlaces(list: Place[]) {
     localStorage.setItem(remoteKey, JSON.stringify(list))
     setPlaces(list)
@@ -433,282 +523,537 @@ export default function App() {
       setError('浏览器无法保存位置，请检查存储权限。')
     }
   }
-  function openEntry(entry: Entry) {
-    if (!directory) return
-    if (!entry.directory) {
-      setSelected(entry.url)
-      setPreview(entry)
+  function add(address = '') {
+    if (!bridge) {
+      setAddAddress(address)
       return
     }
-    setEntries([])
-    setDirError('')
-    setSelected(null)
-    setLoading(true)
-    setDirectory({ ...directory, trail: [...directory.trail, { name: entry.name, url: entry.url }] })
+    void run(async () => {
+      const p = await bridge.openFolder(address || undefined)
+      if (p) open(localPlace(p))
+    })
+  }
+  function submitAddress(address: string) {
+    try {
+      const roots = [
+        ...(directory ? [directory.place] : []),
+        ...places,
+        ...opened,
+        ...(desktop?.shares.map(localPlace) ?? []),
+      ]
+      const next = findDirectory(address, roots)
+      if (next) {
+        if (next.place !== directory?.place) clear()
+        navigate(next)
+      } else if (mode === 'hosted') setError('请输入已共享位置内的目录地址。')
+      else add(address)
+    } catch (err) {
+      setError(message(err))
+    }
+  }
+  function enter(row: TreeRow) {
+    if (!directory) return
+    returnFocus.current = null
+    if (!row.entry.directory) {
+      setSelected(row.entry)
+      setExpanded(true)
+      return
+    }
+    navigate({ ...directory, trail: [...directory.trail, ...row.parents, row.entry] })
+  }
+  function select(row: TreeRow) {
+    if (panes.phone && row.entry.directory) return enter(row)
+    returnFocus.current = null
+    setSelected(row.entry)
+    if (panes.phone) setMobilePreview(true)
+  }
+  function exitExpanded() {
+    returnFocus.current = selected?.url ?? null
+    setExpanded(false)
   }
   function closePreview() {
-    returnFocus.current = selected
-    setPreview(null)
+    if (previewFullscreen) void document.exitFullscreen().catch(() => setError('无法退出全屏'))
+    exitExpanded()
+    panes.setPreview(false)
   }
   useEffect(() => {
-    if (preview || loading || !selected || returnFocus.current !== selected) return
-    const target = document.querySelector<HTMLButtonElement>('[data-entry-url="' + CSS.escape(selected) + '"]')
+    if (previewFullscreen) {
+      if (!panes.preview && !expanded) returnFocus.current = selected?.url ?? null
+      return
+    }
+    const url = returnFocus.current
+    if (!url || expanded || loading || (panes.phone && panes.preview)) return
+    const target = document.querySelector<HTMLButtonElement>(
+      '[data-entry-url="' + CSS.escape(url) + '"]',
+    )
     if (target) {
       target.focus({ preventScroll: true })
       target.scrollIntoView({ block: 'nearest' })
       returnFocus.current = null
     }
-  }, [preview, loading, selected, entries])
-  const isFavorite = desktop?.favorites.some((p) => p.url === current?.url)
+  }, [expanded, loading, selected, tree.rows, panes.phone, panes.preview, previewFullscreen])
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented) return
+      const dialog = document.querySelector('dialog[open]')
+      if (event.key !== 'Escape') return fullscreenShortcut(event, dialog, setError)
+      const full = document.fullscreenElement
+      // In Electron, pop just the active fullscreen layer before dismissing its container.
+      if (dialog && (!full || !dialog.contains(full))) return
+      if (event.repeat) return
+      const previewFull = full && full !== document.documentElement
+      if (!previewFull && panes.narrow && panes.sources) setDrawer(false)
+      else if (!previewFull && expanded) exitExpanded()
+      else if (!previewFull && panes.phone && panes.preview) closePreview()
+      else if (full) void document.exitFullscreen().catch(() => setError('无法退出全屏'))
+      else return
+      event.preventDefault()
+    }
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  })
+
+  const folderEntry = current && { ...current, directory: true }
+  const isFavorite = bridge
+    ? desktop?.favorites.some((p) => p.url === current?.url)
+    : !!(directory && folderEntry && remoteFavorites.find(directory.place, folderEntry))
+  const localStars = useMemo(
+    () =>
+      new Map(
+        desktop?.fileFavorites?.filter((item) => item.url).map((item) => [item.url, item.id]),
+      ),
+    [desktop],
+  )
+  function renderStar(entry: Entry) {
+    if (!directory) return null
+    const id = localStars.get(entry.url)
+    return (
+      <StarButton
+        active={bridge ? !!id : !!remoteFavorites.find(directory.place, entry)}
+        onClick={() => {
+          if (bridge)
+            void run(() => (id ? bridge.removeFileFavorite(id) : bridge.addFileFavorite(entry.url)))
+          else remoteFavorites.toggle(directory.place, entry)
+        }}
+      />
+    )
+  }
+  const favorites: FavoriteRow[] = bridge
+    ? [
+        ...(desktop?.favorites ?? []).map((p) => ({
+          id: p.url,
+          name: p.name,
+          path: p.localPath ?? p.name,
+          directory: true,
+          open: () => open(localPlace(p)),
+          remove: () => void run(() => bridge.setFavorite(p.url, false)),
+        })),
+        ...(desktop?.fileFavorites ?? []).map((item) => ({
+          id: item.id,
+          name: item.name,
+          path: item.localPath,
+          directory: false,
+          open: () =>
+            void run(async () => {
+              const target = await bridge.openFileFavorite(item.id)
+              open(localPlace(target.folder), target.file)
+            }),
+          remove: () => void run(() => bridge.removeFileFavorite(item.id)),
+        })),
+      ]
+    : remoteFavorites.items.map((item) => ({
+        id: item.place.kind + item.url,
+        name: item.name,
+        path: item.url,
+        directory: item.directory,
+        open: () => {
+          try {
+            const folder = item.directory ? item.url : new URL('.', item.url).href
+            const next = findDirectory(folder, [item.place])
+            if (!next) throw new Error('收藏地址不在原位置中。')
+            clear()
+            navigate(next)
+            if (!item.directory) pendingFavorite.current = item.url
+          } catch (err) {
+            setError(message(err))
+          }
+        },
+        remove: () => remoteFavorites.remove(item),
+      }))
   const isShared = desktop?.shares.some((p) => p.url === current?.url)
   function refresh() {
+    returnFocus.current = null
     setError('')
     setDavChallenge(null)
+    clear()
+    setSelected(null)
+    setExpanded(false)
+    setMobilePreview(false)
     setVersion((v) => v + 1)
     if (directory) setDirVersion((v) => v + 1)
   }
   const modeName = mode === 'desktop' ? '桌面端' : mode === 'hosted' ? '局域网共享' : '网页版'
-  return (
-    <div className={'app-shell' + (navOpen ? ' nav-open' : '')}>
-      {navOpen && (
-        <button className="nav-scrim" onClick={() => setNavOpen(false)} aria-label="关闭导航" />
-      )}
-      <aside className="sidebar" aria-label="导航">
-        <button className="brand" onClick={() => home()}>
-          <span className="brand-mark">
-            <FileStack size={25} />
+  const canPreview = !locked && section === 'home' && !showDavLogin
+  const temporary = opened.filter((p) => !places.some((f) => f.url === p.url))
+  function placeButton(p: Place) {
+    return (
+      <button
+        key={p.kind + p.url}
+        className="sidebar-place"
+        title={p.localPath ?? p.name}
+        aria-current={
+          directory?.place.url === p.url && directory.place.kind === p.kind ? 'page' : undefined
+        }
+        onClick={() => open(p)}
+      >
+        <Folder size={16} />
+        <span>{p.name}</span>
+      </button>
+    )
+  }
+  const sidebar = (
+    <>
+      <h2 className="sidebar-label">数据源</h2>
+      <button
+        className="nav-item"
+        aria-label="所有位置"
+        aria-current={section === 'home' ? 'page' : undefined}
+        onClick={() => home()}
+      >
+        {bridge ? <HardDrive /> : <Globe2 />}
+        <span>
+          <strong>{bridge ? '本地文件' : mode === 'hosted' ? '共享位置' : '所有位置'}</strong>
+          <small>{bridge ? '此电脑' : mode === 'hosted' ? '局域网' : 'HTTP · WebDAV'}</small>
+        </span>
+      </button>
+      {!locked && mode && (
+        <button
+          className="nav-item"
+          aria-label="我的收藏"
+          aria-current={section === 'favorites' ? 'page' : undefined}
+          onClick={() => home('favorites')}
+        >
+          <Star />
+          <span>
+            <strong>我的收藏</strong>
+            <small>{favorites.length} 项 · 文件和文件夹</small>
           </span>
-          <span>View</span>
         </button>
-        <nav className="sidebar-nav">
-          <button
-            className={'nav-item' + (!directory && section === 'home' ? ' active' : '')}
-            onClick={() => home()}
-          >
-            <LayoutGrid size={18} />
-            所有位置
-          </button>
-          {mode === 'desktop' && (
-            <button
-              className={'nav-item' + (section === 'sharing' ? ' active' : '')}
-              onClick={() => home('sharing')}
-            >
-              <Share2 size={18} />
-              共享管理
-            </button>
+      )}
+      {bridge && (
+        <button
+          className="nav-item"
+          aria-current={section === 'sharing' ? 'page' : undefined}
+          onClick={() => home('sharing')}
+        >
+          <Share2 />
+          <span>
+            <strong>共享管理</strong>
+            <small>{desktop?.server ? '服务运行中' : '服务已停止'}</small>
+          </span>
+        </button>
+      )}
+      <h2 className="sidebar-label">
+        {bridge ? '收藏的文件夹' : mode === 'hosted' ? '共享文件夹' : '已添加的位置'}
+      </h2>
+      {places.map(placeButton)}
+      {!places.length && <small className="sidebar-empty">暂无位置</small>}
+      {temporary.length > 0 && (
+        <>
+          <h2 className="sidebar-label">本次打开</h2>
+          {temporary.map(placeButton)}
+        </>
+      )}
+      {desktop && desktop.shares.length > 0 && (
+        <>
+          <h2 className="sidebar-label">已共享</h2>
+          {desktop.shares.map((p) => placeButton(localPlace(p)))}
+        </>
+      )}
+    </>
+  )
+  const inspector = !canPreview ? null : file ? (
+    <Preview
+      preferences={panes.prefs.viewer}
+      onCheckerboard={(checkerboard) =>
+        panes.set((p) => ({ ...p, viewer: { ...p.viewer, checkerboard } }))
+      }
+      entry={file}
+      entries={visibleEntries}
+      directoryEntries={directoryEntries}
+      star={renderStar(file)}
+      suspended={!!feed}
+      expanded={expanded}
+      onExpand={() => (expanded ? exitExpanded() : setExpanded(true))}
+      onSelect={setSelected}
+      onClose={closePreview}
+    />
+  ) : (
+    <FolderPreview
+      name={selected?.name ?? current?.name}
+      selected={selected}
+      count={
+        selected
+          ? selectedRow?.branch?.children?.length
+          : current && !loading
+            ? entries.length
+            : undefined
+      }
+      canExpand={!!selectedRow || entries.some((e) => e.directory)}
+      scanning={tree.scanning}
+      onExpand={(depth) =>
+        void tree.expandLevels(selectedRow ? [selectedRow.entry] : entries, depth)
+      }
+      onStop={tree.stop}
+      onEnter={() => {
+        if (selectedRow) enter(selectedRow)
+      }}
+      onClose={closePreview}
+    />
+  )
+  return (
+    <div className="app-shell">
+      <header className="titlebar" inert={expanded}>
+        <button className="brand" aria-label="返回首页" onClick={() => home()}>
+          <span className="brand-mark">v</span>
+          <span>
+            <strong>view</strong>
+            <small>Browser is only you have</small>
+          </span>
+        </button>
+        <div className="title-actions">
+          <span className="mode-name">
+            <Monitor size={14} />
+            {modeName}
+          </span>
+          {canPreview && file && !panes.preview && !expanded && !previewFullscreen && (
+            <FullscreenButton scope="preview" />
           )}
-        </nav>
-        <div className="sidebar-label">
-          {mode === 'desktop' ? '收藏文件夹' : mode === 'hosted' ? '共享文件夹' : '已添加的位置'}
+          <FullscreenButton scope="app" />
+          <button
+            className="settings-launch"
+            aria-label="设置"
+            title="设置（Ctrl + ,）"
+            disabled={!canConfigure}
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings2 />
+            设置
+          </button>
         </div>
-        <div className="saved-places">
-          {places.map((p) => (
-            <button
-              key={p.kind + p.url}
-              className={'sidebar-place' + (directory?.place.url === p.url ? ' active' : '')}
-              onClick={() => open(p)}
-            >
-              <Folder size={16} />
-              <span>{p.name}</span>
-            </button>
-          ))}
-          {!places.length && <span className="sidebar-empty">暂无位置</span>}
+      </header>
+      <div className="explorer">
+        <div inert={expanded}>
+          <ExplorerTools
+            key={current?.url ?? section}
+            directory={directory}
+            desktop={!!bridge}
+            hosted={mode === 'hosted'}
+            busy={busy || !mode}
+            locked={locked}
+            sources={panes.sources}
+            preview={panes.preview}
+            canPreview={canPreview}
+            onSources={panes.toggleSources}
+            onPreview={() => panes.setPreview(!panes.preview)}
+            onAdd={() => add()}
+            onAddress={submitAddress}
+            onUp={() => crumb((directory?.trail.length ?? 1) - 2)}
+            onRefresh={refresh}
+            onOpenFile={() =>
+              void run(async () => {
+                const target = await bridge?.openFile()
+                if (target) open(localPlace(target.folder), target.file)
+              })
+            }
+          />
         </div>
-        <div className="sidebar-footer">
-          <Monitor size={16} />
-          <span>{modeName}</span>
-        </div>
-      </aside>
-      <main className="workspace">
-        <header className="topbar">
-          <div className="breadcrumbs">
-            <button
-              className="icon-btn mobile-menu"
-              aria-label="打开导航"
-              onClick={() => setNavOpen(true)}
-            >
-              <Menu />
+        {error && (
+          <div className="error" role="alert">
+            <CircleAlert size={16} />
+            <span>{error}</span>
+            <button className="icon-btn" aria-label="关闭提示" onClick={() => setError('')}>
+              <X />
             </button>
-            {directory && (
-              <button
-                className="icon-btn"
-                title="返回上一级"
-                aria-label="返回上一级"
-                onClick={() => crumb(directory.trail.length - 2)}
-              >
-                <ArrowLeft />
-              </button>
-            )}
-            <button className="crumb-home" onClick={() => home()}>
-              <House size={16} />
-              <span>位置</span>
-            </button>
-            {section === 'sharing' && (
-              <>
-                <ChevronRight size={13} />
-                <span>共享管理</span>
-              </>
-            )}
-            {directory?.trail.map((c, i) => (
-              <span className="crumb" key={c.url}>
-                <ChevronRight size={13} />
-                <button onClick={() => crumb(i)}>{c.name}</button>
-              </span>
-            ))}
           </div>
-          <div className="toolbar-actions">
-            {mode === 'desktop' && bridge && (
+        )}
+        <Panes
+          layout={panes}
+          expanded={expanded}
+          sidebar={sidebar}
+          preview={inspector}
+          fileSelected={!!file}
+          previewFullscreen={previewFullscreen}
+        >
+          <header className="pane-heading">
+            <div className="heading-text">
+              <small>{directory ? '当前位置' : modeName}</small>
+              {directory ? (
+                <nav className="breadcrumbs" aria-label="当前位置">
+                  {directory.trail.map((c, i) => (
+                    <span className="crumb" key={c.url}>
+                      {i > 0 && <ChevronRight size={13} />}
+                      <button
+                        title={c.name}
+                        aria-current={i === directory.trail.length - 1 ? 'page' : undefined}
+                        onClick={() => crumb(i)}
+                      >
+                        {c.name}
+                      </button>
+                    </span>
+                  ))}
+                </nav>
+              ) : (
+                <h1>
+                  {locked
+                    ? '访问共享位置'
+                    : section === 'sharing'
+                      ? '共享管理'
+                      : section === 'favorites'
+                        ? '我的收藏'
+                        : '文件位置'}
+                </h1>
+              )}
+            </div>
+            {directory && !showDavLogin && (
+              <div className="view-controls" role="group" aria-label="文件视图">
+                {(
+                  [
+                    ['list', '列表视图', '树形列表', ListTree],
+                    ['grid', '网格视图', '缩略图网格', Grid2X2],
+                    ['masonry', '瀑布流视图', '瀑布流缩略图', LayoutDashboard],
+                  ] as const
+                ).map(([layout, label, title, Icon]) => (
+                  <button
+                    key={layout}
+                    className="icon-btn"
+                    aria-label={label}
+                    title={title}
+                    aria-pressed={panes.prefs.layout === layout}
+                    onClick={() => panes.set((p) => ({ ...p, layout }))}
+                  >
+                    <Icon />
+                  </button>
+                ))}
+              </div>
+            )}
+          </header>
+          {directory && current && !showDavLogin && (
+            <div className="directory-actions">
+              <button
+                className="btn feed-launch"
+                disabled={loading || !!dirError}
+                onClick={() => {
+                  setError('')
+                  setFeed({
+                    start: file
+                      ? asMedia({
+                          entry: file,
+                          siblings: directoryEntries,
+                          folder: parent?.name ?? current.name,
+                        })
+                      : null,
+                  })
+                }}
+              >
+                <Clapperboard />
+                媒体流
+              </button>
               <button
                 className="btn"
                 disabled={busy}
+                title={isFavorite ? '取消收藏当前文件夹' : '收藏当前文件夹'}
+                aria-pressed={!!isFavorite}
                 onClick={() =>
-                  void run(async () => {
-                    const target = await bridge.openFile()
-                    if (target) open(localPlace(target.folder), target.file)
-                  })
+                  bridge
+                    ? void run(() => bridge.setFavorite(current.url, !isFavorite))
+                    : remoteFavorites.toggle(directory.place, folderEntry!)
                 }
               >
-                <File size={16} />
-                打开文件
+                <Star fill={isFavorite ? 'currentColor' : 'none'} />
+                {isFavorite ? '已收藏' : '收藏'}
               </button>
-            )}
-            <button className="icon-btn" aria-label="刷新" title="刷新" onClick={refresh}>
-              <RefreshCw size={17} />
-            </button>
-          </div>
-        </header>
-        <div className="page-body">
-          <div className="page-heading">
-            <div>
-              <h1>{locked ? '访问共享位置' : pageTitle}</h1>
-              {current && (
-                <p>
-                  {directory?.place.kind === 'local'
-                    ? '本地文件夹'
-                    : mode === 'hosted'
-                      ? '共享文件夹'
-                      : directory
-                        ? placeKind(directory.place)
-                        : ''}
-                </p>
-              )}
-            </div>
-            {!directory &&
-              places.length > 0 &&
-              section === 'home' &&
-              !locked &&
-              (mode === 'static' || mode === 'desktop') && (
-                <button className="btn primary" onClick={add} disabled={busy}>
-                  {bridge ? <FolderOpen size={16} /> : <Plus size={16} />}
-                  {bridge ? '打开文件夹' : '添加位置'}
-                </button>
-              )}
-            {current && bridge && (
-              <div className="toolbar-actions">
+              {bridge && (
                 <button
-                  className={'btn' + (isFavorite ? ' toggled' : '')}
-                  disabled={busy}
-                  aria-pressed={!!isFavorite}
-                  onClick={() => void run(() => bridge.setFavorite(current.url, !isFavorite))}
-                >
-                  <Star size={16} />
-                  {isFavorite ? '已收藏' : '收藏'}
-                </button>
-                <button
-                  className={'btn' + (isShared ? ' toggled' : '')}
+                  className="btn"
                   disabled={busy}
                   aria-pressed={!!isShared}
                   onClick={() => void run(() => bridge.setShared(current.url, !isShared))}
                 >
-                  <Share2 size={16} />
+                  <Share2 />
                   {isShared ? '已共享' : 'HTTP 共享'}
                 </button>
-              </div>
-            )}
-            {mode === 'static' && directory?.place.kind === 'webdav' && !showDavLogin && (
-              <button
-                className="btn"
-                disabled={loading}
-                onClick={() => {
-                  if (hasDavSession(directory.place.url)) {
-                    closeDavSession(directory.place.url)
+              )}
+              {directory.place.kind === 'webdav' && (
+                <button
+                  className="btn"
+                  disabled={loading}
+                  onClick={() => {
+                    const authenticated = hasDavSession(directory.place.url)
+                    clear()
                     setEntries([])
                     setSelected(null)
-                    setPreview(null)
-                    setLoading(true)
-                    setDirVersion((v) => v + 1)
-                  } else {
-                    setDavChallenge({ directory, notice: '' })
-                  }
-                }}
-              >
-                <KeyRound size={16} />
-                {hasDavSession(directory.place.url) ? '退出登录' : '登录 WebDAV'}
-              </button>
-            )}
-          </div>
-          {error && (
-            <div className="error" role="alert">
-              <CircleAlert size={16} />
-              <span>{error}</span>
-              <button className="icon-btn" aria-label="关闭提示" onClick={() => setError('')}>
-                <X size={16} />
-              </button>
+                    setExpanded(false)
+                    setMobilePreview(false)
+                    if (authenticated) {
+                      closeDavSession(directory.place.url)
+                      setLoading(true)
+                      setDirVersion((v) => v + 1)
+                    } else setDavChallenge({ directory, notice: '' })
+                  }}
+                >
+                  <Link />
+                  {hasDavSession(directory.place.url) ? '退出登录' : '登录 WebDAV'}
+                </button>
+              )}
+              {thumbnailZoom.controls}
             </div>
           )}
-          {locked && (
-            <form
-              className="login-panel"
-              onSubmit={(e) => {
-                e.preventDefault()
-                void run(async () => {
-                  await authenticate({ key })
-                  setKey('')
-                  setVersion((v) => v + 1)
-                })
-              }}
-            >
-              <KeyRound size={26} />
-              <h2>输入访问密钥</h2>
-              <label className="field">
-                访问密钥
-                <input
-                  autoFocus
-                  required
-                  value={key}
-                  type="password"
-                  onChange={(e) => setKey(e.target.value)}
-                  autoComplete="current-password"
-                />
-              </label>
-              <button className="btn primary" disabled={busy}>
-                打开共享位置
-                <ArrowRight size={16} />
-              </button>
-            </form>
-          )}
-          {!locked && !mode && (
-            <p className="status" role="status">
-              {rootLoading ? '正在加载…' : '请刷新后重试。'}
-            </p>
-          )}
-          {!locked && mode && section === 'sharing' && desktop && (
-            <Sharing state={desktop} busy={busy} run={(a) => void run(a)} />
-          )}
-          {!locked && mode && !directory && section === 'home' && (
-            <section className="home-section">
-              {places.length > 0 && (
-                <div className="section-heading">
-                  <h2>
-                    {mode === 'desktop' ? '我的收藏' : mode === 'hosted' ? '共享文件夹' : '我的位置'}
-                  </h2>
-                  <span className="count">{places.length}</span>
-                </div>
-              )}
-              {rootLoading ? (
-                <p role="status" className="status">
-                  正在读取位置…
-                </p>
+          <div className="file-scroll" ref={thumbnailZoom.setScroll} key={current?.url ?? section}>
+            {locked && (
+              <form
+                className="login-panel"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void run(async () => {
+                    await authenticate({ key })
+                    setKey('')
+                    setVersion((v) => v + 1)
+                  })
+                }}
+              >
+                <KeyRound size={26} />
+                <h2>输入访问密钥</h2>
+                <label className="field">
+                  访问密钥
+                  <input
+                    autoFocus
+                    required
+                    value={key}
+                    type="password"
+                    onChange={(e) => setKey(e.target.value)}
+                    autoComplete="current-password"
+                  />
+                </label>
+                <button className="btn primary" disabled={busy}>
+                  打开共享位置
+                  <ArrowRight size={16} />
+                </button>
+              </form>
+            )}
+            {!locked && !mode && (
+              <p className="status">{rootLoading ? '正在加载…' : '请刷新后重试。'}</p>
+            )}
+            {!locked && mode && section === 'sharing' && desktop && (
+              <Sharing state={desktop} busy={busy} run={run} />
+            )}
+            {!locked && mode && section === 'favorites' && <Favorites items={favorites} />}
+            {!locked &&
+              mode &&
+              !directory &&
+              section === 'home' &&
+              (rootLoading ? (
+                <p className="status">正在读取位置…</p>
               ) : rootError ? (
                 <Empty icon={<CircleAlert />} title="无法读取位置" description={rootError}>
                   <button className="btn" onClick={refresh}>
@@ -716,52 +1061,27 @@ export default function App() {
                   </button>
                 </Empty>
               ) : (
-                <Home mode={mode} places={places} onOpen={open} onRemove={removePlace} onAdd={add} />
-              )}
-            </section>
-          )}
-          {directory && current && showDavLogin && davChallenge && (
-            <DavLogin
-              key={current.url}
-              place={directory.place}
-              url={current.url}
-              notice={davChallenge.notice}
-              onSuccess={(result) => {
-                setEntries(result)
-                setLoading(false)
-                setDirError('')
-                setDavChallenge(null)
-              }}
-            />
-          )}
-          {directory && !locked && !showDavLogin && (
-            <section className="folder-section">
-              <div className="section-heading">
-                <h2>文件</h2>
-                <span className="count">{entries.length}</span>
-                <div className="view-controls">
-                  <button
-                    className={'icon-btn' + (layout === 'list' ? ' active' : '')}
-                    aria-label="列表视图"
-                    aria-pressed={layout === 'list'}
-                    onClick={() => setLayout('list')}
-                  >
-                    <List size={17} />
-                  </button>
-                  <button
-                    className={'icon-btn' + (layout === 'grid' ? ' active' : '')}
-                    aria-label="网格视图"
-                    aria-pressed={layout === 'grid'}
-                    onClick={() => setLayout('grid')}
-                  >
-                    <Grid2X2 size={17} />
-                  </button>
-                </div>
-              </div>
-              {loading ? (
-                <p role="status" className="status">
-                  正在读取目录…
-                </p>
+                <Home mode={mode} places={places} onOpen={open} onRemove={removePlace} />
+              ))}
+            {directory && current && showDavLogin && davChallenge && (
+              <DavLogin
+                key={current.url}
+                place={directory.place}
+                url={current.url}
+                notice={davChallenge.notice}
+                onSuccess={(result) => {
+                  setEntries(result)
+                  setLoading(false)
+                  setDirError('')
+                  setDavChallenge(null)
+                }}
+              />
+            )}
+            {directory &&
+              !locked &&
+              !showDavLogin &&
+              (loading ? (
+                <p className="status">正在读取目录…</p>
               ) : dirError ? (
                 <Empty icon={<CircleAlert />} title="无法读取目录" description={dirError}>
                   <button className="btn" onClick={refresh}>
@@ -770,42 +1090,99 @@ export default function App() {
                 </Empty>
               ) : entries.length ? (
                 <Files
-                  entries={entries}
-                  layout={layout}
-                  selected={selected}
-                  onOpen={openEntry}
+                  thumbnailVersion={
+                    thumbnails && [thumbnails.format, thumbnails.size, thumbnails.quality].join('-')
+                  }
+                  rows={tree.rows}
+                  renderStar={renderStar}
+                  layout={panes.prefs.layout}
+                  galleries={galleries}
+                  gridZoom={panes.prefs.sizes.grid}
+                  columns={thumbnailZoom.columns}
+                  selected={selected?.url ?? null}
+                  onSelect={select}
+                  onOpen={enter}
                   allowOriginalThumbnails={mode === 'static'}
+                  onToggle={(row) => {
+                    if (
+                      row.branch?.open &&
+                      selectedRow?.parents.some((p) => p.url === row.entry.url)
+                    )
+                      setSelected(row.entry)
+                    tree.toggle(row.entry)
+                  }}
                 />
               ) : (
                 <Empty icon={<FolderOpen />} title="空文件夹" />
-              )}
-            </section>
+              ))}
+          </div>
+        </Panes>
+        <footer className="statusbar" inert={expanded}>
+          <span>
+            {section === 'favorites'
+              ? favorites.length + ' 项收藏'
+              : section === 'sharing'
+                ? '共享管理'
+                : directory
+                  ? entries.length + ' 个项目'
+                  : places.length + ' 个位置'}
+          </span>
+          {tree.rows.length > entries.length && <span>展开后 {tree.rows.length} 项</span>}
+          {selected && <span className="selection">已选择 {selected.name}</span>}
+          {tree.scanning && (
+            <button className="text-btn" onClick={tree.stop}>
+              停止展开
+            </button>
           )}
-        </div>
-      </main>
-      {showAdd && (
-        <AddLocation
-          onClose={() => setShowAdd(false)}
-          onSave={(p) => {
-            const existing = places.findIndex((v) => v.url === p.url && v.kind === p.kind)
-            const list = [...places]
-            if (existing < 0) list.push(p)
-            else list[existing] = p
-            savePlaces(list)
-            setShowAdd(false)
-            open(p)
+          <span className="readonly">只读</span>
+        </footer>
+      </div>
+      {feed && directory && current && (
+        <MediaFeed
+          preferences={panes.prefs.viewer}
+          place={directory.place}
+          root={current}
+          entries={entries}
+          start={feed.start}
+          renderStar={renderStar}
+          onClose={() => setFeed(null)}
+          onUnauthorized={sessionLost}
+          error={error}
+        />
+      )}
+      {settingsOpen && (
+        <Settings
+          preferences={panes.prefs}
+          desktop={desktop}
+          hosted={mode === 'hosted'}
+          onClose={() => setSettingsOpen(false)}
+          onSave={async (prefs, next) => {
+            if (
+              bridge &&
+              next &&
+              (next.format !== thumbnails?.format ||
+                next.size !== thumbnails?.size ||
+                next.quality !== thumbnails?.quality)
+            ) {
+              const saved = await bridge.setThumbnailSettings(next)
+              setDesktop((state) => state && { ...state, thumbnailSettings: saved })
+            }
+            panes.set(prefs)
           }}
         />
       )}
-      {preview && (
-        <Preview
-          entry={preview}
-          entries={entries}
-          onSelect={(e) => {
-            setPreview(e)
-            setSelected(e.url)
+      {addAddress !== null && (
+        <AddLocation
+          initialAddress={addAddress}
+          onClose={() => setAddAddress(null)}
+          onSave={(p) => {
+            const existing = places.findIndex((v) => v.url === p.url && v.kind === p.kind)
+            savePlaces(
+              existing < 0 ? [...places, p] : places.map((v, i) => (i === existing ? p : v)),
+            )
+            setAddAddress(null)
+            open(p)
           }}
-          onClose={closePreview}
         />
       )}
     </div>

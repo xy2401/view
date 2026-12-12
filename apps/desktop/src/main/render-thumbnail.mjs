@@ -2,6 +2,7 @@ import { constants } from 'node:fs'
 import { open, realpath, stat } from 'node:fs/promises'
 import { buffer } from 'node:stream/consumers'
 import sharp from 'sharp'
+import { thumbnailPolicy } from './thumbnail-settings.mjs'
 
 // The file extension is only a hint. Enable raster decoders for the actual input bytes.
 sharp.block({ operation: ['VipsForeignLoad'] })
@@ -17,7 +18,8 @@ sharp.unblock({
   ],
 })
 
-export async function renderThumbnail(filename) {
+export async function renderThumbnail(filename, settings = thumbnailPolicy.defaults) {
+  const { format = thumbnailPolicy.defaults.format, size, quality } = settings
   const handle = await open(
     filename,
     constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
@@ -31,12 +33,14 @@ export async function renderThumbnail(filename) {
 
     // Decode the already-authorized file descriptor, even if the pathname changes during a read.
     const input = await buffer(handle.createReadStream({ autoClose: false, end: info.size - 1 }))
-    const data = await sharp(input, { limitInputPixels: 128_000_000, pages: 1 })
+    const image = sharp(input, { limitInputPixels: 128_000_000, pages: 1 })
       .autoOrient()
-      .resize({ width: 320, height: 320, fit: 'inside', withoutEnlargement: true })
-      .webp({ quality: 78, effort: 3 })
-      .toBuffer()
-    return { data, mime: 'image/webp' }
+      .resize({ width: size, height: size, fit: 'inside', withoutEnlargement: true })
+    if (format === 'webp') {
+      return { data: await image.webp({ quality, effort: 3 }).toBuffer(), mime: 'image/webp' }
+    }
+    // Favor quick generation while scrolling through a new album.
+    return { data: await image.avif({ quality, effort: 2 }).toBuffer(), mime: 'image/avif' }
   } finally {
     await handle.close()
   }

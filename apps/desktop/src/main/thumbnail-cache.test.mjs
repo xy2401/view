@@ -22,8 +22,8 @@ async function fixture(t) {
     await writeFile(filename, 'source')
     return filename
   }
-  function openCache(generate) {
-    const cache = createThumbnailCache({ directory, generate })
+  function openCache(generate, getSettings) {
+    const cache = createThumbnailCache({ directory, generate, getSettings })
     caches.push(cache)
     return cache
   }
@@ -70,6 +70,67 @@ test('creates one SQLite file per requested root and reuses only current thumbna
   assert.deepEqual(await restored.get(path.dirname(first), first), image('render-4'))
   assert.equal((await readdir(directory)).length, 2)
   assert.deepEqual((await readdir(path.dirname(first))).sort(), ['name.jpg', 'unseen.jpg'])
+})
+
+test('switching only the format replaces the old WebP row and reuses the new AVIF on restart', async (t) => {
+  const { root, file, openCache, directory } = await fixture(t)
+  const source = await file('photo.jpg')
+  let format = 'webp'
+  const settings = () => ({ format, size: 320, quality: 78 })
+  const renders = []
+  const generate = async (_filename, options) => {
+    renders.push(options.format)
+    return { data: Buffer.from(options.format), mime: 'image/' + options.format }
+  }
+  const cache = openCache(generate, settings)
+  assert.equal((await cache.get(root, source)).mime, 'image/webp')
+  const db = new DatabaseSync(path.join(directory, (await readdir(directory))[0]), { readOnly: true })
+  try {
+    assert.match(db.prepare('SELECT stamp FROM thumbnails').get().stamp, /^v1:/)
+    format = 'avif'
+    assert.equal((await cache.get(root, source)).mime, 'image/avif')
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM thumbnails').get().n, 1)
+  } finally {
+    db.close()
+  }
+  cache.close()
+  const restored = openCache(generate, settings)
+  assert.equal((await restored.get(root, source)).mime, 'image/avif')
+  format = 'webp'
+  assert.equal((await restored.get(root, source)).mime, 'image/webp')
+  assert.deepEqual(renders, ['webp', 'avif', 'webp'])
+})
+
+test('resolution and quality refresh individual rows and late decodes cannot replace newer settings', async (t) => {
+  const { root, file, openCache } = await fixture(t)
+  const source = await file('photo.jpg')
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let settings = { size: 320, quality: 78 }
+  const renders = []
+  const generate = async (_filename, { size, quality }) => {
+    const label = size + '-' + quality
+    renders.push(label)
+    if (size === 320) {
+      entered.resolve()
+      await release.promise
+    }
+    return image(label)
+  }
+  const cache = openCache(generate, () => settings)
+  const slow = cache.get(root, source)
+  await entered.promise
+  settings = { size: 512, quality: 78 }
+  assert.deepEqual(await cache.get(root, source), image('512-78'))
+  release.resolve()
+  await slow
+  assert.deepEqual(await cache.get(root, source), image('512-78'))
+  settings = { size: 512, quality: 90 }
+  assert.deepEqual(await cache.get(root, source), image('512-90'))
+  cache.close()
+  const restored = openCache(generate, () => settings)
+  assert.deepEqual(await restored.get(root, source), image('512-90'))
+  assert.deepEqual(renders, ['320-78', '512-78', '512-90'])
 })
 
 test('shares generations, bounds active decoders, and drops queued work whose consumer left', async (t) => {

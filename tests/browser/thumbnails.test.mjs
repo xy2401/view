@@ -120,6 +120,13 @@ test('hosted grid loads only nearby advertised thumbnails; a failed thumbnail ca
   )
 
   const last = files.at(-1)
+  await page.getByRole('button', { name: '瀑布流视图' }).click()
+  await page.getByRole('button', { name: files[1] }).locator('img').waitFor()
+  await page.getByRole('button', { name: files[0] }).locator('.file-icon').waitFor()
+  assert(!generated.includes(last), 'Masonry loaded the entire directory')
+  await page.getByRole('button', { name: last }).scrollIntoViewIfNeeded()
+  await page.getByRole('button', { name: last }).locator('img').waitFor()
+  await page.getByRole('button', { name: '网格视图' }).click()
   await page.getByRole('button', { name: /072\.png/ }).scrollIntoViewIfNeeded()
   await expectThumbnail(last)
   assert(generated.includes(last))
@@ -139,7 +146,7 @@ test('hosted grid loads only nearby advertised thumbnails; a failed thumbnail ca
   const readOriginal = page.waitForResponse((res) => res.url() === fullUrl && res.status() === 200)
   await failedCard.click()
   await readOriginal
-  const preview = page.getByRole('dialog', { name: '预览 ' + files[0] })
+  const preview = page.getByRole('region', { name: '预览 ' + files[0] })
   assert.deepEqual(
     await preview.getByRole('img', { name: files[0] }).evaluate(async (node) => {
       await node.decode()
@@ -147,4 +154,341 @@ test('hosted grid loads only nearby advertised thumbnails; a failed thumbnail ca
     }),
     [960, 540],
   )
+})
+
+test('masonry fills the pane without captions, preserves proportions and follows pane resizing', async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), 'view-masonry-'))
+  t.after(() => rm(folder, { recursive: true, force: true }))
+  const sizes = [
+    [180, 100],
+    [90, 150],
+    [120, 120],
+    [180, 110],
+    [85, 140],
+    [160, 90],
+    [140, 120],
+    [100, 165],
+  ]
+  const png = await readFile(original)
+  await Promise.all(sizes.map((_, i) => writeFile(join(folder, i + '.png'), png)))
+  await writeFile(join(folder, 'notes.txt'), 'Still accessible')
+  const key = randomUUID()
+  const server = await startSharing({
+    host: '127.0.0.1',
+    webRoot,
+    accessKey: key,
+    getShares: () => [{ id: 'mixed', name: '混合相册', path: folder }],
+    getThumbnail: async (file) => {
+      const [w, h] = sizes[Number(basename(file, '.png'))]
+      const data = Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="' +
+          w +
+          '" height="' +
+          h +
+          '"><rect width="100%" height="100%" fill="teal"/></svg>',
+      )
+      return { data, mime: 'image/svg+xml' }
+    },
+  })
+  t.after(() => server.stop())
+  const browser = await chromium.launch({ executablePath: process.env.VIEW_CHROMIUM_PATH })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1240, height: 920 } })
+  await page.goto('http://127.0.0.1:' + server.port)
+  await page.getByLabel('访问密钥', { exact: true }).fill(key)
+  await page.getByRole('button', { name: '打开共享位置' }).click()
+  const main = page.getByRole('main')
+  const album = main.getByRole('button', { name: /混合相册/ })
+  await album.waitFor()
+  await page.evaluate(() =>
+    localStorage.setItem('view.explorer.v1', JSON.stringify({ grid: true })),
+  )
+  await page.reload()
+  await album.click()
+  const grid = main.getByRole('button', { name: '网格视图' })
+  const masonry = main.getByRole('button', { name: '瀑布流视图' })
+  assert.equal(await grid.getAttribute('aria-pressed'), 'true', 'Legacy grid choice was lost')
+  await masonry.click()
+  const first = main.getByRole('button', { name: '0.png' })
+  const wall = main.locator('.masonry-block')
+  await page.waitForFunction((count) => {
+    const images = [...document.querySelectorAll('.masonry-photo img')]
+    return images.length === count && images.every((img) => img.naturalWidth > 0)
+  }, sizes.length)
+  async function checkGeometry() {
+    const { bounds, tiles } = await wall.evaluate((node) => ({
+      bounds: node.getBoundingClientRect().toJSON(),
+      tiles: [...node.querySelectorAll('button[data-entry-url]')].map((button) => ({
+        ...button.getBoundingClientRect().toJSON(),
+        image: button.querySelector('img').getBoundingClientRect().toJSON(),
+        text: button.innerText,
+      })),
+    }))
+    assert.equal(tiles.length, sizes.length)
+    let area = 0
+    for (const [i, tile] of tiles.entries()) {
+      assert.equal(tile.text, '')
+      assert(Math.abs(tile.width / tile.height - sizes[i][0] / sizes[i][1]) < 0.01)
+      assert(
+        Math.abs(tile.image.width - tile.width) < 0.1 &&
+          Math.abs(tile.image.height - tile.height) < 0.1,
+      )
+      assert(tile.left >= bounds.left - 0.1 && tile.right <= bounds.right + 0.1)
+      assert(tile.top >= bounds.top - 0.1 && tile.bottom <= bounds.bottom + 0.1)
+      for (const other of tiles.slice(0, i)) {
+        assert(
+          tile.right <= other.left + 0.1 ||
+            tile.left >= other.right - 0.1 ||
+            tile.bottom <= other.top + 0.1 ||
+            tile.top >= other.bottom - 0.1,
+          'Overlapping photos',
+        )
+      }
+      area += tile.width * tile.height
+    }
+    assert(Math.abs(area / (bounds.width * bounds.height) - 1) < 0.001, 'Unfilled space')
+    return new Set(tiles.map((tile) => tile.left)).size
+  }
+  const columns = await checkGeometry()
+  assert(columns >= 2)
+  await page.getByRole('button', { name: '预览栏', exact: true }).click()
+  await page.waitForFunction(
+    (n) =>
+      new Set(
+        [...document.querySelectorAll('.masonry-photo')].map(
+          (node) => node.getBoundingClientRect().left,
+        ),
+      ).size > n,
+    columns,
+  )
+  assert((await checkGeometry()) > columns)
+  assert.equal(
+    await main.getByRole('slider', { name: '缩略图大小' }).getAttribute('max'),
+    String(sizes.length),
+  )
+  await page.getByRole('button', { name: '预览栏', exact: true }).click()
+  await first.click()
+  await page.getByRole('region', { name: '预览 0.png' }).waitFor()
+  await first.press('ArrowDown')
+  assert.equal(await first.getAttribute('aria-pressed'), 'false')
+  await first.dblclick()
+  await page.getByRole('dialog', { name: '预览 0.png' }).waitFor()
+  await page.keyboard.press('Escape')
+  await grid.click()
+  assert.equal(await first.getAttribute('aria-pressed'), 'true')
+  assert.equal(await first.locator('.entry-name').innerText(), '0.png')
+  await masonry.click()
+  await main.getByRole('button', { name: 'notes.txt' }).click()
+  await page.getByText('Still accessible').waitFor()
+  await page.reload()
+  await album.click()
+  assert.equal(await masonry.getAttribute('aria-pressed'), 'true')
+  await first.waitFor()
+})
+
+test('desktop thumbnail settings validate, refresh visible images and retain the folder and layout', async (t) => {
+  const server = await startSharing({
+    host: '127.0.0.1', webRoot, accessKey: randomUUID(), getShares: () => [],
+  })
+  t.after(() => server.stop())
+  const browser = await chromium.launch({ executablePath: process.env.VIEW_CHROMIUM_PATH })
+  t.after(() => browser.close())
+  const page = await browser.newPage()
+  page.setDefaultTimeout(6000)
+  await page.route('**/photo.png*', (route) => route.fulfill({ contentType: 'image/png', body: thumbnail }))
+  await page.addInitScript(() => {
+    const folder = { name: 'Album', url: 'view-file://album/' }
+    const defaults = { format: 'avif', size: 320, quality: 78 }
+    window.viewDesktop = {
+      state: async () => ({
+        favorites: [folder], shares: [], fileFavorites: [], server: null,
+        thumbnailSettings: window.saved ?? defaults,
+        thumbnailPolicy: { defaults, minSize: 64, maxSize: 2048, minQuality: 40, maxQuality: 100 },
+      }),
+      takeOpenTarget: async () => null,
+      onOpenTarget: () => () => {},
+      list: async () => [{
+        name: 'photo.png', directory: false, url: location.origin + '/photo.png',
+        thumbnailUrl: location.origin + '/photo.png?thumbnail=1',
+      }],
+      setThumbnailSettings: async (settings) => {
+        if (window.failSave) throw new Error('无法写入设置')
+        window.saved = settings
+        return settings
+      },
+    }
+  })
+  await page.goto('http://127.0.0.1:' + server.port)
+  const main = page.getByRole('main')
+  await main.getByRole('button', { name: /Album/ }).click()
+  await main.getByRole('button', { name: '网格视图' }).click()
+  const image = main.locator('.thumbnail img')
+  assert.match(await image.getAttribute('src'), /profile=avif-320-78/)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  const dialog = page.getByRole('dialog', { name: '设置' })
+  const save = dialog.getByRole('button', { name: '保存设置' })
+  const size = dialog.getByLabel('缩略图最长边')
+  const avif = dialog.getByRole('button', { name: 'AVIF', exact: true })
+  assert.equal(await avif.getAttribute('aria-pressed'), 'true')
+  await dialog.getByRole('button', { name: 'WebP', exact: true }).click()
+  await save.click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.match(await image.getAttribute('src'), /profile=webp-320-78/)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  assert.equal(await avif.getAttribute('aria-pressed'), 'false')
+  await size.fill('2049')
+  assert(await save.isDisabled())
+  await dialog.getByRole('button', { name: '512', exact: true }).click()
+  assert.equal(await size.inputValue(), '512')
+  await size.fill('640')
+  await dialog.getByLabel('压缩质量').fill('90')
+  await page.evaluate(() => { window.failSave = true })
+  await save.click()
+  await dialog.getByText('无法写入设置').waitFor()
+  await page.evaluate(() => { window.failSave = false })
+  await save.click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.deepEqual(await page.evaluate(() => window.saved), { format: 'webp', size: 640, quality: 90 })
+  assert.match(await image.getAttribute('src'), /profile=webp-640-90/)
+  await page.getByRole('button', { name: '设置', exact: true }).click()
+  await dialog.getByRole('button', { name: '恢复本页默认值' }).click()
+  assert.equal(await avif.getAttribute('aria-pressed'), 'true')
+  await save.click()
+  await dialog.waitFor({ state: 'hidden' })
+  assert.match(await image.getAttribute('src'), /profile=avif-320-78/)
+  assert.equal(await main.getByRole('slider', { name: '缩略图大小' }).inputValue(), '100')
+})
+
+test('slider and Ctrl+wheel resize only thumbnails and remember each view independently', async (t) => {
+  const server = await startSharing({
+    host: '127.0.0.1',
+    webRoot,
+    accessKey: randomUUID(),
+    getShares: () => [],
+  })
+  t.after(() => server.stop())
+  const browser = await chromium.launch({ executablePath: process.env.VIEW_CHROMIUM_PATH })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1240, height: 800 } })
+  page.setDefaultTimeout(6000)
+  const png = await readFile(original)
+  await page.route('**/album/**', (route) =>
+    route.fulfill({
+      contentType: 'image/png',
+      body: route.request().url().includes('thumb') ? thumbnail : png,
+    }),
+  )
+  await page.addInitScript(() => {
+    const folder = { name: 'Album', url: 'view-file://album/' }
+    window.viewDesktop = {
+      state: async () => ({ favorites: [folder], shares: [], server: null }),
+      takeOpenTarget: async () => null,
+      onOpenTarget: () => () => {},
+      list: async () =>
+        Array.from({ length: 90 }, (_, i) => ({
+          name: i + '.png',
+          directory: false,
+          url: location.origin + '/album/' + i,
+          thumbnailUrl: location.origin + '/album/' + i + '?thumb',
+        })),
+    }
+  })
+  await page.goto('http://127.0.0.1:' + server.port)
+  const main = page.getByRole('main')
+  const album = main.getByRole('button', { name: /Album/ })
+  await album.click()
+  const slider = main.getByRole('slider', { name: '缩略图大小' })
+  const grid = main.getByRole('button', { name: '网格视图' })
+  const masonry = main.getByRole('button', { name: '瀑布流视图' })
+  const reset = main.getByRole('button', { name: '恢复默认缩略图大小' })
+  const photo = main.getByRole('button', { name: '42.png', exact: true })
+  await grid.waitFor()
+  assert(await slider.isHidden())
+  await grid.click()
+  assert.equal(await slider.inputValue(), '100')
+  const track = await slider.boundingBox()
+  await page.mouse.move(track.x + track.width * 0.2, track.y + track.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(track.x + track.width * 0.7, track.y + track.height / 2, { steps: 5 })
+  await page.mouse.up()
+  assert(Number(await slider.inputValue()) > 200)
+  await reset.click()
+  await photo.click()
+  const preview = page.getByRole('region', { name: '预览 42.png' })
+  const image = preview.getByRole('img')
+  await image.waitFor()
+  const previewBounds = await preview.boundingBox()
+  const startHeight = (await photo.locator('.thumbnail').boundingBox()).height
+  await slider.fill('150')
+  assert.equal((await photo.locator('.thumbnail').boundingBox()).height, startHeight * 1.5)
+  assert.equal(await reset.innerText(), '150%')
+  const wheel = async (delta) => {
+    await photo.hover()
+    await page.keyboard.down('Control')
+    try {
+      await page.mouse.wheel(0, delta)
+    } finally {
+      await page.keyboard.up('Control')
+    }
+  }
+  await wheel(-100)
+  await page.waitForFunction(() => document.querySelector('input[type=range]')?.value === '160')
+  assert.deepEqual(await preview.boundingBox(), previewBounds)
+  assert(
+    await photo.evaluate((node) => {
+      const bounds = node.getBoundingClientRect()
+      const pane = node.closest('.file-scroll').getBoundingClientRect()
+      return bounds.bottom > pane.top && bounds.top < pane.bottom
+    }),
+    'Zoom scrolled the pointed photo out of view',
+  )
+  await wheel(100)
+  await page.waitForFunction(() => document.querySelector('input[type=range]')?.value === '150')
+  const canceled = (locator, ctrlKey) =>
+    locator.evaluate(
+      (node, ctrl) =>
+        !node.dispatchEvent(
+          new WheelEvent('wheel', { ctrlKey: ctrl, deltaY: -100, cancelable: true, bubbles: true }),
+        ),
+      ctrlKey,
+    )
+  assert.equal(await canceled(photo, false), false)
+  assert.equal(await canceled(preview, true), false)
+  assert.equal(await slider.inputValue(), '150')
+
+  await masonry.click()
+  const initial = Number(await slider.inputValue())
+  const before = (await photo.boundingBox()).width
+  await wheel(-100)
+  await page.waitForFunction(
+    (n) => Number(document.querySelector('input[type=range]')?.value) === n,
+    initial + 1,
+  )
+  assert((await photo.boundingBox()).width > before)
+  await slider.press('End')
+  assert.equal(await reset.innerText(), '1 列')
+  assert.equal(await canceled(photo, true), true, 'The page must not zoom at the upper limit')
+  assert(await main.getByRole('button', { name: '放大缩略图' }).isDisabled())
+  await main.getByRole('button', { name: '缩小缩略图' }).click()
+  assert.equal(await reset.innerText(), '2 列')
+  assert.equal(await photo.getAttribute('aria-pressed'), 'true')
+  assert.deepEqual(await preview.boundingBox(), previewBounds)
+
+  await page.reload()
+  await album.click()
+  await photo.waitFor()
+  assert.equal(await reset.innerText(), '2 列')
+  await reset.click()
+  assert.equal(Number(await slider.inputValue()), initial)
+  await grid.click()
+  assert.equal(await slider.inputValue(), '150')
+  await reset.click()
+  assert.equal(await slider.inputValue(), '100')
+  await page.setViewportSize({ width: 350, height: 760 })
+  await slider.press('End')
+  assert.equal(await slider.inputValue(), '300')
+  assert(await main.evaluate((node) => node.scrollWidth <= node.clientWidth))
+  await main.getByRole('button', { name: '列表视图' }).click()
+  assert(await slider.isHidden())
+  assert.equal(await canceled(main, true), false)
 })

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFile, readdir } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { extname } from 'node:path'
+import { extname, sep } from 'node:path'
 import { test } from 'node:test'
 import { chromium } from 'playwright'
 import { byteRange } from '../../apps/desktop/src/sharing/byte-range.mjs'
@@ -24,7 +24,7 @@ async function listen(t, handler) {
 }
 
 async function serveStatic(t, requests) {
-  const files = new Set(await readdir(web, { recursive: true }))
+  const files = new Set((await readdir(web, { recursive: true })).map(name => name.replaceAll(sep, '/')))
   const types = {
     '.html': 'text/html',
     '.js': 'text/javascript',
@@ -169,14 +169,16 @@ test(
     )
     assert(workerResponses.some((r) => r.status() === 200 && r.request().resourceType() === 'image'))
     const imageUrl = await img.getAttribute('src')
+    await page.locator('.inspector').getByRole('button', { name: '收藏文件' }).click()
+    const bookmarks = await page.evaluate(() => localStorage.getItem('view.favorites.v1'))
+    assert(bookmarks.includes('/private/photo.png'))
+    assert(!bookmarks.includes('__view_dav__'))
     assert.equal(
       await page.evaluate(async () => (await navigator.serviceWorker.ready).scope),
       app + '/view/',
     )
-    const close = page.getByRole('button', { name: '关闭预览' })
-    await close.click()
 
-    await page.getByRole('button', { name: /plans/ }).click()
+    await page.locator('button[data-entry-url]').filter({ hasText: 'plans' }).dblclick()
     await page.getByRole('button', { name: /doc\.pdf/ }).click()
     await page.getByText('第 1 / 1 页', { exact: true }).waitFor()
     await page.waitForFunction(() => {
@@ -190,7 +192,6 @@ test(
         (r) => r.method === 'PROPFIND' && r.url === '/private/plans/' && r.auth === 'Basic ' + token,
       ),
     )
-    await close.click()
     await page.getByRole('button', { name: '返回上一级' }).click()
 
     await page.getByRole('button', { name: /seek\.webm/ }).click()
@@ -207,6 +208,11 @@ test(
       await video.evaluate((node) => [node.videoWidth, node.videoHeight, node.currentTime]),
       [48, 32, 2],
     )
+    await page.getByRole('button', { name: '放大预览' }).click()
+    await page.getByRole('dialog', { name: '预览 seek.webm' }).waitFor()
+    await page.keyboard.press('Escape')
+    await page.getByRole('region', { name: '预览 seek.webm' }).waitFor()
+    assert.equal(await video.evaluate((node) => node.currentTime), 2, 'Resizing reset the video')
     assert(workerResponses.some((r) => r.status() === 206 && r.request().resourceType() === 'media'))
     assert(
       davRequests.some(
@@ -217,8 +223,6 @@ test(
           r.auth === 'Basic ' + token,
       ),
     )
-    await close.click()
-
     await page.getByRole('button', { name: /notes\.html/ }).click()
     await page.getByText('<h1>Private DAV reading notes</h1>', { exact: true }).waitFor()
     const note = workerResponses.findLast(
@@ -229,7 +233,7 @@ test(
     assert.equal(headers['content-type'], 'application/octet-stream')
     assert.equal(headers['x-content-type-options'], 'nosniff')
     assert.match(headers['content-security-policy'], /sandbox/)
-    await close.click()
+    await page.getByRole('button', { name: '关闭预览栏' }).click()
 
     // A second location on the same DAV host must get its own independent session.
     await page.getByRole('button', { name: '所有位置' }).click()
@@ -240,9 +244,10 @@ test(
     assert(appRequests.every((r) => !r.auth))
 
     await page.reload()
+    await page.getByRole('button', { name: '我的收藏' }).click()
     await page
       .getByRole('main')
-      .getByRole('button', { name: /^收藏文档/ })
+      .getByRole('button', { name: /photo\.png/ })
       .click()
     await login.waitFor()
     const stored = await page.evaluate(() => [
@@ -263,6 +268,8 @@ test(
       )
     }
     await signIn(password)
+    await img.waitFor()
+    await page.locator('.inspector').getByRole('button', { name: '取消收藏' }).waitFor()
     await page.getByRole('button', { name: /photo\.png/ }).waitFor()
     assert.equal(await page.evaluate(async (url) => (await fetch(url)).status, imageUrl), 401)
     const photoUrl = await page

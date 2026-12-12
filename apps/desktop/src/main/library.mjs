@@ -24,6 +24,7 @@ function validRecord(record) {
     /^[a-f0-9-]{36}$/.test(record.id) &&
     typeof record.path === 'string' &&
     path.isAbsolute(record.path) &&
+    (record.file === undefined || (record.file === true && record.favorite && !record.shared)) &&
     (record.thumbnailRoot === undefined ||
       (typeof record.thumbnailRoot === 'string' &&
         path.isAbsolute(record.thumbnailRoot) &&
@@ -45,9 +46,11 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
   }
 
   // Grants live for this desktop session. Only favorites and shares survive a restart.
-  const grants = new Map(saved.map((record) => [record.id, record.path]))
+  // A file bookmark is only a pointer. Reopen it explicitly, just like "Open file".
+  const directories = saved.filter((record) => !record.file)
+  const grants = new Map(directories.map((record) => [record.id, record.path]))
   // A cached image can belong to a broader import than its current file-read grant.
-  let cacheRoots = saved.reduce(
+  let cacheRoots = directories.reduce(
     (roots, record) => includeRoot(roots, record.thumbnailRoot ?? record.path),
     [],
   )
@@ -61,6 +64,7 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
 
   function rememberOwners(records, roots) {
     return records.map((record) => {
+      if (record.file) return record
       const owner = roots.find((root) => within(root, record.path))
       return owner && owner !== (record.thumbnailRoot ?? record.path)
         ? { ...record, thumbnailRoot: owner }
@@ -80,17 +84,23 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     }
   }
 
-  function urlFor(target, directory) {
+  function grantedUrl(target, directory) {
     for (const [id, root] of grants) {
       if (!within(root, target)) continue
       const suffix = path.relative(root, target).split(path.sep).map(encodeURIComponent).join('/')
       return 'view-file://' + id + '/' + suffix + (suffix && directory ? '/' : '')
     }
-    throw new Error('请先打开所在文件夹')
+  }
+
+  function urlFor(target, directory) {
+    const url = grantedUrl(target, directory)
+    if (!url) throw new Error('请先打开所在文件夹')
+    return url
   }
 
   function place(target) {
-    return { name: nameOf(target), url: urlFor(target, true) }
+    // Only the desktop address bar needs the readable path. Reads still use granted URLs.
+    return { name: nameOf(target), url: urlFor(target, true), localPath: target }
   }
 
   function grantDirectory(root) {
@@ -150,18 +160,26 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     if (!['favorite', 'shared'].includes(field) || typeof value !== 'boolean')
       throw new Error('无效的设置')
     // A removed or disconnected drive can still be unpinned or unshared.
-    const stored = !value && saved.find((record) => urlFor(record.path, true) === url)
+    const stored = !value && saved.find((record) => !record.file && urlFor(record.path, true) === url)
     const dir = stored ? stored.path : await resolveUrl(url)
     if (!stored && !(await stat(dir)).isDirectory()) throw new Error('请选择文件夹')
     return serialize(async () => {
-      const previous = saved.find((record) => record.path === dir)
+      const previous = saved.find((record) => !record.file && record.path === dir)
       if ((previous?.[field] ?? false) === value) return
       const id = previous?.id ?? [...grants].find(([, root]) => root === dir)?.[0] ?? randomUUID()
       const record = { id, path: dir, favorite: false, shared: false, ...previous, [field]: value }
-      const updated = saved.filter((item) => item.path !== dir)
+      const updated = saved.filter((item) => item !== previous)
       if (record.favorite || record.shared) updated.push(record)
       await persist(rememberOwners(updated, cacheRoots))
     })
+  }
+
+  async function openFile(filename) {
+    const target = await realpath(filename)
+    const info = await stat(target)
+    if (!info.isFile()) throw new Error('请选择普通文件')
+    const folder = await grantDirectory(path.dirname(target))
+    return { folder, file: entry(target, info) }
   }
 
   return {
@@ -178,12 +196,27 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
       if (!(await stat(root)).isDirectory()) throw new Error('请选择文件夹')
       return grantDirectory(root)
     },
-    async openFile(filename) {
-      const target = await realpath(filename)
-      const info = await stat(target)
-      if (!info.isFile()) throw new Error('请选择普通文件')
-      const folder = await grantDirectory(path.dirname(target))
-      return { folder, file: entry(target, info) }
+    openFile,
+    async addFileFavorite(url) {
+      const target = await resolveUrl(url)
+      if (!(await stat(target)).isFile()) throw new Error('请选择普通文件')
+      return serialize(async () => {
+        if (saved.some((r) => r.file && r.path === target)) return
+        await persist([...saved, { id: randomUUID(), path: target, file: true, favorite: true, shared: false }])
+      })
+    },
+    removeFileFavorite(id) {
+      return serialize(() => persist(saved.filter((r) => !r.file || r.id !== id)))
+    },
+    async openFileFavorite(id) {
+      const record = saved.find((r) => r.file && r.id === id)
+      if (!record) throw new Error('此收藏已移除。')
+      try {
+        if ((await realpath(record.path)) === record.path) return await openFile(record.path)
+      } catch {
+        // Keep unavailable bookmarks removable, including those on disconnected drives.
+      }
+      throw new Error('无法打开收藏的文件，请检查文件位置或磁盘连接。')
     },
     async list(url) {
       const dir = await resolveUrl(url)
@@ -218,7 +251,10 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     },
     state() {
       return {
-        favorites: saved.filter((r) => r.favorite).map((r) => place(r.path)),
+        favorites: saved.filter((r) => r.favorite && !r.file).map((r) => place(r.path)),
+        fileFavorites: saved.filter((r) => r.file).map((r) => ({
+          id: r.id, name: nameOf(r.path), localPath: r.path, url: grantedUrl(r.path, false),
+        })),
         shares: saved.filter((r) => r.shared).map((r) => place(r.path)),
       }
     },

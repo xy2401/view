@@ -53,7 +53,7 @@ export async function listEntries(place: Place, url: string, signal?: AbortSigna
     const content = await response.text()
     entries = isDav
       ? parseWebdav(content, base, authenticated).map((entry) =>
-          entry.directory ? entry : { ...entry, url: davFileUrl(place.url, entry.url) },
+          entry.directory ? entry : { ...entry, sourceUrl: entry.url, url: davFileUrl(place.url, entry.url) },
         )
       : parseAutoindex(content, base, place.kind === 'hosted')
   }

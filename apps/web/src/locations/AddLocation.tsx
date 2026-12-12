@@ -3,10 +3,18 @@ import { Globe, X } from 'lucide-react'
 import { normalizeRemoteUrl, type Place } from '../sources'
 import { Modal } from './Modal'
 
-export function AddLocation({ onClose, onSave }: { onClose: () => void; onSave: (p: Place) => void }) {
+export function AddLocation({
+  onClose,
+  onSave,
+  initialAddress = '',
+}: {
+  onClose: () => void
+  onSave: (p: Place) => void
+  initialAddress?: string
+}) {
   const [kind, setKind] = useState<'autoindex' | 'webdav'>('autoindex')
   const [name, setName] = useState('')
-  const [address, setAddress] = useState('')
+  const [address, setAddress] = useState(initialAddress)
   const [error, setError] = useState('')
   return (
     <Modal label="添加位置" onClose={onClose}>

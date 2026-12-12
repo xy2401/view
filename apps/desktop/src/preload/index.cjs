@@ -22,6 +22,7 @@ window.addEventListener(
 
 contextBridge.exposeInMainWorld('viewDesktop', {
   state: () => ipcRenderer.invoke('view:state'),
+  setThumbnailSettings: (settings) => ipcRenderer.invoke('view:setThumbnailSettings', settings),
   openFile: () => ipcRenderer.invoke('view:openFile'),
   takeOpenTarget: () => ipcRenderer.invoke('view:takeOpenTarget'),
   onOpenTarget(callback) {
@@ -29,9 +30,13 @@ contextBridge.exposeInMainWorld('viewDesktop', {
     ipcRenderer.on('view:openTarget', notify)
     return () => ipcRenderer.removeListener('view:openTarget', notify)
   },
-  openFolder: () => ipcRenderer.invoke('view:openFolder'),
+  openFolder: (defaultPath) => ipcRenderer.invoke('view:openFolder', defaultPath),
   list: (url) => ipcRenderer.invoke('view:list', url),
+  downloadFile: (url) => ipcRenderer.invoke('view:downloadFile', url),
   setFavorite: (url, value) => ipcRenderer.invoke('view:setFavorite', url, value),
+  addFileFavorite: (url) => ipcRenderer.invoke('view:addFileFavorite', url),
+  removeFileFavorite: (id) => ipcRenderer.invoke('view:removeFileFavorite', id),
+  openFileFavorite: (id) => ipcRenderer.invoke('view:openFileFavorite', id),
   setShared: (url, value) => ipcRenderer.invoke('view:setShared', url, value),
   startServer: () => ipcRenderer.invoke('view:startServer'),
   stopServer: () => ipcRenderer.invoke('view:stopServer'),

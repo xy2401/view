@@ -23,7 +23,7 @@ test('a native file opens independently of its delayed or unreadable parent dire
     }),
   )
   await page.addInitScript(() => {
-    const folder = { name: 'Documents', url: 'view-file://test/' }
+    const folder = { name: 'Documents', url: 'view-file://test/', localPath: 'D:\\Documents' }
     const file = { name: 'note.txt', url: location.origin + '/native-file/note.txt', directory: false }
     const initial = [{ folder, file }]
     window.viewDesktop = {
@@ -31,8 +31,13 @@ test('a native file opens independently of its delayed or unreadable parent dire
       takeOpenTarget: async () => initial.shift() ?? null,
       onOpenTarget: () => () => {},
       openFile: async () => ({ folder, file }),
-      list: () =>
+      openFolder: async (path) => {
+        window.pickerPath = path
+        return null
+      },
+      list: (url) =>
         new Promise((resolve, reject) => {
+          window.listedUrl = url
           window.finishListing = (allowed) => {
             delete window.finishListing
             if (allowed) resolve([file])
@@ -42,23 +47,40 @@ test('a native file opens independently of its delayed or unreadable parent dire
     }
   })
   await page.goto('http://127.0.0.1:' + server.port)
+  const inline = page.getByRole('region', { name: '预览 note.txt' })
   const viewer = page.getByRole('dialog', { name: '预览 note.txt' })
-  const contents = viewer.getByText('A readable document.')
+  const contents = inline.getByText('A readable document.')
   await contents.waitFor()
+  await inline.getByRole('button', { name: '放大预览' }).click()
+  await viewer.waitFor()
   await page.keyboard.press('Escape')
   await viewer.waitFor({ state: 'hidden' })
 
-  // Completing the cold-start listing must focus the file without reopening the preview.
+  // The list can finish after returning from the enlarged preview.
   await page.evaluate(() => window.finishListing(true))
   await page.waitForFunction(() => document.activeElement?.matches('button.entry-row.selected'))
   assert.equal(await viewer.count(), 0)
   assert.match(await page.locator('button.entry-row.selected').textContent(), /note\.txt/)
 
+  await page.getByRole('button', { name: '预览栏', exact: true }).click()
+  await inline.waitFor({ state: 'hidden' })
   await page.getByRole('button', { name: '打开文件', exact: true }).click()
   await contents.waitFor()
   await page.evaluate(() => window.finishListing(false))
   await page.locator('.empty-state').getByText('Directory listing denied').waitFor()
   assert(await contents.isVisible())
-  await page.keyboard.press('Escape')
   await page.getByRole('heading', { name: '无法读取目录' }).waitFor()
+
+  // Only a directory inside the open root can bypass the native picker.
+  const address = page.getByLabel('地址栏')
+  assert.equal(await address.inputValue(), 'D:\\Documents')
+  await address.fill('d:/documents/June #1')
+  await address.press('Enter')
+  await page.waitForFunction(() => window.listedUrl === 'view-file://test/June%20%231/')
+  assert.equal(await address.inputValue(), 'D:\\Documents\\June #1')
+  await page.evaluate(() => window.finishListing(true))
+  await address.fill('D:\\Documents-old')
+  await address.press('Enter')
+  await page.waitForFunction(() => window.pickerPath === 'D:\\Documents-old')
+  assert.equal(await page.evaluate(() => window.listedUrl), 'view-file://test/June%20%231/')
 })

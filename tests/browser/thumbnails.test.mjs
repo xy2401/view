@@ -22,6 +22,7 @@ test('hosted grid loads only nearby advertised thumbnails; a failed thumbnail ca
   const files = Array.from({ length: 72 }, (_, i) => String(i + 1).padStart(3, '0') + '.png')
   files[0] = '001 unavailable.png'
   files[1] = '002 photo #1.png'
+  files[2] = '003 movie.webm'
   await Promise.all(files.map((name) => writeFile(join(folder, name), png)))
   const note = '000 notes.txt'
   await writeFile(join(folder, note), 'An entry without a thumbnail.')
@@ -105,6 +106,8 @@ test('hosted grid loads only nearby advertised thumbnails; a failed thumbnail ca
     )
   }
   await expectThumbnail(files[1])
+  await expectThumbnail(files[2])
+  await page.locator('.entry-card').filter({ hasText: files[2] }).locator('.video-badge').waitFor()
   await expectThumbnail(next.name)
   await failed
   const failedCard = page.getByRole('button', { name: /001 unavailable/ })

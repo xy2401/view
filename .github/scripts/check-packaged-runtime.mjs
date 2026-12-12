@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 assert.ok(process.versions.electron, 'Run this check with the packaged Electron runtime')
 const resources = process.resourcesPath
 await access(join(resources, 'dist', 'index.html'))
+await access(join(resources, 'dist', 'video-frame.html'))
 const main = join(resources, 'app', 'src', 'main')
 const { createThumbnailCache } = await import(pathToFileURL(join(main, 'thumbnail-cache.mjs')))
 const { renderThumbnail } = await import(pathToFileURL(join(main, 'render-thumbnail.mjs')))
@@ -18,8 +19,8 @@ let cache
 try {
   cache = createThumbnailCache({ directory, generate: renderThumbnail })
   const thumbnail = await cache.get(dirname(input), input)
-  assert.equal(thumbnail?.mime, 'image/webp', 'Packaged sharp must render the sample')
-  assert.equal(thumbnail.data.toString('ascii', 8, 12), 'WEBP')
+  assert.equal(thumbnail?.mime, 'image/avif', 'Packaged sharp must render the sample')
+  assert.equal(thumbnail.data.toString('ascii', 4, 12), 'ftypavif')
   cache.close()
 
   cache = createThumbnailCache({ directory, generate: async () => null })

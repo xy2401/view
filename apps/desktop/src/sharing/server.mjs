@@ -31,6 +31,7 @@ const contentTypes = {
   m4v: 'video/mp4',
   mov: 'video/quicktime',
   webm: 'video/webm',
+  ogv: 'video/ogg',
   mkv: 'video/x-matroska',
   weba: 'audio/webm',
   opus: 'audio/ogg',

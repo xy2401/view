@@ -219,6 +219,8 @@ button[aria-pressed=true], .sidebar button[aria-current=page] { color: var(--blu
 .entry-card .entry-name { display: block; text-align: center; font-size: 12px; line-height: 18px; }
 .thumbnail { display: grid; place-items: center; overflow: hidden; height: var(--thumbnail-height); background: #f0f4f8; border-radius: 4px; }
 .thumbnail img { width: 100%; height: var(--thumbnail-height); object-fit: contain; }
+.thumbnail { position: relative; }
+.video-badge { position: absolute; left: 5px; bottom: 5px; padding: 4px; color: white; background: #132134b8; border-radius: 50%; pointer-events: none; }
 .thumbnail .file-icon { width: 100%; height: 100%; }
 .masonry-block { position: relative; width: 100%; }
 .masonry-photo {

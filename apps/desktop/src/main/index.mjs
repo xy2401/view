@@ -4,10 +4,12 @@ import { networkInterfaces } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { startSharing } from '../sharing/server.mjs'
+import { isVideo } from '../sharing/thumbnail-types.mjs'
 import { openLibrary } from './library.mjs'
 import { filesFromArgv } from './open-files.mjs'
 import { createAssetHandler, fileResponse } from './protocols.mjs'
 import { createThumbnailCache } from './thumbnail-cache.mjs'
+import { createVideoDecoder } from './video-decoder.mjs'
 import { loadThumbnailSettings, saveThumbnailSettings, thumbnailPolicy } from './thumbnail-settings.mjs'
 
 const appUrl = 'view-app://app/index.html'
@@ -117,13 +119,21 @@ async function initialize() {
   const settingsPath = path.join(app.getPath('userData'), 'thumbnails.json')
   let thumbnailSettings = await loadThumbnailSettings(settingsPath)
   const thumbnailCacheDirectory = thumbnailDirectory()
+  const decoder = createVideoDecoder()
   const thumbnails = createThumbnailCache({
     directory: thumbnailCacheDirectory,
     getSettings: () => thumbnailSettings,
-    generate: async (filename, settings) =>
-      (await import('./render-thumbnail.mjs')).renderThumbnail(filename, settings),
+    generate: async (filename, settings) => {
+      const { renderThumbnail, encodeThumbnail } = await import('./render-thumbnail.mjs')
+      if (!isVideo(filename)) return renderThumbnail(filename, settings)
+      const frame = await decoder.capture(library.fileUrl(filename), settings.size)
+      return frame && encodeThumbnail(frame, settings)
+    },
   })
-  app.once('will-quit', () => thumbnails.close())
+  app.once('will-quit', () => {
+    thumbnails.close()
+    decoder.close()
+  })
   const library = await openLibrary(path.join(app.getPath('userData'), 'locations.json'), {
     onThumbnailRootRemoved: (root) => thumbnails.discardRoot(root),
   })

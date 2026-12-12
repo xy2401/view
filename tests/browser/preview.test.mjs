@@ -311,6 +311,7 @@ test('an extensionless PNG decodes and Magika identifies it on demand from two 4
 
 test('static Web decodes a mislabeled CORS image and still embeds a correctly labeled non-CORS image', async (t) => {
   const png = await readFile(new URL('magika_test.png', fixtures))
+  const video = await readFile(new URL('./fixtures/seek.webm', import.meta.url))
   const requests = []
   const files = createServer((req, res) => {
     const { url, headers } = req
@@ -318,7 +319,12 @@ test('static Web decodes a mislabeled CORS image and still embeds a correctly la
     res.setHeader('X-Content-Type-Options', 'nosniff')
     if (url === '/') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8')
-      res.end('<h1>Index of /</h1><a href="scan.txt">scan.txt</a><a href="ordinary.png">ordinary.png</a>')
+      res.end('<h1>Index of /</h1><a href="scan.txt">scan.txt</a><a href="ordinary.png">ordinary.png</a><a href="clip.webm">clip.webm</a>')
+      return
+    }
+    if (url === '/clip.webm') {
+      requests.push({ url })
+      res.writeHead(200, { 'Content-Type': 'video/webm', 'Content-Length': video.length }).end(video)
       return
     }
     if (url !== '/scan.txt' && url !== '/ordinary.png') {
@@ -353,4 +359,15 @@ test('static Web decodes a mislabeled CORS image and still embeds a correctly la
   assert(requests.some(r => r.url === '/scan.txt' && r.probe && r.origin === origin))
   await page.getByRole('button', { name: /ordinary\.png/ }).click()
   await assertDecodedPng(page, 'ordinary.png')
+  assert(!requests.some(r => r.url === '/clip.webm'))
+  for (const layout of ['网格视图', '瀑布流视图']) {
+    await page.getByRole('button', { name: layout }).click()
+    const card = page.locator('button[data-entry-url$="clip.webm"]')
+    await card.locator('.video-badge').waitFor({ timeout: 5000 })
+    assert.deepEqual(await card.locator('img').evaluate(async img => {
+      await img.decode()
+      return [img.naturalWidth, img.naturalHeight]
+    }), [48, 32])
+    assert.equal(await card.locator('video').count(), 0)
+  }
 })

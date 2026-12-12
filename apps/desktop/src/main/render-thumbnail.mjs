@@ -18,8 +18,19 @@ sharp.unblock({
   ],
 })
 
-export async function renderThumbnail(filename, settings = thumbnailPolicy.defaults) {
+export async function encodeThumbnail(input, settings) {
   const { format = thumbnailPolicy.defaults.format, size, quality } = settings
+  const image = sharp(input, { limitInputPixels: 128_000_000, pages: 1 })
+    .autoOrient()
+    .resize({ width: size, height: size, fit: 'inside', withoutEnlargement: true })
+  if (format === 'webp') {
+    return { data: await image.webp({ quality, effort: 3 }).toBuffer(), mime: 'image/webp' }
+  }
+  // Favor quick generation while scrolling through a new album.
+  return { data: await image.avif({ quality, effort: 2 }).toBuffer(), mime: 'image/avif' }
+}
+
+export async function renderThumbnail(filename, settings = thumbnailPolicy.defaults) {
   const handle = await open(
     filename,
     constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
@@ -33,14 +44,7 @@ export async function renderThumbnail(filename, settings = thumbnailPolicy.defau
 
     // Decode the already-authorized file descriptor, even if the pathname changes during a read.
     const input = await buffer(handle.createReadStream({ autoClose: false, end: info.size - 1 }))
-    const image = sharp(input, { limitInputPixels: 128_000_000, pages: 1 })
-      .autoOrient()
-      .resize({ width: size, height: size, fit: 'inside', withoutEnlargement: true })
-    if (format === 'webp') {
-      return { data: await image.webp({ quality, effort: 3 }).toBuffer(), mime: 'image/webp' }
-    }
-    // Favor quick generation while scrolling through a new album.
-    return { data: await image.avif({ quality, effort: 2 }).toBuffer(), mime: 'image/avif' }
+    return encodeThumbnail(input, settings)
   } finally {
     await handle.close()
   }

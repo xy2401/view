@@ -1,4 +1,5 @@
-import { ChevronDown, ChevronRight, Folder } from 'lucide-react'
+import { ChevronDown, ChevronRight, Folder, Play } from 'lucide-react'
+import { captureVideoFrame } from './captureVideoFrame'
 import SetiIcon from './SetiIcon'
 import {
   useEffect,
@@ -34,6 +35,57 @@ export function FileIcon({ entry }: { entry: Entry }) {
   )
 }
 
+const frameQueue = new Set<() => void>()
+let decoding = 0
+function decodeNext() {
+  while (decoding < 2 && frameQueue.size) {
+    const next = frameQueue.values().next().value!
+    frameQueue.delete(next)
+    decoding++
+    next()
+  }
+}
+
+function VideoBadge() {
+  return <Play aria-hidden className="video-badge" fill="currentColor" size={20} />
+}
+
+function RemoteFrame({ entry, onRatio }: { entry: Entry; onRatio?: (ratio: number) => void }) {
+  const [src, setSrc] = useState<string>()
+  useEffect(() => {
+    const controller = new AbortController()
+    const start = () => {
+      void captureVideoFrame(entry.url, 320, 'image/webp', controller.signal)
+        .then((data) => {
+          if (data && !controller.signal.aborted) setSrc(data)
+        })
+        .finally(() => {
+          decoding--
+          decodeNext()
+        })
+    }
+    frameQueue.add(start)
+    decodeNext()
+    return () => {
+      frameQueue.delete(start)
+      controller.abort()
+    }
+  }, [entry.url])
+  if (!src) return <FileIcon entry={entry} />
+  return (
+    <>
+      <img
+        alt=""
+        src={src}
+        onLoad={({ currentTarget }) =>
+          onRatio?.(currentTarget.naturalHeight / currentTarget.naturalWidth)
+        }
+      />
+      <VideoBadge />
+    </>
+  )
+}
+
 function Thumbnail({
   entry,
   nearby,
@@ -58,6 +110,8 @@ function Thumbnail({
       thumbnail.searchParams.set('v', (entry.size ?? '') + ':' + (entry.modified ?? ''))
     }
     source = thumbnail.href
+  } else if (allowOriginal && mediaKind(entry.name) === 'video') {
+    return <RemoteFrame key={entry.url + entry.modified} entry={entry} onRatio={onRatio} />
   } else if (allowOriginal && mediaKind(entry.name) === 'image') {
     source = entry.url
   } else {
@@ -65,20 +119,23 @@ function Thumbnail({
   }
   if (failedSource === source) return <FileIcon entry={entry} />
   return (
-    <img
-      alt=""
-      key={source}
-      decoding="async"
-      src={source}
-      onLoad={
-        onRatio &&
-        ((event) => {
-          const { naturalWidth, naturalHeight } = event.currentTarget
-          if (naturalWidth && naturalHeight) onRatio(naturalHeight / naturalWidth)
-        })
-      }
-      onError={() => setFailedSource(source)}
-    />
+    <>
+      <img
+        alt=""
+        key={source}
+        decoding="async"
+        src={source}
+        onLoad={
+          onRatio &&
+          ((event) => {
+            const { naturalWidth, naturalHeight } = event.currentTarget
+            if (naturalWidth && naturalHeight) onRatio(naturalHeight / naturalWidth)
+          })
+        }
+        onError={() => setFailedSource(source)}
+      />
+      {mediaKind(entry.name) === 'video' && <VideoBadge />}
+    </>
   )
 }
 
@@ -160,7 +217,8 @@ export function groupForMasonry(rows: TreeRow[], allowOriginal: boolean) {
       group = { parent, photos: [], other: [] }
       groups.push(group)
     }
-    if (row.entry.thumbnailUrl || (allowOriginal && mediaKind(row.entry.name) === 'image')) {
+    const kind = allowOriginal && mediaKind(row.entry.name)
+    if (row.entry.thumbnailUrl || kind === 'image' || kind === 'video') {
       group.photos.push(row)
       largestAlbum = Math.max(largestAlbum, group.photos.length)
     } else group.other.push(row)

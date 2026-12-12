@@ -186,6 +186,7 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
   return {
     setFlag,
     resolveUrl,
+    fileUrl: (target) => urlFor(target, false),
     // Call after resolving and authorizing the actual file in the local or HTTP reader.
     thumbnailRoot(target) {
       if (typeof target !== 'string' || !path.isAbsolute(target)) return null

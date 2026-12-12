@@ -55,7 +55,7 @@ export interface DesktopState {
   favorites: LocationRef[]
   fileFavorites: { id: string; name: string; localPath: string; url?: string }[]
   shares: LocationRef[]
-  server: { url: string; key: string } | null
+  server: { url: string; key: string; portChanged?: boolean } | null
 }
 
 interface DesktopBridge {

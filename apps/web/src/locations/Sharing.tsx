@@ -39,6 +39,11 @@ export function Sharing({ state, busy, run }: Props) {
         </div>
         {state.server ? (
           <>
+            {state.server.portChanged && (
+              <p role="status">
+                上次的端口暂不可用。请使用下方新地址，原地址的浏览记录会保留在浏览器中。
+              </p>
+            )}
             <div className="connection-item">
               <span>访问地址</span>
               <code>{state.server.url}</code>
@@ -83,7 +88,11 @@ export function Sharing({ state, busy, run }: Props) {
                 <QrCode size={16} />
                 扫码连接
               </button>
-              <button className="btn" disabled={busy} onClick={() => run(() => bridge.stopServer())}>
+              <button
+                className="btn"
+                disabled={busy}
+                onClick={() => run(() => bridge.stopServer())}
+              >
                 <Power size={16} />
                 停止服务
               </button>

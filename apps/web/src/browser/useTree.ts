@@ -73,11 +73,11 @@ export function useTree(
   function update(url: string, branch: Branch) {
     setBranches((prev) => new Map(prev).set(url, branch))
   }
-  async function expand(entry: Entry): Promise<Entry[]> {
+  async function expand(entry: Entry, refresh = false): Promise<Entry[]> {
     const url = entry.url
     if (!place || active.current.has(url)) return []
     const cached = branches.get(url)?.children
-    if (cached) {
+    if (cached && !refresh) {
       update(url, { open: true, children: cached })
       return cached
     }
@@ -112,7 +112,7 @@ export function useTree(
       active.current.get(entry.url)?.abort()
       active.current.delete(entry.url)
       update(entry.url, { open: false, children: branch.children })
-    } else void expand(entry)
+    } else void expand(entry, true)
   }
   // Only traverse descendants on explicit request. Bound concurrent directory reads on remote sources.
   async function expandLevels(roots: Entry[], depth: number) {
@@ -125,7 +125,7 @@ export function useTree(
       for (let n = 0; n < depth && level.length && !controller.signal.aborted; n++) {
         const next: Entry[] = []
         for (let i = 0; i < level.length && !controller.signal.aborted; i += 4) {
-          const groups = await Promise.all(level.slice(i, i + 4).map(expand))
+          const groups = await Promise.all(level.slice(i, i + 4).map((entry) => expand(entry)))
           for (const group of groups)
             for (const child of group) if (child.directory) next.push(child)
         }

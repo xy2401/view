@@ -43,7 +43,8 @@ test('entering a changed folder updates its expanded branch on return', async (t
     window.viewDesktop.list = async (url) => {
       if (url === 'view-file://test/')
         return [{ name: 'Album', directory: true, url: url + 'album/' }]
-      const name = ++reads === 1 ? 'before.txt' : 'after.txt'
+      if (++reads > 2) return []
+      const name = reads === 1 ? 'before.txt' : 'after.txt'
       return [{ name, directory: false, url: url + name }]
     }
   })
@@ -57,7 +58,8 @@ test('entering a changed folder updates its expanded branch on return', async (t
   await page.getByText('after.txt', { exact: true }).waitFor()
   await disclosure.click()
   await disclosure.click()
-  await page.getByText('after.txt', { exact: true }).waitFor()
+  await page.getByText('空文件夹', { exact: true }).waitFor()
+  assert.equal(await page.getByText('after.txt', { exact: true }).count(), 0)
   assert.equal(await page.getByText('before.txt', { exact: true }).count(), 0)
 })
 
@@ -167,6 +169,30 @@ test('search, type filters and sorting work together and recursive search is can
   assert.equal((await items()).length, 5)
   await page.setViewportSize({ width: 350, height: 760 })
   assert(await page.locator('.workspace').evaluate((e) => e.scrollWidth <= e.clientWidth))
+})
+
+test('back waits for a recursive search before restoring its matched folder', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.list = async (url) => {
+      const folder = (name) => ({ name, directory: true, url: url + name + '/' })
+      if (url.endsWith('test/')) return [folder('Album')]
+      if (url.endsWith('/Album/')) {
+        await new Promise((resolve) => setTimeout(resolve, 80))
+        return [folder('Day 2')]
+      }
+      return [{ name: 'notes.txt', directory: false, url: url + 'notes.txt' }]
+    }
+  })
+  const input = page.getByLabel('搜索文件', { exact: true })
+  await input.fill('day')
+  await page.getByRole('button', { name: '搜索包含子目录' }).click()
+  const result = page.locator('[data-entry-url][title="Album / Day 2"]')
+  await result.dblclick()
+  await page.getByText('notes.txt', { exact: true }).waitFor()
+  await page.getByRole('button', { name: '后退', exact: true }).click()
+  await result.waitFor()
+  assert.equal(await input.inputValue(), 'day')
+  assert.equal(await result.getAttribute('aria-pressed'), 'true')
 })
 
 test('back, forward, up and recent folders restore a virtual row, scroll position and layout', async (t) => {

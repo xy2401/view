@@ -4,7 +4,7 @@ import { mkdir } from 'node:fs/promises'
 import { networkInterfaces } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { startSharing } from '../sharing/server.mjs'
+import { startDesktopSharing } from './sharing-port.mjs'
 import { isVideo } from '../sharing/thumbnail-types.mjs'
 import { openLibrary } from './library.mjs'
 import { filesFromArgv } from './open-files.mjs'
@@ -234,14 +234,17 @@ async function initialize() {
     queueService(async () => {
       if (server) return
       const key = randomBytes(12).toString('base64url')
-      const service = await startSharing({
+      const service = await startDesktopSharing(path.join(app.getPath('userData'), 'sharing-port'), {
         webRoot,
         getShares: library.shares,
         accessKey: key,
         thumbnailCacheDirectory,
         getThumbnail: (filename, _shareRoot, signal) => getThumbnail(filename, signal),
       })
-      server = { service, info: { url: 'http://' + lanAddress() + ':' + service.port + '/', key } }
+      server = {
+        service,
+        info: { url: 'http://' + lanAddress() + ':' + service.port + '/', key, portChanged: service.portChanged },
+      }
     }),
   )
   register('stopServer', () =>

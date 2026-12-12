@@ -538,7 +538,7 @@ export default function App() {
   // entry so historical handles never get passed to the preview.
   useLayoutEffect(() => {
     const saved = returning.current
-    if (!saved || (directory && !ready)) return
+    if (!saved || (directory && (!ready || search.starting))) return
     if (directory && saved.selected && !selected && !pendingFavorite.current) {
       const row = rows.find(({ entry }) => (entry.sourceUrl ?? entry.url) === saved.selected)
       if (row) {
@@ -548,7 +548,7 @@ export default function App() {
     }
     returning.current = null
     if (!pendingFavorite.current) document.querySelector('.file-scroll')?.scrollTo(0, saved.top)
-  }, [returning, directory, ready, rows, selected, query.recursive, search.scanning])
+  }, [returning, directory, ready, rows, selected, query.recursive, search.starting, search.scanning])
 
   // Re-resolve favorites and recent files through the listing, including after a fresh WebDAV login.
   useEffect(() => {

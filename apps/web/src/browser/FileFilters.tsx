@@ -113,7 +113,9 @@ export function useFileSearch(
     }
     return next
   }, [active, tree, query, current.results])
-  return { ...current, rows, active, stop: () => stop.current() }
+  // A restored recursive search has one render before the scan effect starts.
+  const starting = query.recursive && !!entries.length && state.root !== root
+  return { ...current, rows, active, starting, stop: () => stop.current() }
 }
 
 export function FileFilters({

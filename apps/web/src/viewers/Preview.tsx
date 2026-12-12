@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { ChevronLeft, ChevronRight, Info, Maximize2, Minimize2, X } from 'lucide-react'
 import type { Entry } from '../sources'
+import type { ObservedKinds } from '../sources/fileQuery'
 import { FileIcon, mediaKind, readableSize, type MediaKind } from '../browser/Files'
 import { detectKind, readPrefix } from '../sources/detect'
 import { IdentifyFormat } from './IdentifyFormat'
@@ -138,6 +139,7 @@ function HexPreview({ url }: { url: string }) {
 }
 
 interface Props {
+  observed: ObservedKinds
   preferences: ViewerPreferences
   onCheckerboard: (value: boolean) => void
   entry: Entry
@@ -152,14 +154,12 @@ interface Props {
 }
 
 export function Preview(props: Props) {
-  const [observed] = useState(() => new Map<string, MediaKind>())
   const [details, setDetails] = useState(false)
   const stepping = useRef(false)
   return (
     <FilePreview
       key={props.entry.url}
       {...props}
-      observed={observed}
       details={details}
       setDetails={setDetails}
       stepping={stepping}
@@ -193,7 +193,6 @@ function FilePreview({
   stepping,
 }: Props & {
   stepping: RefObject<boolean>
-  observed: Map<string, MediaKind>
   details: boolean
   setDetails: (v: boolean) => void
 }) {
@@ -236,21 +235,21 @@ function FilePreview({
         // The name still gives us a viewer to try in that case.
       }
       if (controller.signal.aborted) return
-      const resolved = detected ?? mediaKind(entry.name)
-      observed.set(entry.url, resolved)
+      const resolved = detected ?? observed.get(entry) ?? mediaKind(entry.name)
+      if (detected) observed.set(entry, resolved)
       setKind(resolved)
     }
     void identify()
     return () => controller.abort()
-  }, [entry.url, entry.name, observed])
+  }, [entry, observed])
 
   // Keep navigation available while the next file's signature is still loading.
-  const navigationKind = kind ?? observed.get(entry.url) ?? mediaKind(entry.name)
+  const navigationKind = kind ?? observed.get(entry) ?? mediaKind(entry.name)
   const visual = navigationKind === 'image' || navigationKind === 'video'
   const siblings = entries.filter((e) => {
     if (e.directory) return false
     if (e.url === entry.url) return true
-    const other = observed.get(e.url) ?? mediaKind(e.name)
+    const other = observed.get(e) ?? mediaKind(e.name)
     return visual ? other === 'image' || other === 'video' : other === navigationKind
   })
   if (!siblings.some((e) => e.url === entry.url)) siblings.push(entry)
@@ -423,7 +422,7 @@ function FilePreview({
             currentKind={kind}
             onOpenAs={(next) => {
               if (next === 'other') return
-              observed.set(entry.url, next)
+              observed.set(entry, next)
               setError('')
               setMode('preview')
               setKind(next)

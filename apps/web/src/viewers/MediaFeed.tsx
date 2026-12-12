@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react'
 import type { Entry, LocationRef, Place } from '../sources'
+import type { ObservedKinds } from '../sources/fileQuery'
 import { Modal } from '../locations/Modal'
 import { FullscreenButton, FullscreenControls, useFullscreen } from './FullscreenButton'
 import { DownloadButton } from './DownloadButton'
@@ -37,6 +38,7 @@ const filters = [
 ] as const
 
 export function MediaFeed({
+  observed,
   preferences,
   place,
   root,
@@ -47,6 +49,7 @@ export function MediaFeed({
   onUnauthorized,
   error,
 }: {
+  observed: ObservedKinds
   preferences: ViewerPreferences
   place: Place
   root: LocationRef
@@ -66,7 +69,14 @@ export function MediaFeed({
   const [interval, setIntervalSeconds] = useState(preferences.interval)
   const [paused, setPaused] = useState(false)
   const [url, setUrl] = useState(start?.entry.url)
-  const { items, loading, skipped } = useMediaFeed(place, root, entries, deep, onUnauthorized)
+  const { items, loading, skipped } = useMediaFeed(
+    place,
+    root,
+    entries,
+    deep,
+    observed,
+    onUnauthorized,
+  )
   const player = useRef<HTMLMediaElement>(null)
   const playback = useRef<Playback>({ muted: preferences.muted, volume: 1, rate: 1 })
   const rail = useRef<HTMLDivElement>(null)

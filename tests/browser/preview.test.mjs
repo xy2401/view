@@ -287,6 +287,28 @@ test('a PDF named .jpg opens in the PDF viewer and renders its real page', async
   assert(!responses.some((r) => r.path.startsWith(modelDir)))
 })
 
+test('filters and the feed honor the preview signatures of an extensionless image and a renamed PDF', async (t) => {
+  const { page } = await openFolder(t)
+  page.setDefaultTimeout(6000)
+  const main = page.getByRole('main')
+  await main.getByRole('button', { name: /document\.jpg/ }).click()
+  await page.getByText('第 1 / 1 页', { exact: true }).waitFor()
+  await main.getByRole('button', { name: /photo/ }).click()
+  await assertDecodedPng(page, image)
+  await main.getByRole('button', { name: '媒体流', exact: true }).click()
+  const feed = page.getByRole('dialog', { name: '媒体流' })
+  await feed.getByRole('img', { name: 'photo' }).waitFor()
+  await feed.getByRole('button', { name: '播放列表' }).click()
+  const list = feed.getByRole('navigation', { name: '媒体播放列表' })
+  await list.getByText('photo', {exact:true}).waitFor()
+  assert.equal(await list.getByText(pdf, {exact:true}).count(), 0)
+  await feed.getByRole('button', { name: '退出媒体流' }).click()
+  await page.getByLabel('筛选文件类型').selectOption('image')
+  assert.deepEqual(await main.locator('[data-entry-url]').evaluateAll(items => items.map(e => e.title)), [image])
+  await page.getByLabel('筛选文件类型').selectOption('pdf')
+  assert.deepEqual(await main.locator('[data-entry-url]').evaluateAll(items => items.map(e => e.title)), [pdf])
+})
+
 test('an extensionless PNG decodes and Magika identifies it on demand from two 4 KiB ranges', async (t) => {
   const { page, responses } = await openFolder(t)
   await page.getByRole('button', { name: /photo/ }).click()

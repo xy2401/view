@@ -8,6 +8,7 @@ import {
   matchQuery,
   types,
   type FileQuery,
+  type ObservedKinds,
 } from '../sources/fileQuery'
 import type { TreeRow } from './useTree'
 
@@ -29,6 +30,7 @@ export function useFileSearch(
   entries: Entry[],
   tree: TreeRow[],
   query: FileQuery,
+  observed: ObservedKinds,
   onUnauthorized: () => void,
 ) {
   const [state, setState] = useState<SearchState>(empty)
@@ -102,7 +104,7 @@ export function useFileSearch(
   const current = query.recursive && state.root === root ? state : empty
   const rows = useMemo(() => {
     if (!active) return tree
-    const matches = matchQuery(query)
+    const matches = matchQuery(query, observed)
     const next = tree
       .filter((r) => !r.parents.length && matches(r.entry))
       .map((r) => ({ ...r, result: true, branch: undefined }) as TreeRow)
@@ -112,7 +114,7 @@ export function useFileSearch(
       next.sort((a, b) => compare(a.entry, b.entry))
     }
     return next
-  }, [active, tree, query, current.results])
+  }, [active, tree, query, current.results, observed])
   // A restored recursive search has one render before the scan effect starts.
   const starting = query.recursive && !!entries.length && state.root !== root
   return { ...current, rows, active, starting, stop: () => stop.current() }

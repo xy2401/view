@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
-import { mediaKind } from '../browser/Files'
+import { mediaKind, type ObservedKinds } from '../sources/fileQuery'
 import { listEntries, type Entry, type LocationRef, type Place } from '../sources'
 
 export type FeedKind = 'image' | 'video' | 'audio'
 export type FeedStart = { entry: Entry; siblings: Entry[]; folder: string }
 export type FeedItem = FeedStart & { kind: FeedKind }
 
-export function asMedia(item: FeedStart): FeedItem | null {
-  const kind = mediaKind(item.entry.name)
+export function asMedia(item: FeedStart, observed: ObservedKinds): FeedItem | null {
+  const kind = observed.get(item.entry) ?? mediaKind(item.entry.name)
   return !item.entry.directory && (kind === 'image' || kind === 'video' || kind === 'audio')
     ? { ...item, kind }
     : null
@@ -19,6 +19,7 @@ export function useMediaFeed(
   root: LocationRef,
   entries: Entry[],
   deep: boolean,
+  observed: ObservedKinds,
   onUnauthorized: () => void,
 ) {
   const [result, setResult] = useState<{ items: FeedItem[]; loading: boolean; skipped: number }>({
@@ -40,7 +41,7 @@ export function useMediaFeed(
         if (entry.directory) {
           if (deep) pending.push({ location: entry, path: folder + ' / ' + entry.name })
         } else {
-          const item = asMedia({ entry, siblings, folder })
+          const item = asMedia({ entry, siblings, folder }, observed)
           if (item) items.push(item)
         }
       }
@@ -85,6 +86,6 @@ export function useMediaFeed(
     }
     void scan()
     return () => controller.abort()
-  }, [place, root, entries, deep, onUnauthorized])
+  }, [place, root, entries, deep, observed, onUnauthorized])
   return result
 }

@@ -52,6 +52,22 @@ export function mediaKind(name: string): MediaKind {
   return byExtension.get(suffix(name)) ?? 'other'
 }
 
+// Only remember files the user has actually previewed in this directory.
+// A fresh scan may produce new entry objects or a new DAV playback handle.
+export class ObservedKinds {
+  private files = new Map<string, { kind: MediaKind; size?: number; modified?: string }>()
+
+  get(entry: Entry) {
+    const file = this.files.get(entry.sourceUrl ?? entry.url)
+    if (file && file.size === entry.size && file.modified === entry.modified) return file.kind
+  }
+
+  set(entry: Entry, kind: MediaKind) {
+    const { size, modified } = entry
+    this.files.set(entry.sourceUrl ?? entry.url, { kind, size, modified })
+  }
+}
+
 export const types = {
   all: '全部类型',
   folder: '文件夹',
@@ -75,7 +91,7 @@ export const initialQuery: FileQuery = {
   descending: false,
 }
 
-export function matchQuery(query: FileQuery) {
+export function matchQuery(query: FileQuery, observed: ObservedKinds) {
   const words = query.text.trim().normalize().toLowerCase().split(/\s+/).filter(Boolean)
   return (item: Entry) => {
     const name = item.name.normalize().toLowerCase()
@@ -83,9 +99,7 @@ export function matchQuery(query: FileQuery) {
     if (query.kind === 'all') return true
     const kind = item.directory
       ? 'folder'
-      : /\.(?:tiff?|heic|heif)$/i.test(name)
-        ? 'image'
-        : mediaKind(name)
+      : (observed.get(item) ?? (/\.(?:tiff?|heic|heif)$/i.test(name) ? 'image' : mediaKind(name)))
     return kind === query.kind || (query.kind === 'document' && (kind === 'text' || kind === 'pdf'))
   }
 }

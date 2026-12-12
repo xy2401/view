@@ -38,7 +38,7 @@ import { FileFilters, useFileSearch } from './browser/FileFilters'
 import { useBrowseHistory, clearViews, type Visit, type Section } from './browser/useBrowseHistory'
 import { useRecent, Recent, type RecentItem } from './browser/Recent'
 import { clearProgress } from './viewers/progress'
-import { initialQuery, type FileQuery } from './sources/fileQuery'
+import { initialQuery, ObservedKinds, type FileQuery } from './sources/fileQuery'
 import {
   listEntries,
   normalizeRemoteUrl,
@@ -296,12 +296,14 @@ export default function App() {
     setRootLoading(false)
   }, [setMobilePreview, resetNavigation])
   const tree = useTree(directory?.place, entries, sessionLost, query)
+  const observed = useMemo(() => new ObservedKinds(), [directory, dirVersion, showDavLogin])
   const search = useFileSearch(
     directory?.place,
     current?.url,
     entries,
     tree.rows,
     query,
+    observed,
     sessionLost,
   )
   const rows = search.rows
@@ -548,7 +550,16 @@ export default function App() {
     }
     returning.current = null
     if (!pendingFavorite.current) document.querySelector('.file-scroll')?.scrollTo(0, saved.top)
-  }, [returning, directory, ready, rows, selected, query.recursive, search.starting, search.scanning])
+  }, [
+    returning,
+    directory,
+    ready,
+    rows,
+    selected,
+    query.recursive,
+    search.starting,
+    search.scanning,
+  ])
 
   // Re-resolve favorites and recent files through the listing, including after a fresh WebDAV login.
   useEffect(() => {
@@ -921,6 +932,7 @@ export default function App() {
   )
   const inspector = !canPreview ? null : file ? (
     <Preview
+      observed={observed}
       preferences={panes.prefs.viewer}
       onCheckerboard={(checkerboard) =>
         panes.set((p) => ({ ...p, viewer: { ...p.viewer, checkerboard } }))
@@ -1098,11 +1110,14 @@ export default function App() {
                   setError('')
                   setFeed({
                     start: file
-                      ? asMedia({
-                          entry: file,
-                          siblings: directoryEntries,
-                          folder: parent?.name ?? current.name,
-                        })
+                      ? asMedia(
+                          {
+                            entry: file,
+                            siblings: directoryEntries,
+                            folder: parent?.name ?? current.name,
+                          },
+                          observed,
+                        )
                       : null,
                   })
                 }}
@@ -1324,6 +1339,7 @@ export default function App() {
       </div>
       {feed && directory && current && (
         <MediaFeed
+          observed={observed}
           preferences={panes.prefs.viewer}
           place={directory.place}
           root={current}

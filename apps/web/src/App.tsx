@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
 import {
   ArrowRight,
   ChevronRight,
@@ -9,6 +17,7 @@ import {
   Globe2,
   Grid2X2,
   HardDrive,
+  History,
   KeyRound,
   LayoutDashboard,
   Link,
@@ -26,6 +35,9 @@ import { useThumbnailZoom } from './browser/ThumbnailZoom'
 import { findDirectory, type Directory } from './browser/navigation'
 import { useTree, type TreeRow } from './browser/useTree'
 import { FileFilters, useFileSearch } from './browser/FileFilters'
+import { useBrowseHistory, clearViews, type Visit, type Section } from './browser/useBrowseHistory'
+import { useRecent, Recent, type RecentItem } from './browser/Recent'
+import { clearProgress } from './viewers/progress'
 import { initialQuery, type FileQuery } from './sources/fileQuery'
 import {
   listEntries,
@@ -212,7 +224,7 @@ export default function App() {
   const [desktop, setDesktop] = useState<DesktopState | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [directory, setDirectory] = useState<Directory | null>(null)
-  const [section, setSection] = useState<'home' | 'sharing' | 'favorites'>('home')
+  const [section, setSection] = useState<Section>('home')
   const [entries, setEntries] = useState<Entry[]>([])
   const [query, setQuery] = useState(initialQuery)
   const [loading, setLoading] = useState(true)
@@ -262,7 +274,15 @@ export default function App() {
   const { set: setPanePrefs, setDrawer, setMobilePreview } = panes
   const current = directory?.trail.at(-1)
   const showDavLogin = !!directory && davChallenge?.directory === directory
+  const ready = !!directory && !loading && !locked && !dirError && !showDavLogin
+  const history = useBrowseHistory(
+    { directory, section, query, layout: panes.prefs.layout },
+    selected,
+    ready,
+  )
+  const { leave, returning, reset: resetNavigation } = history
   const sessionLost = useCallback(() => {
+    resetNavigation()
     pendingFavorite.current = null
     setFeed(null)
     setSection('home')
@@ -274,7 +294,7 @@ export default function App() {
     setMobilePreview(false)
     setEntries([])
     setRootLoading(false)
-  }, [setMobilePreview])
+  }, [setMobilePreview, resetNavigation])
   const tree = useTree(directory?.place, entries, sessionLost, query)
   const search = useFileSearch(
     directory?.place,
@@ -304,6 +324,7 @@ export default function App() {
   const file = selected && !selected.directory ? selected : null
   const parent = selectedRow?.parents.at(-1)
   const directoryEntries = selectedRow?.siblings ?? entries
+  const recent = useRecent(mode, directory, file, selectedRow, ready)
   function changeQuery(next: FileQuery) {
     if (
       next.text !== query.text ||
@@ -318,7 +339,8 @@ export default function App() {
     setQuery(next)
   }
 
-  function home(next: typeof section = 'home') {
+  function home(next: Section = 'home', visit?: Visit) {
+    leave(null, next, visit)
     setQuery(initialQuery)
     pendingFavorite.current = null
     setFeed(null)
@@ -337,9 +359,19 @@ export default function App() {
   }
 
   const navigate = useCallback(
-    (next: Directory, target?: Entry, fromChild?: Entry) => {
+    (next: Directory, target?: Entry, fromChild?: Entry, visit?: Visit) => {
+      const saved = leave(next, 'home', visit)
       stop()
-      setQuery((q) => ({ ...initialQuery, sort: q.sort, descending: q.descending }))
+      setQuery(
+        (q) =>
+          visit?.query ?? {
+            ...initialQuery,
+            sort: saved?.sort ?? q.sort,
+            descending: saved?.descending ?? q.descending,
+          },
+      )
+      const layout = visit?.layout ?? saved?.layout
+      if (layout) setPanePrefs((p) => (p.layout === layout ? p : { ...p, layout }))
       pendingFavorite.current = null
       setFeed(null)
       returnFocus.current = target?.url ?? fromChild?.url ?? null
@@ -357,7 +389,7 @@ export default function App() {
       setDirError('')
       setLoading(true)
     },
-    [stop, setDrawer, setMobilePreview, setPanePrefs],
+    [leave, stop, setDrawer, setMobilePreview, setPanePrefs],
   )
 
   const open = useCallback(
@@ -502,22 +534,41 @@ export default function App() {
     return () => controller.abort()
   }, [directory, current, mode, dirVersion, sessionLost, clear, remember, setMobilePreview])
 
-  // Re-resolve favorites through the listing, including after a fresh WebDAV login.
+  // Restore offsets only after the real list is mounted. Look up the fresh
+  // entry so historical handles never get passed to the preview.
+  useLayoutEffect(() => {
+    const saved = returning.current
+    if (!saved || (directory && !ready)) return
+    if (directory && saved.selected && !selected && !pendingFavorite.current) {
+      const row = rows.find(({ entry }) => (entry.sourceUrl ?? entry.url) === saved.selected)
+      if (row) {
+        returnFocus.current = row.entry.url
+        setSelected(row.entry)
+      } else if (query.recursive && search.scanning) return
+    }
+    returning.current = null
+    if (!pendingFavorite.current) document.querySelector('.file-scroll')?.scrollTo(0, saved.top)
+  }, [returning, directory, ready, rows, selected, query.recursive, search.scanning])
+
+  // Re-resolve favorites and recent files through the listing, including after a fresh WebDAV login.
   useEffect(() => {
     if (!pendingFavorite.current || loading || showDavLogin || dirError) return
     const target = entries.find(
-      (e) => !e.directory && (e.sourceUrl ?? e.url) === pendingFavorite.current,
+      (e) =>
+        !e.directory &&
+        (directory?.place.kind === 'local' ? e.name : (e.sourceUrl ?? e.url)) ===
+          pendingFavorite.current,
     )
     pendingFavorite.current = null
     if (!target) {
-      setError('此目录中已找不到收藏的文件。')
+      setError('此目录中已找不到该文件。')
       return
     }
     returnFocus.current = target.url
     setSelected(target)
     setPanePrefs((p) => ({ ...p, preview: true }))
     setMobilePreview(true)
-  }, [entries, loading, showDavLogin, dirError, setPanePrefs, setMobilePreview])
+  }, [entries, directory, loading, showDavLogin, dirError, setPanePrefs, setMobilePreview])
 
   async function run(action: () => Promise<unknown>) {
     if (running.current) return
@@ -545,6 +596,7 @@ export default function App() {
   function removePlace(p: Place) {
     try {
       savePlaces(places.filter((v) => v.url !== p.url || v.kind !== p.kind))
+      resetNavigation()
       if (p.kind === 'webdav') closeDavSession(p.url)
     } catch {
       setError('浏览器无法保存位置，请检查存储权限。')
@@ -588,6 +640,34 @@ export default function App() {
     }
     navigate({ ...directory, trail: [...directory.trail, ...row.parents, row.entry] })
   }
+  function travel(direction: 'back' | 'forward') {
+    if (locked) return
+    const previous = history.move(direction)
+    if (!previous) return
+    if (!previous.directory) return home(previous.section, previous)
+    if (previous.directory.place !== directory?.place) clear()
+    navigate(previous.directory, undefined, undefined, previous)
+  }
+  function openRecent(item: RecentItem) {
+    void run(async () => {
+      const available = [...places, ...opened, ...(desktop?.shares.map(localPlace) ?? [])]
+      let next = findDirectory(
+        item.folder,
+        available.filter((p) => p.kind === item.kind),
+      )
+      if (!next && item.kind === 'local' && bridge) {
+        const location = await bridge.openFolder(item.folder)
+        if (!location) return
+        const place = localPlace(location)
+        setOpened((prev) => [place, ...prev.filter((p) => p.url !== place.url)])
+        next = findDirectory(item.folder, [place])
+      }
+      if (!next) throw new Error('请先重新打开原位置。')
+      clear()
+      navigate(next)
+      pendingFavorite.current = item.file ?? null
+    })
+  }
   function select(row: TreeRow) {
     if (panes.phone && row.entry.directory) return enter(row)
     returnFocus.current = null
@@ -610,19 +690,45 @@ export default function App() {
     }
     const url = returnFocus.current
     if (!url || expanded || loading || (panes.phone && panes.preview)) return
-    const target = document.querySelector<HTMLButtonElement>(
-      '[data-entry-url="' + CSS.escape(url) + '"]',
-    )
-    if (target) {
+    const selector = '[data-entry-url="' + CSS.escape(url) + '"]'
+    function focusRow() {
+      if (returnFocus.current !== url) return true
+      const target = document.querySelector<HTMLButtonElement>(selector)
+      if (!target) return false
       target.focus({ preventScroll: true })
       target.scrollIntoView({ block: 'nearest' })
       returnFocus.current = null
+      return true
     }
+    if (focusRow()) return
+    // The row may not exist until the windowed list has scrolled to its saved offset.
+    const list = document.querySelector('.file-bands')
+    if (!list || !selectedRow) return
+    const observer = new MutationObserver(() => {
+      if (focusRow()) observer.disconnect()
+    })
+    observer.observe(list, { childList: true, subtree: true })
+    return () => observer.disconnect()
   }, [expanded, loading, selected, rows, panes.phone, panes.preview, previewFullscreen])
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (event.defaultPrevented) return
       const dialog = document.querySelector('dialog[open]')
+      if (
+        !locked &&
+        !expanded &&
+        !dialog &&
+        !previewFullscreen &&
+        event.altKey &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.shiftKey &&
+        (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+      ) {
+        event.preventDefault()
+        if (!event.repeat) travel(event.key === 'ArrowLeft' ? 'back' : 'forward')
+        return
+      }
       if (event.key !== 'Escape') return fullscreenShortcut(event, dialog, setError)
       const full = document.fullscreenElement
       // In Electron, pop just the active fullscreen layer before dismissing its container.
@@ -780,6 +886,20 @@ export default function App() {
           </span>
         </button>
       )}
+      {!locked && mode && (
+        <button
+          className="nav-item"
+          aria-label="浏览历史"
+          aria-current={section === 'history' ? 'page' : undefined}
+          onClick={() => home('history')}
+        >
+          <History />
+          <span>
+            <strong>浏览历史</strong>
+            <small>最近打开 · {recent.items.length} 项</small>
+          </span>
+        </button>
+      )}
       <h2 className="sidebar-label">
         {bridge ? '收藏的文件夹' : mode === 'hosted' ? '共享文件夹' : '已添加的位置'}
       </h2>
@@ -885,6 +1005,8 @@ export default function App() {
             onPreview={() => panes.setPreview(!panes.preview)}
             onAdd={() => add()}
             onAddress={submitAddress}
+            onBack={!locked && history.canBack ? () => travel('back') : undefined}
+            onForward={!locked && history.canForward ? () => travel('forward') : undefined}
             onUp={() => crumb((directory?.trail.length ?? 1) - 2)}
             onRefresh={refresh}
             onOpenFile={() =>
@@ -938,7 +1060,9 @@ export default function App() {
                       ? '共享管理'
                       : section === 'favorites'
                         ? '我的收藏'
-                        : '文件位置'}
+                        : section === 'history'
+                          ? '浏览历史'
+                          : '文件位置'}
                 </h1>
               )}
             </div>
@@ -1078,6 +1202,19 @@ export default function App() {
               <Sharing state={desktop} busy={busy} run={run} />
             )}
             {!locked && mode && section === 'favorites' && <Favorites items={favorites} />}
+            {!locked && mode && section === 'history' && (
+              <Recent
+                items={recent.items}
+                onOpen={openRecent}
+                onRemove={recent.remove}
+                onClear={() => {
+                  recent.clear()
+                  resetNavigation()
+                  clearProgress()
+                  clearViews()
+                }}
+              />
+            )}
             {!locked &&
               mode &&
               !directory &&
@@ -1165,11 +1302,13 @@ export default function App() {
           <span>
             {section === 'favorites'
               ? favorites.length + ' 项收藏'
-              : section === 'sharing'
-                ? '共享管理'
-                : directory
-                  ? entries.length + ' 个项目'
-                  : places.length + ' 个位置'}
+              : section === 'history'
+                ? recent.items.length + ' 条记录'
+                : section === 'sharing'
+                  ? '共享管理'
+                  : directory
+                    ? entries.length + ' 个项目'
+                    : places.length + ' 个位置'}
           </span>
           {!search.active && tree.rows.length > entries.length && (
             <span>展开后 {tree.rows.length} 项</span>

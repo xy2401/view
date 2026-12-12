@@ -246,6 +246,7 @@ export function Files({
       onClick: (event: MouseEvent<HTMLButtonElement>) =>
         event.detail > 1 ? onOpen(row) : onSelect(row),
       onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => {
+        if (event.altKey || event.metaKey || event.ctrlKey) return
         const key = event.key
         if (key === 'Enter') {
           event.preventDefault()

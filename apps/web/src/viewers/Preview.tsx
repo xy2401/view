@@ -8,12 +8,16 @@ import { ImagePreview } from './ImagePreview'
 import { FullscreenButton, FullscreenControls, useFullscreen } from './FullscreenButton'
 import { DownloadButton } from './DownloadButton'
 import { MediaPlayer } from './MediaPlayer'
+import { progressId, readProgress, saveProgress } from './progress'
 import type { OpenMode, ViewerPreferences } from '../settings/preferences'
 
 const Pdf = lazy(() => import('./Pdf'))
 const Markdown = lazy(() => import('./Markdown'))
 const textLimit = 256 * 1024
-function TextPreview({ url, markdown }: { url: string; markdown: boolean }) {
+function TextPreview({ entry, markdown }: { entry: Entry; markdown: boolean }) {
+  const url = entry.url
+  const id = progressId(entry, markdown ? 'markdown' : 'text')
+  const container = useRef<HTMLDivElement>(null)
   const [text, setText] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [truncated, setTruncated] = useState(false)
@@ -45,9 +49,54 @@ function TextPreview({ url, markdown }: { url: string; markdown: boolean }) {
     })
     return () => controller.abort()
   }, [url])
+  useLayoutEffect(() => {
+    const node = container.current
+    if (text == null || !node) return
+    const saved = readProgress(id)
+    let restored = false
+    let timer: number | undefined
+    function restore() {
+      const range = node!.scrollHeight - node!.clientHeight
+      if (
+        restored ||
+        !node!.clientHeight ||
+        !range ||
+        (markdown && !node!.querySelector('article'))
+      )
+        return
+      node!.scrollTop = saved * range
+      restored = true
+    }
+    const observer = new MutationObserver(restore)
+    observer.observe(node, { childList: true, subtree: true })
+    const size = new ResizeObserver(restore)
+    size.observe(node)
+    restore()
+    let fraction = saved
+    function save() {
+      clearTimeout(timer)
+      if (restored) saveProgress(id, fraction)
+    }
+    function scroll() {
+      const range = node!.scrollHeight - node!.clientHeight
+      if (!restored || range <= 0 || !node!.clientHeight) return
+      fraction = Math.min(1, node!.scrollTop / range)
+      clearTimeout(timer)
+      timer = window.setTimeout(save, 350)
+    }
+    node.addEventListener('scroll', scroll)
+    window.addEventListener('pagehide', save)
+    return () => {
+      save()
+      observer.disconnect()
+      size.disconnect()
+      node.removeEventListener('scroll', scroll)
+      window.removeEventListener('pagehide', save)
+    }
+  }, [id, text, markdown])
   if (error) return <p role="alert">{error}</p>
   return (
-    <div className="text-preview">
+    <div className="text-preview" ref={container}>
       {truncated && <p>显示前 256 KB</p>}
       {markdown && text !== null ? (
         <Suspense fallback="正在排版…">
@@ -229,6 +278,7 @@ function FilePreview({
       tabIndex={-1}
       aria-label={'预览 ' + entry.name}
       onKeyDown={(e) => {
+        if (e.altKey || e.metaKey || e.ctrlKey) return
         const target = e.target as HTMLElement
         if (target.closest('dialog, video, audio, input, select, textarea')) return
         if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
@@ -312,7 +362,7 @@ function FilePreview({
         {mode === 'hex' ? (
           <HexPreview url={entry.url} />
         ) : mode === 'source' ? (
-          <TextPreview url={entry.url} markdown={false} />
+          <TextPreview key="source" entry={entry} markdown={false} />
         ) : error ? (
           <p className="stage-message" role="alert">
             {error}
@@ -342,10 +392,10 @@ function FilePreview({
           />
         ) : kind === 'pdf' ? (
           <Suspense fallback={<p role="status">正在读取 PDF…</p>}>
-            <Pdf url={entry.url} />
+            <Pdf url={entry.url} progressKey={progressId(entry, 'pdf')} />
           </Suspense>
         ) : kind === 'text' ? (
-          <TextPreview url={entry.url} markdown={isMarkdown} />
+          <TextPreview key="preview" entry={entry} markdown={isMarkdown} />
         ) : (
           <div className="stage-message">
             <FileIcon entry={entry} />

@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
+import { progressId, readProgress, saveProgress } from './progress'
 import { Captions, FilePlus2, Music2 } from 'lucide-react'
 import type { Entry } from '../sources'
 import { readSubtitles, subtitleChoices, subtitleExtensions } from '../sources/subtitles'
@@ -41,6 +42,49 @@ export function MediaPlayer({
   const options = useMemo(() => subtitleChoices(entry.name, siblings), [entry.name, siblings])
   const selected = choice ?? (autoSubtitles && options[0]?.rank < 3 ? options[0].url : '')
   const source = selected === 'manual' ? manual : siblings.find((e) => e.url === selected)
+  const progress = progressId(entry, 'media')
+
+  // Only the foreground player owns progress when the feed covers a preview.
+  useLayoutEffect(() => {
+    if (!progress || suspended) return
+    const element = media.current!
+    let ready = false,
+      last = 0
+    function restore() {
+      if (ready || !Number.isFinite(element.duration) || !element.duration) return
+      const saved = readProgress(progress)
+      ready = true
+      if (saved > 0 && saved < element.duration) element.currentTime = saved
+      else if (element.paused && !saved) element.currentTime = 0
+    }
+    function save() {
+      if (!ready) return
+      last = performance.now()
+      saveProgress(
+        progress,
+        element.ended || element.currentTime >= element.duration ? 0 : element.currentTime,
+      )
+    }
+    const tick = () => {
+      if (performance.now() - last > 3000) save()
+    }
+    if (element.readyState >= 1) restore()
+    element.addEventListener('loadedmetadata', restore)
+    element.addEventListener('timeupdate', tick)
+    element.addEventListener('pause', save)
+    element.addEventListener('seeked', save)
+    element.addEventListener('ended', save)
+    window.addEventListener('pagehide', save)
+    return () => {
+      save()
+      element.removeEventListener('loadedmetadata', restore)
+      element.removeEventListener('timeupdate', tick)
+      element.removeEventListener('pause', save)
+      element.removeEventListener('seeked', save)
+      element.removeEventListener('ended', save)
+      window.removeEventListener('pagehide', save)
+    }
+  }, [media, progress, suspended])
 
   useEffect(() => {
     const element = media.current!
@@ -74,7 +118,8 @@ export function MediaPlayer({
       const cues = Array.from(subtitles.activeCues ?? [])
       if (!cues.length && element.paused) {
         for (const cue of Array.from(subtitles.cues ?? [])) {
-          if (cue.startTime <= element.currentTime && element.currentTime < cue.endTime) cues.push(cue)
+          if (cue.startTime <= element.currentTime && element.currentTime < cue.endTime)
+            cues.push(cue)
         }
       }
       setCaption(cues.map((cue) => (cue as VTTCue).getCueAsHTML().textContent).join('\n'))

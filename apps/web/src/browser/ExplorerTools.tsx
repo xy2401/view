@@ -1,6 +1,8 @@
 import { useState } from 'react'
 import {
   ArrowUp,
+  ArrowLeft,
+  ArrowRight,
   File,
   Folder,
   FolderOpen,
@@ -29,6 +31,8 @@ export function ExplorerTools({
   onAdd,
   onAddress,
   onUp,
+  onBack,
+  onForward,
   onRefresh,
 }: {
   directory: Directory | null
@@ -45,6 +49,8 @@ export function ExplorerTools({
   onAdd: () => void
   onAddress: (address: string) => void
   onUp: () => void
+  onBack?: () => void
+  onForward?: () => void
   onRefresh: () => void
 }) {
   const address = directory ? addressOf(directory) : ''
@@ -59,6 +65,24 @@ export function ExplorerTools({
         onClick={onSources}
       >
         <PanelLeft />
+      </button>
+      <button
+        className="icon-btn"
+        aria-label="后退"
+        title="后退（Alt + ←）"
+        disabled={!onBack}
+        onClick={onBack}
+      >
+        <ArrowLeft />
+      </button>
+      <button
+        className="icon-btn"
+        aria-label="前进"
+        title="前进（Alt + →）"
+        disabled={!onForward}
+        onClick={onForward}
+      >
+        <ArrowRight />
       </button>
       <button
         className="icon-btn"

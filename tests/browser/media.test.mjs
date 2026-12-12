@@ -324,3 +324,35 @@ test('audio displays synchronized LRC lyrics and clears them when switched off',
   await page.getByLabel('字幕', { exact: true }).selectOption('')
   await page.getByText('第二行').waitFor({ state: 'hidden' })
 })
+
+test('video resumes from the stored time and reaching the end clears progress', async (t) => {
+  const page = await open(t)
+  await button(page, '展开 album').click()
+  const clip = page.locator('button.entry-row').filter({ hasText: 'clip.webm' })
+  await clip.click()
+  await page.waitForFunction(() => document.querySelector('video')?.readyState >= 2)
+  await page.locator('video').evaluate((el) => {
+    el.currentTime = 1.2
+  })
+  await page.waitForFunction(() =>
+    JSON.parse(localStorage.getItem('view.reading.v1') ?? '[]').some(
+      (r) => Math.abs(r.value - 1.2) < 0.05,
+    ),
+  )
+  await page.reload()
+  await button(page, '浏览历史').click()
+  await page.locator('.location-open').filter({ hasText: 'clip.webm' }).click()
+  await page.waitForFunction(
+    () => Math.abs(document.querySelector('video')?.currentTime - 1.2) < 0.05,
+  )
+  await page.locator('video').evaluate(async (el) => {
+    el.muted = true
+    el.currentTime = el.duration - 0.2
+    await el.play()
+  })
+  await page.waitForFunction(
+    () =>
+      document.querySelector('video')?.ended &&
+      !JSON.parse(localStorage.getItem('view.reading.v1')).length,
+  )
+})

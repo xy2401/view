@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { hash, randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { supportsThumbnail } from '../sharing/thumbnail-types.mjs'
@@ -126,6 +126,7 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
       name: nameOf(target),
       directory: info.isDirectory(),
       url,
+      ...(info.isFile() ? { fileId: hash('sha256', target) } : {}),
       ...(info.isFile() && supportsThumbnail(target) ? { thumbnailUrl: url + '?thumbnail=1' } : {}),
       size: info.isFile() ? info.size : undefined,
       modified: info.mtime.toISOString(),

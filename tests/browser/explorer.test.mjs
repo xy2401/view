@@ -168,3 +168,124 @@ test('search, type filters and sorting work together and recursive search is can
   await page.setViewportSize({ width: 350, height: 760 })
   assert(await page.locator('.workspace').evaluate((e) => e.scrollWidth <= e.clientWidth))
 })
+
+test('back, forward, up and recent folders restore a virtual row, scroll position and layout', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.list = async (url) =>
+      url.endsWith('test/')
+        ? Array.from({ length: 2000 }, (_, i) => ({
+            name: 'Folder ' + i,
+            directory: true,
+            url: url + i + '/',
+          }))
+        : [{ name: 'child.txt', directory: false, url: url + 'child.txt' }]
+  })
+  const scroll = page.locator('.file-scroll')
+  const row = page.locator('[data-entry-url][title="Folder 1200"]')
+  const child = page.locator('[data-entry-url][title="child.txt"]')
+  const button = (name) => page.getByRole('button', { name, exact: true })
+  await page.locator('button.entry-row').first().waitFor()
+  await scroll.evaluate((e) => {
+    e.scrollTop = 1196 * 36
+  })
+  await row.click()
+  const top = await scroll.evaluate((e) => e.scrollTop)
+  await row.dblclick()
+  await child.waitFor()
+  await button('网格视图').click()
+  await button('后退').click()
+  await row.waitFor()
+  await page.waitForFunction(() => document.activeElement?.title === 'Folder 1200')
+  assert.equal(await scroll.evaluate((e) => e.scrollTop), top)
+  assert.equal(await button('列表视图').getAttribute('aria-pressed'), 'true')
+  await page.keyboard.press('Alt+ArrowRight')
+  await child.waitFor()
+  assert.equal(await button('网格视图').getAttribute('aria-pressed'), 'true')
+  await button('返回上一级').click()
+  await row.waitFor()
+  assert.equal(await row.getAttribute('aria-pressed'), 'true')
+  assert.equal(await scroll.evaluate((e) => e.scrollTop), top)
+  await page.reload()
+  await button('浏览历史').click()
+  await page.locator('.location-open').filter({ hasText: 'Folder 1200' }).click()
+  await child.waitFor()
+  assert.equal(await button('网格视图').getAttribute('aria-pressed'), 'true')
+  await button('浏览历史').click()
+  await button('清除历史').click()
+  await button('确认清除').click()
+  await page.getByText('暂无浏览历史').waitFor()
+  assert(await button('后退').isDisabled())
+})
+
+function twoPagePdf() {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>',
+    ...Array(2).fill('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << >> >>'),
+  ]
+  let data = '%PDF-1.4\n'
+  const offsets = objects.map((object, i) => {
+    const start = data.length
+    data += i + 1 + ' 0 obj\n' + object + '\nendobj\n'
+    return String(start).padStart(10, '0') + ' 00000 n \n'
+  })
+  const start = data.length
+  return (
+    data +
+    'xref\n0 5\n0000000000 65535 f \n' +
+    offsets.join('') +
+    'trailer\n<< /Root 1 0 R /Size 5 >>\nstartxref\n' +
+    start +
+    '\n%%EOF\n'
+  )
+}
+
+test('recent files reopen PDF pages and text/Markdown progress across refresh, and clear erases it', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.list = async () =>
+      ['book.pdf', 'long.txt', 'notes.md'].map((name) => ({
+        name,
+        directory: false,
+        url: location.origin + '/docs/' + name,
+        fileId: 'stable-' + name,
+        size: 10000,
+      }))
+  })
+  await page.route('**/docs/*', (route) =>
+    route.request().url().endsWith('.pdf')
+      ? route.fulfill({ contentType: 'application/pdf', body: twoPagePdf() })
+      : route.fulfill({ contentType: 'text/plain', body: 'Long paragraph\n\n'.repeat(1000) }),
+  )
+  const choose = (name) => page.locator('[data-entry-url]').filter({ hasText: name }).click()
+  await choose('book.pdf')
+  await page.getByRole('button', { name: '下一页' }).click()
+  await page.getByText('第 2 / 2 页').waitFor()
+  for (const name of ['long.txt', 'notes.md']) {
+    await choose(name)
+    const text = page.locator('.text-preview')
+    await page.waitForFunction(() => document.querySelector('.text-preview')?.scrollHeight > 5000)
+    await text.evaluate((el) => {
+      el.scrollTop = 1800
+    })
+    await page.waitForFunction(() =>
+      JSON.parse(localStorage.getItem('view.reading.v1') ?? '[]').some(
+        (r) =>
+          r.id.includes(document.querySelector('.preview-heading h2').innerText) && r.value > 0,
+      ),
+    )
+  }
+  await page.reload()
+  await page.getByRole('button', { name: '浏览历史' }).click()
+  await page.locator('.location-open').filter({ hasText: 'book.pdf' }).click()
+  await page.getByText('第 2 / 2 页').waitFor()
+  for (const name of ['long.txt', 'notes.md']) {
+    await choose(name)
+    await page.waitForFunction(
+      () => Math.abs(document.querySelector('.text-preview')?.scrollTop - 1800) < 2,
+    )
+  }
+  await page.getByRole('button', { name: '浏览历史' }).click()
+  await page.getByRole('button', { name: '清除历史' }).click()
+  await page.getByRole('button', { name: '确认清除' }).click()
+  assert.equal(await page.evaluate(() => localStorage.getItem('view.reading.v1')), null)
+})

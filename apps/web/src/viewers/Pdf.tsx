@@ -8,10 +8,11 @@ import {
 } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { localPdfSource } from './localPdfRange'
+import { readProgress, saveProgress } from './progress'
 
 GlobalWorkerOptions.workerSrc = workerUrl
 
-export default function Pdf({ url }: { url: string }) {
+export default function Pdf({ url, progressKey }: { url: string; progressKey: string }) {
   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null)
   const [page, setPage] = useState(1)
   const [error, setError] = useState('')
@@ -27,7 +28,8 @@ export default function Pdf({ url }: { url: string }) {
   }, [])
   useEffect(() => {
     container.current?.scrollTo(0, 0)
-  }, [page])
+    if (doc) saveProgress(progressKey, page === 1 ? 0 : page)
+  }, [page, doc, progressKey])
   useEffect(() => {
     const controller = new AbortController()
     let task: ReturnType<typeof getDocument> | undefined
@@ -48,14 +50,18 @@ export default function Pdf({ url }: { url: string }) {
       if (controller.signal.aborted) return
       task = getDocument({ ...source, isEvalSupported: false, useWasm: false })
       const result = await task.promise
-      if (!controller.signal.aborted) setDoc(result)
+      if (!controller.signal.aborted) {
+        const saved = readProgress(progressKey)
+        if (Number.isInteger(saved) && saved > 1 && saved <= result.numPages) setPage(saved)
+        setDoc(result)
+      }
     }
     void load().catch(fail)
     return () => {
       controller.abort()
       void task?.destroy()
     }
-  }, [url])
+  }, [url, progressKey])
 
   useEffect(() => {
     if (!doc || !container.current || !width) return

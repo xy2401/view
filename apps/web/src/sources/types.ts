@@ -12,6 +12,7 @@ export interface Entry extends LocationRef {
   directory: boolean
   // Stable listing URL when a WebDAV session uses a temporary playback URL.
   sourceUrl?: string
+  fileId?: string
   thumbnailUrl?: string
   size?: number
   modified?: string

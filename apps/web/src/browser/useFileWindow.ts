@@ -195,8 +195,12 @@ export function useFileWindow(
     if (!scroller.clientWidth) return
     const button = container.current!.querySelector<HTMLButtonElement>('[data-entry-url].selected')
     if (!button) {
-      scroller.scrollTop = Math.max(0, offsets[index] - 10)
-      setViewport((v) => ({ ...v, top: scroller.scrollTop }))
+      // A history restore can have already positioned the scroller before its scroll event.
+      const pos = scroller.scrollTop
+      if (offsets[index] > pos + height || offsets[index + 1] < pos)
+        scroller.scrollTop = Math.max(0, offsets[index] - 10)
+      const next = scroller.scrollTop
+      setViewport((v) => v.top === next ? v : { ...v, top: next })
       return
     }
     button.scrollIntoView({ block: 'nearest' })

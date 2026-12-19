@@ -34,7 +34,7 @@ import {
 } from '../sources/fileDetails'
 import { formats, isMediaKind, type Format } from '../sources/fileQuery'
 import type { ArchiveSource } from '../sources/archive'
-import type { ArchiveInfo, ArchiveLocation } from './packages'
+import type { ArchiveLocation, PackageInfo } from './packages'
 import { FileDetails } from './FileDetails'
 import { detectFormat, RegisteredView } from './registry'
 import { classifyPrefix, isTransportStream, readPrefix } from '../sources/detect'
@@ -166,7 +166,7 @@ export function TextPreview({ entry, markdown, onDetails }: { entry: Entry; mark
         </Suspense>
       ) : text &&
         text.length < 65536 &&
-        /\.(?:c|cc|cpp|css|go|h|html|ini|java|js|json|jsx|mjs|py|rs|sh|toml|ts|tsx|xml|ya?ml)$/i.test(
+        /\.(?:c|cc|cpp|css|go|h|html?|ini|java|js|json|jsx|mjs|ncx|opf|py|rels|rs|sh|toml|ts|tsx|xht(?:ml)?|xml|ya?ml)$/i.test(
           entry.name,
         ) ? (
         <Suspense fallback={<pre>{text}</pre>}>
@@ -234,13 +234,13 @@ interface FileState {
   registered?: Format
   mediaCrossOrigin?: 'anonymous'
   transportStream?: boolean
-  override?: OpenMode
+  override?: OpenMode | 'package'
   playback?: PlaybackInfo
   audio?: Omit<AudioInfo, 'image'>
   fields?: DetailFields
   extra?: DetailFields
   prefix?: Uint8Array
-  archive?: ArchiveInfo
+  packageInfo?: PackageInfo
   error?: string
   displayed: boolean
   playOnLoad: boolean
@@ -305,7 +305,7 @@ export function Preview(props: Props) {
   const stepping = useRef(false)
   const autoplay = useRef<string | null>(null)
   const { file, update } = useFileState(entry, autoplay.current)
-  const onArchiveInfo = useCallback((archive: ArchiveInfo) => update({ archive }), [update])
+  const onPackageInfo = useCallback((packageInfo: PackageInfo) => update({ packageInfo }), [update])
   const onDetails = useCallback((fields: DetailFields) => update({ fields }), [update])
   const onAudioInfo = useCallback((audio: Omit<AudioInfo, 'image'>) => update({ audio }), [update])
   const {
@@ -317,7 +317,7 @@ export function Preview(props: Props) {
     override,
     playback,
     audio,
-    archive,
+    packageInfo,
     error,
     displayed,
     playOnLoad,
@@ -503,7 +503,9 @@ export function Preview(props: Props) {
   }
 
   const format = kind === 'other' ? registered : undefined
-  const typeLabel = format ? formats[format].label : kind ? labels[kind] : '文件'
+  const zip = packageInfo && 'zip' in packageInfo ? packageInfo.zip : undefined
+  const activeZip = override === 'package' ? zip : undefined
+  const typeLabel = activeZip ? 'ZIP' : format ? formats[format].label : kind ? labels[kind] : '文件'
   const sizeLabel = entry.size !== undefined ? readableSize(entry.size) : ''
   const summary = [typeLabel, sizeLabel, metadata].filter(Boolean).join(' · ')
   const isMarkdown = /\.(md|markdown)$/i.test(entry.name)
@@ -574,9 +576,9 @@ export function Preview(props: Props) {
       </button>
     </div>
   )
-  function inspectAs(next: OpenMode) {
+  function inspectAs(next: OpenMode | 'package') {
     setDetails(false)
-    update({ override: next })
+    update({ override: next, packageInfo: next === 'hex' || next === 'source' ? undefined : packageInfo })
     frame.current?.focus({ preventScroll: true })
   }
   const audioFormat = audio?.container === 'MPEG' && /Layer 3$/i.test(audio.codec ?? '')
@@ -595,36 +597,29 @@ export function Preview(props: Props) {
         if (next === 'other') return
         observed.set(entry, next)
         setDetails(false)
-        update({ error: '', override: 'preview', kind: next })
+        update({ error: '', override: 'preview', kind: next, packageInfo: undefined, fields: undefined })
       }}
     />
   )
-  function checks(recovery: boolean) {
-    if (!identify) return null
-    const showIdentify = recovery || needsCheck
-    const showText = unsupported && mode !== 'source'
-    const showHex = switchable && mode !== 'hex' && (kind !== 'audio' || showIdentify)
-    if (!showIdentify && !showText && !showHex) return null
-    return (
-      <div className="file-checks">
-        {showIdentify && identify}
-        {showText && (
-          <button onClick={() => inspectAs('source')}>
-            <FileText />
-            按文本查看
-          </button>
-        )}
-        {showHex && (
-          <button onClick={() => inspectAs('hex')}>
-            <Binary />
-            十六进制
-          </button>
-        )}
-      </div>
-    )
-  }
+  const checks = identify && (
+    <div className="file-checks">
+      {identify}
+      {unsupported && mode !== 'source' && (
+        <button onClick={() => inspectAs('source')}>
+          <FileText />
+          按文本查看
+        </button>
+      )}
+      {switchable && mode !== 'hex' && (
+        <button onClick={() => inspectAs('hex')}>
+          <Binary />
+          十六进制
+        </button>
+      )}
+    </div>
+  )
   // A decoder may fail inside the viewer even when the extension and signature agree.
-  const recoveryActions = showInfo ? !needsCheck && identify : checks(true)
+  const recoveryActions = showInfo && needsCheck ? null : checks
   const togglePlay = () => setPlaying(!playing)
   const toolProps = {
     commands,
@@ -833,9 +828,10 @@ export function Preview(props: Props) {
         {showInfo && (
           <FileDetails
             entry={entry}
-            viewer={format ? formats[format].label : kind ? labels[kind] : '—'}
-            archive={archive}
-            fields={{
+            viewer={kind ? typeLabel : '—'}
+            packageInfo={activeZip ?? packageInfo}
+            onBrowsePackage={zip && mode === 'preview' ? () => inspectAs('package') : undefined}
+            fields={activeZip ? {} : {
               格式提示: hint,
               时长: time,
               ...(playback?.width && playback.height && dimensions(playback.width, playback.height)),
@@ -845,7 +841,7 @@ export function Preview(props: Props) {
             }}
             duration={(kind === 'audio' || kind === 'video') && !isPlaylist(entry) ? duration : undefined}
           >
-            {checks(false)}
+            {!activeZip && needsCheck && checks}
           </FileDetails>
         )}
         <RecoveryActions value={mode === 'preview' ? recoveryActions : null}>
@@ -877,12 +873,13 @@ export function Preview(props: Props) {
                 toolbarHost={toolbarHost}
                 format={format}
                 archiveSource={archiveSource}
+                documentMembers={activeZip?.members}
                 resumeArchive={inside?.location}
                 onPlayMember={(current, siblings, location) => {
                   stepping.current = true
                   setInside({ root, current, siblings, location })
                 }}
-                onArchiveInfo={onArchiveInfo}
+                onPackageInfo={onPackageInfo}
                 onDetails={onDetails}
               />
             ) : kind === 'image' ? (

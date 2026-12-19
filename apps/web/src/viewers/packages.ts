@@ -2,6 +2,7 @@ import { BlobReader, ZipReader, type Reader } from '@zip.js/zip.js'
 import type { Entry } from '../sources'
 import { MiB } from '../sources/boundedFile'
 import type { DetailFields, ReportDetails } from '../sources/fileDetails'
+import { packageContents, type PackageContents } from '../sources/packageContents'
 
 export type Member = {
   path: string
@@ -21,17 +22,16 @@ export type ArchiveStats = {
 export type Package = { items: Member[]; stats: ArchiveStats; close: () => void }
 // Only the View index can be retained across playback. It owns no open reader.
 export type ArchiveLocation = { pack: Package; prefix: string; query: string; limit: number }
-export type ArchiveInfo = ArchiveStats & { files: number; folders: number; encrypted: number }
+export type ArchiveInfo = ArchiveStats & PackageContents & { folders: number; encrypted: number }
+// Document members borrow the reader for as long as the document viewer is mounted.
+export type DocumentInfo = PackageContents & { zip?: ArchiveInfo & { members: Member[] } }
+export type PackageInfo = DocumentInfo | ArchiveInfo
 
-export function archiveInfo({ items, stats }: Package): ArchiveInfo {
+export function archiveInfo({ items, stats }: Package, contents = packageContents(items)): ArchiveInfo {
   const folders = new Set<string>()
-  let files = 0
   let encrypted = 0
   for (const item of items) {
-    if (!item.directory) {
-      files++
-      if (item.encrypted) encrypted++
-    }
+    if (!item.directory && item.encrypted) encrypted++
     // Some writers only store paths, without a separate record for each parent.
     let end = item.directory ? item.path.length : item.path.lastIndexOf('/')
     while (end > 0) {
@@ -41,7 +41,11 @@ export function archiveInfo({ items, stats }: Package): ArchiveInfo {
       end = path.lastIndexOf('/')
     }
   }
-  return { ...stats, files, folders: folders.size, encrypted }
+  return { ...contents, ...stats, folders: folders.size, encrypted }
+}
+
+export function documentInfo(pack: Package, contents: PackageContents): DocumentInfo {
+  return { ...contents, zip: { ...archiveInfo(pack, contents), members: pack.items } }
 }
 
 export const maxEntries = 10000
@@ -61,9 +65,9 @@ export function safePath(raw: string) {
   return name
 }
 
-async function officeFields(items: Member[], signal: AbortSignal) {
+async function officeFields(items: Member[], contents: PackageContents, signal: AbortSignal) {
   const fields: DetailFields = {}
-  const slides = items.filter((item) => /^ppt\/slides\/slide\d+\.xml$/.test(item.path)).length
+  const slides = contents.groups.find((group) => group.name === '幻灯片')?.count
   if (slides) fields.幻灯片数 = slides
   const media = items.filter((item) => !item.directory && /^(word|ppt)\/media\//.test(item.path)).length
   const fonts = items.filter((item) => !item.directory && /^(word|ppt)\/fonts\//.test(item.path)).length
@@ -92,7 +96,7 @@ async function officeFields(items: Member[], signal: AbortSignal) {
   return fields
 }
 
-export async function checkOffice(file: File, signal: AbortSignal, onDetails?: ReportDetails) {
+export async function checkOffice(file: File, signal: AbortSignal, onDetails?: ReportDetails): Promise<DocumentInfo> {
   const pack = await openZip(file, signal)
   try {
     let bytes = 0
@@ -101,12 +105,17 @@ export async function checkOffice(file: File, signal: AbortSignal, onDetails?: R
       bytes += item.size
       if (item.size > maxMember || bytes > 192 * MiB) throw new Error('文档解压后过大')
     }
+    const contents = packageContents(pack.items, { office: true })
     if (onDetails) {
-      const fields = await officeFields(pack.items, signal)
+      const fields = await officeFields(pack.items, contents, signal)
       if (!signal.aborted) onDetails(fields)
     }
-  } finally {
+    signal.throwIfAborted()
+    signal.addEventListener('abort', pack.close, { once: true })
+    return documentInfo(pack, contents)
+  } catch (error) {
     pack.close()
+    throw error
   }
 }
 

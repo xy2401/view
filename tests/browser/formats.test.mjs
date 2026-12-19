@@ -6,7 +6,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
-import { zipSync, strToU8 } from 'fflate'
+import { zipSync, unzipSync, strToU8 } from 'fflate'
 import { startSharing } from '../../apps/desktop/src/sharing/server.mjs'
 import { fixturePath, testDirectory } from '../paths.mjs'
 import { rarFixture } from '../cover-fixtures.mjs'
@@ -85,11 +85,9 @@ test('working previews stay clean and unsupported or broken files offer checks i
   await pane.getByText('Just text').waitFor()
   assert.equal(await pane.locator('.preview-footer, .file-checks').count(), 0)
   await button(pane, '文件信息').click()
-  await button(checks, '十六进制').click()
-  await pane.getByText(/000000 +4a 75 73 74/).waitFor()
-  await button(pane, '返回预览').click()
-  await pane.getByText('Just text').waitFor()
   assert.equal(await checks.count(), 0)
+  assert(await button(pane, '下载原文件').isVisible())
+  await button(pane, '文件信息').click()
 
   await file(page, 'unknown.bin').click()
   await pane.getByText('暂未支持此文件的预览').waitFor()
@@ -105,10 +103,15 @@ test('working previews stay clean and unsupported or broken files offer checks i
   assert.equal(await button(pane, '源码').count(), 0)
   await button(pane, '文件信息').click()
   assert.equal(await checks.count(), 1)
-  await button(pane, '文件信息').click()
+  await button(checks, '十六进制').click()
+  await pane.getByText(/000000 +25 50 44 46/).waitFor()
+  await button(pane, '返回预览').click()
+  await pane.getByRole('alert').filter({ hasText: '无法打开 PDF' }).waitFor()
   await file(page, 'works.zip').click()
   await pane.locator('.package-list').waitFor()
+  await button(pane, '文件信息').click()
   assert.equal(await checks.count(), 0)
+  await button(pane, '文件信息').click()
   await file(page, 'photo.png').click()
   await pane.locator('.image-frame img').waitFor()
   assert.equal(await pane.locator('.view-controls, .file-checks').count(), 0)
@@ -141,6 +144,9 @@ test('archive details use full archive sizes and the existing index, including m
   assert.equal(await value('压缩格式').innerText(), 'ZIP')
   assert.equal(await value('压缩算法').innerText(), 'Deflate、存储（Store）')
   assert.equal(await value('包内内容').innerText(), '2 个文件 · 2 个文件夹')
+  assert.equal(await button(info, '浏览压缩包').count(), 0)
+  assert.equal(await value('文本').innerText(), '1 个 · 8.0 KB')
+  assert.equal(await value('其他').innerText(), '1 个 · 1.0 KB')
   assert.equal(await value('加密状态').innerText(), '未加密')
   assert.equal(await value('解压后大小').innerText(), '9.0 KB')
   const ratio = (archive.length / 9216 * 100).toFixed(2)
@@ -559,13 +565,13 @@ test('file details follow the current audio, video, picture, text and PDF withou
   await file(page, 'sample.pdf').click()
   await value('页数')
   await value('PDF 版本')
-  assert.doesNotMatch(await info.innerText(), /换行符/)
+  assert.doesNotMatch(await info.innerText(), /换行符|十六进制/)
   assert(await info.evaluate((el) => el.scrollWidth <= el.clientWidth && el.clientHeight <= el.parentElement.clientHeight * 0.51))
 })
 
 test('real Office, Photoshop and source previews stay local and untrusted links remain inert', async (t) => {
   const page = await open(t, {
-    'sample.docx': await sample('docx'),
+    'sample.docx': zip({ ...unzipSync(await sample('docx')), 'word/media/photo.PNG': png }),
     'sample.pptx': await sample('pptx'),
     'sample.xlsx': await sample('xlsx'),
     'design.psd': await sample('psd'),
@@ -579,7 +585,20 @@ test('real Office, Photoshop and source previews stay local and untrusted links 
     await page.frameLocator('.office-frame').getByText(expected).first().waitFor()
     assert.equal(await page.locator('.office-frame').getAttribute('sandbox'), 'allow-scripts')
     await button(page, '文件信息').click()
-    await page.locator('.file-details').getByText(name.endsWith('.pptx') ? '幻灯片数' : '正文段落').waitFor()
+    const info = page.locator('.file-details')
+    await info.getByText(name.endsWith('.pptx') ? '幻灯片数' : '正文段落').waitFor()
+    assert.match(await info.locator('.package-summary').innerText(), /个文件 · 解压后/)
+    assert.equal(await info.locator('.file-checks').count(), 0)
+    assert(await button(info, '浏览压缩包').isVisible())
+    if (name.endsWith('.pptx')) {
+      await info.getByText('2 张 · 5.2 KB').waitFor()
+      await info.getByText('版式与母版').waitFor()
+    } else {
+      await info.getByText('图片', { exact: true }).waitFor()
+      assert.match(await info.getByText(/^1 张 ·/).innerText(), /^1 张 · [\d.]+ [KM]?B$/)
+      await info.getByText('字体', { exact: true }).waitFor()
+      await info.getByText('4 个 · 509.0 KB').waitFor()
+    }
     await button(page, '文件信息').click()
     await button(page, '放大文档').click()
   }
@@ -588,6 +607,8 @@ test('real Office, Photoshop and source previews stay local and untrusted links 
   assert.match(await page.locator('.sheet-view').innerText(), /500/)
   await button(page, '文件信息').click()
   await page.locator('.file-details').getByText('工作表数').waitFor()
+  await page.locator('.file-details').getByText('1 张 · 2.4 KB').waitFor()
+  assert.equal(await page.locator('.file-checks').count(), 0)
   await file(page, 'design.psd').click()
   await page.locator('.psd-view canvas[width="1080"]').waitFor()
   const before = await page.locator('.psd-view').boundingBox()
@@ -595,6 +616,7 @@ test('real Office, Photoshop and source previews stay local and untrusted links 
   assert.equal(await page.locator('.layer-list li').count(), 3)
   assert.deepEqual(await page.locator('.psd-view').boundingBox(), before)
   await page.locator('.file-details').getByText('图层数').waitFor()
+  assert.equal(await page.locator('.package-summary').count(), 0)
   await button(page, '文件信息').click()
   await file(page, 'code.ts').click()
   await page.locator('.source-code .hljs-keyword').first().waitFor()
@@ -632,6 +654,89 @@ test('large sheets leave room for the file name and keep row and column navigati
   await button(header, '下一个').click()
   await header.getByText('second.xlsx', { exact: true }).waitFor()
   await page.getByRole('cell', { name: 'R1C1', exact: true }).waitFor()
+})
+
+test('workbook package details survive sheet changes and stay absent for binary XLS', async (t) => {
+  const { utils, write } = createRequire(new URL('../../apps/web/package.json', import.meta.url))('xlsx')
+  const book = utils.book_new()
+  for (const name of ['First', 'Second'])
+    utils.book_append_sheet(book, utils.aoa_to_sheet([[name]]), name)
+  const files = Object.fromEntries(['xlsx', 'xlsb', 'ods', 'xls'].map((bookType) =>
+    ['book.' + bookType, write(book, { bookType, type: 'buffer' })]))
+  const page = await open(t, files)
+  const info = page.locator('.file-details')
+  for (const name of Object.keys(files)) {
+    await file(page, name).click()
+    await page.getByRole('cell', { name: 'First' }).waitFor()
+    if (name === 'book.xlsx') await button(page, '文件信息').click()
+    const summary = info.locator('.package-summary')
+    if (name === 'book.xls') {
+      assert.equal(await summary.count(), 0)
+      assert.equal(await button(info, '浏览压缩包').count(), 0)
+      continue
+    }
+    const before = await summary.innerText()
+    assert.match(before, /个文件 · 解压后/)
+    await page.getByLabel('工作表', { exact: true }).selectOption('1')
+    await page.getByRole('cell', { name: 'Second' }).waitFor()
+    await info.getByText('Second', { exact: true }).waitFor()
+    assert.equal(await summary.innerText(), before)
+    await button(info, '浏览压缩包').click()
+    await page.locator('.package-list').getByText(name.endsWith('ods') ? 'content.xml' : 'xl', { exact: true }).waitFor()
+    await button(page, '返回预览').click()
+    await page.getByRole('cell', { name: 'Second' }).waitFor()
+    await button(page, '文件信息').click()
+  }
+})
+
+test('DOCX opens its existing ZIP tree, extracts media and returns to the same Word frame', async (t) => {
+  const page = await open(t, {
+    'photos.docx': zip({ ...unzipSync(await sample('docx')), 'word/media/photo.png': png }),
+    'other.txt': 'Other file',
+  })
+  const reads = []
+  page.on('request', (req) => {
+    if (req.url().includes('photos.docx')) reads.push(req.url())
+  })
+  await file(page, 'photos.docx').click()
+  const preview = page.locator('.preview-content')
+  const frame = preview.locator('.office-frame')
+  await page.frameLocator('.office-frame').getByText('Introduction').first().waitFor()
+  await button(preview, '放大文档').click()
+  const zoom = await preview.locator('.media-tools span').innerText()
+  const handle = await frame.elementHandle()
+  const before = reads.length
+  await button(preview, '文件信息').click()
+  await button(preview, '浏览压缩包').click()
+  const list = preview.locator('.package-list')
+  await list.getByText('word', { exact: true }).click()
+  assert.equal(await preview.locator('.preview-heading .office-tools').count(), 0)
+  assert.equal(await preview.locator('.preview-heading .package-tools').count(), 1)
+  assert(await frame.isHidden())
+  await list.getByText('document.xml').click()
+  await preview.locator('.text-preview pre').filter({ hasText: 'w:document' }).waitFor()
+  await button(preview, '返回目录').click()
+  await list.getByText('media', { exact: true }).click()
+  await list.getByText('photo.png').click()
+  await preview.locator('.image-frame img[alt="photo.png"]').waitFor()
+  const download = page.waitForEvent('download')
+  await button(preview, '提取文件').click()
+  const image = await download
+  assert.equal(image.suggestedFilename(), 'photo.png')
+  assert.deepEqual(await readFile(await image.path()), png)
+  await button(preview, '返回预览').click()
+  await frame.waitFor()
+  assert(await handle.evaluate((iframe) => iframe.isConnected))
+  assert.equal(await preview.locator('.media-tools span').innerText(), zoom)
+  assert.equal(await preview.locator('.package-view').count(), 0)
+  await button(preview, '文件信息').click()
+  await button(preview, '浏览压缩包').click()
+  await list.getByText('word', { exact: true }).waitFor()
+  assert.equal(reads.length, before)
+  await file(page, 'other.txt').click()
+  await preview.getByText('Other file').waitFor()
+  assert.equal(await button(preview, '返回预览').count(), 0)
+  assert.equal(await preview.locator('.package-view, .office-frame').count(), 0)
 })
 
 function readingBook(sections, resources = {}, metadata = '') {
@@ -913,31 +1018,77 @@ test('EPUB pairs fixed picture pages, honors reflow overrides and leaves complex
 })
 
 test('EPUB renders only book content, restores the chapter and persists typography', async (t) => {
-  const book = zip({
+  const items = {
     'META-INF/container.xml': '<container><rootfile full-path="EPUB/book.opf"/></container>',
     'EPUB/book.opf':
-      '<package><title>Test Book</title><manifest><item id="a" href="a.xhtml"/><item id="b" href="b.xhtml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>',
+      '<package><title>Test Book</title><manifest><item id="a" href="a.xhtml"/><item id="b" href="b.xhtml"/><item id="cover" href="images/cover" media-type="image/png"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>',
     'EPUB/a.xhtml':
       '<html><body>First chapter<img src="https://invalid.example/test.png"/><script>alert(1)</script></body></html>',
-    'EPUB/b.xhtml': '<html><body>Second chapter</body></html>',
-  })
+    'EPUB/b.xhtml': '<html><body><p>Second chapter</p>' + '<br/>'.repeat(50) + '</body></html>',
+    'EPUB/nav.htm': 'Navigation',
+    'EPUB/images/': new Uint8Array(),
+    'EPUB/images/cover': new Uint8Array(2048),
+    'EPUB/images/extra.JPG': new Uint8Array(1024),
+    'EPUB/styles.css': '',
+  }
+  const book = zip(items)
   const page = await open(t, { 'real.epub': await sample('epub'), 'custom.epub': book })
   await file(page, 'real.epub').click()
   await page.locator('.reader article').waitFor()
   await file(page, 'custom.epub').click()
   await page.getByText('First chapter').waitFor()
   await button(page, '文件信息').click()
-  await page.locator('.file-details').getByText('Test Book').waitFor()
-  await page.locator('.file-details').getByText('章节数').waitFor()
+  const info = page.locator('.file-details')
+  const value = (label) => info.locator('div').filter({ has: page.getByText(label, { exact: true }) }).locator('dd')
+  await info.getByText('Test Book').waitFor()
+  assert.equal(await value('章节数').innerText(), '2')
+  assert.equal(await value('清单资源数').innerText(), '3')
+  const total = Object.values(items).reduce((n, item) => n + Buffer.byteLength(item), 0)
+  assert.equal(await value('包内内容').locator('span').innerText(), '8 个文件 · 解压后 ' + (total / 1024).toFixed(1) + ' KB')
+  assert.equal(await value('图片').innerText(), '2 张 · 3.0 KB')
+  assert.match(await value('图片').getAttribute('title'), /3,?072 字节/)
+  const htmlSize = items['EPUB/a.xhtml'].length + items['EPUB/b.xhtml'].length + items['EPUB/nav.htm'].length
+  assert.equal(await value('网页').innerText(), '3 个 · ' + htmlSize + ' B')
+  assert.equal(await value('样式表').innerText(), '1 个 · 0 B')
+  assert.equal(await value('当前查看器').innerText(), 'EPUB')
+  assert.equal(await info.locator('.file-checks').count(), 0)
   await button(page, '文件信息').click()
   assert.equal(await page.locator('.reader script,.reader img').count(), 0)
   await button(page, '下一章').click()
   await page.getByText('Second chapter').waitFor()
+  const reader = page.locator('.reader-page')
+  await reader.evaluate((el) => el.scrollTop = 225)
+  await button(page, '文件信息').click()
+  await button(info, '浏览压缩包').click()
+  const search = page.getByLabel('搜索压缩包')
+  await search.fill('a.xhtml')
+  await page.locator('.package-list').getByText('EPUB/a.xhtml').click()
+  assert(await page.locator('.reader').isHidden())
+  const source = page.locator('.package-view .text-preview')
+  await source.locator('.source-code .hljs-tag').first().waitFor()
+  assert.equal(await source.locator('script,img').count(), 0)
+  assert.match(await source.innerText(), /<script>alert\(1\)<\/script>/)
+  await button(page, '返回目录').click()
+  assert.equal(await search.inputValue(), 'a.xhtml')
+  await button(page, '文件信息').click()
+  assert.equal(await value('压缩格式').innerText(), 'ZIP')
+  assert.equal(await value('加密状态').innerText(), '未加密')
+  assert.equal(await value('图片').innerText(), '2 张 · 3.0 KB')
+  assert.equal(await value('书名').count(), 0)
+  assert.equal(await button(info, '浏览压缩包').count(), 0)
+  await button(page, '返回预览').click()
+  await page.getByText('Second chapter').waitFor()
+  assert.equal(await page.getByLabel('章节目录').inputValue(), '1')
+  assert.equal(await reader.evaluate((el) => el.scrollTop), 225)
+  assert.equal(await page.locator('.package-view').count(), 0)
+  await button(page, '文件信息').click()
+  assert.equal(await value('当前查看器').innerText(), 'EPUB')
+  assert.equal(await value('书名').innerText(), 'Test Book')
+  await button(page, '文件信息').click()
   await button(page, '阅读设置').click()
   const uiFont = await fontFamily(page.locator('body'))
   assert.match(uiFont, /^system-ui\b/)
   assert.equal(await fontFamily(page.getByLabel('阅读背景')), uiFont)
-  const reader = page.locator('.reader-page')
   assert.match(await fontFamily(reader), /,\s*serif$/)
   await button(page, '衬线').click()
   assert.equal(await fontFamily(reader), uiFont)

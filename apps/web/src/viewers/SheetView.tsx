@@ -6,7 +6,7 @@ import { PreviewError } from './PreviewError'
 import { PreviewTools } from './PreviewTools'
 import type { SheetData } from './sheet.worker'
 
-export default function SheetView({ file, onDetails, toolbarHost }: ViewerProps) {
+export default function SheetView({ file, onDetails, onPackageInfo, toolbarHost }: ViewerProps) {
   const worker = useRef<Worker | null>(null)
   const [data, setData] = useState<SheetData>()
   const [error, setError] = useState('')
@@ -24,7 +24,11 @@ export default function SheetView({ file, onDetails, toolbarHost }: ViewerProps)
       })
     }
     async function open() {
-      if ((await file.slice(0, 2).text()) === 'PK') await checkOffice(file, controller.signal)
+      if ((await file.slice(0, 2).text()) === 'PK') {
+        const contents = await checkOffice(file, controller.signal)
+        if (controller.signal.aborted) return
+        onPackageInfo?.(contents)
+      }
       const bytes = await file.arrayBuffer()
       if (!controller.signal.aborted)
         w.postMessage({ file: bytes, row: 0, col: 0, index: 0 }, [bytes])
@@ -36,7 +40,7 @@ export default function SheetView({ file, onDetails, toolbarHost }: ViewerProps)
       controller.abort()
       w.terminate()
     }
-  }, [file, onDetails])
+  }, [file, onDetails, onPackageInfo])
   if (error) return <PreviewError>{error}</PreviewError>
   if (!data)
     return (

@@ -25,7 +25,7 @@ function compression(size?: number, unpacked?: number) {
 }
 
 export function ArchiveDetails({ info, name }: { info: ArchiveInfo; name: string }) {
-  const { format, files, folders, encrypted } = info
+  const { format, files, encrypted } = info
   const comic = name.match(/\.(cbz|cbr)$/i)?.[1].toUpperCase()
   const size = validSize(info.size)
   const unpacked = validSize(info.unpackedSize)
@@ -35,10 +35,6 @@ export function ArchiveDetails({ info, name }: { info: ArchiveInfo; name: string
       <div>
         <dt>压缩格式</dt>
         <dd>{comic ? comic + '（' + format + '）' : format}</dd>
-      </div>
-      <div>
-        <dt>包内内容</dt>
-        <dd>{files} 个文件{folders > 0 && ' · ' + folders + ' 个文件夹'}</dd>
       </div>
       {info.methods && (
         <>

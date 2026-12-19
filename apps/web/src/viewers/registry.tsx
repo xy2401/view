@@ -12,18 +12,23 @@ import type { ArchiveSource } from '../sources/archive'
 import { formatOf, formats, type Format } from '../sources/fileQuery'
 import type { Entry } from '../sources'
 import type { ReportDetails } from '../sources/fileDetails'
-import type { ArchiveInfo, ArchiveLocation } from './packages'
+import type { ArchiveLocation, Member, PackageInfo } from './packages'
 import { PreviewError } from './PreviewError'
 
 export type ViewerProps = {
   entry: Entry
   file: File
   format: Format
+  browsingPackage?: boolean
   toolbarHost?: HTMLElement | null
   onDetails?: ReportDetails
-  onArchiveInfo?: (info: ArchiveInfo) => void
+  onPackageInfo?: (info: PackageInfo) => void
   resumeArchive?: ArchiveLocation
   onPlayMember?: (entry: Entry, siblings: Entry[], location: ArchiveLocation) => void
+}
+export type RegisteredProps = Omit<ViewerProps, 'file' | 'browsingPackage'> & {
+  archiveSource?: ArchiveSource
+  documentMembers?: Member[]
 }
 const Archive = lazy(() => import('./ArchiveView'))
 const office = lazy(() => import('./OfficeView'))
@@ -66,9 +71,9 @@ class ViewerBoundary extends Component<{ children: ReactNode }> {
 }
 
 export function RegisteredView({
-  entry, format, archiveSource, onArchiveInfo, onDetails, resumeArchive, onPlayMember,
+  entry, format, archiveSource, documentMembers, onPackageInfo, onDetails, resumeArchive, onPlayMember,
   toolbarHost,
-}: Omit<ViewerProps, 'file'> & { archiveSource?: ArchiveSource }) {
+}: RegisteredProps) {
   const [file, setFile] = useState<File>()
   const [error, setError] = useState('')
   const isArchive = format === 'archive' || format === 'comic'
@@ -91,22 +96,37 @@ export function RegisteredView({
       正在读取{formats[format].label}…
     </p>
   )
-  return (
+  const preview = (
     <ViewerBoundary>
       <Suspense fallback={loading}>
         {isArchive ? (
           <Archive
-            entry={entry} format={format} archiveSource={archiveSource} onArchiveInfo={onArchiveInfo}
+            entry={entry} format={format} archiveSource={archiveSource} onPackageInfo={onPackageInfo}
             toolbarHost={toolbarHost}
             resumeArchive={resumeArchive} onPlayMember={onPlayMember}
           />
         ) : file && View ? (
           <View
-            entry={entry} file={file} format={format} onArchiveInfo={onArchiveInfo}
-            toolbarHost={toolbarHost} onDetails={onDetails}
+            entry={entry} file={file} format={format} onPackageInfo={onPackageInfo}
+            toolbarHost={documentMembers ? null : toolbarHost}
+            onDetails={onDetails} browsingPackage={!!documentMembers}
           />
         ) : loading}
       </Suspense>
     </ViewerBoundary>
+  )
+  if (isArchive || format === 'psd') return preview
+  // Keep the reader, its ZIP index and the current page alive while inspecting individual files.
+  return (
+    <>
+      <div className="document-preview" inert={!!documentMembers}>{preview}</div>
+      {documentMembers && (
+        <ViewerBoundary>
+          <Suspense fallback={<p className="stage-message" role="status">正在读取压缩包目录…</p>}>
+            <Archive entry={entry} format="archive" documentMembers={documentMembers} toolbarHost={toolbarHost} />
+          </Suspense>
+        </ViewerBoundary>
+      )}
+    </>
   )
 }

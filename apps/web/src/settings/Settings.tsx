@@ -891,7 +891,7 @@ export function Settings({
     preview: [
       {
         title: '按文件类型选择默认打开方式',
-        note: '在「文件信息」中可临时查看十六进制。Markdown 可在标题栏切换排版和源码。',
+        note: '遇到未知格式或预览失败时，可用十六进制检查文件头。Markdown 可在标题栏切换排版和源码。',
         rows: fileTypes.map((type) => ({
           name: viewers[type].label,
           control: (

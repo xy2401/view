@@ -24,7 +24,7 @@ function preferences() {
   }
 }
 
-export default function EpubView({ entry, file, onDetails }: ViewerProps) {
+export default function EpubView({ entry, file, onDetails, onPackageInfo, browsingPackage }: ViewerProps) {
   const [book, setBook] = useState<Book>()
   const id = progressId(entry, 'epub')
   const [saved] = useState(() => readBookProgress(id))
@@ -63,12 +63,12 @@ export default function EpubView({ entry, file, onDetails }: ViewerProps) {
     const { value, ...options } = progress.current
     saveProgress(id, value, options)
   }
-  useReaderNavigation(area, !!book, paged, turn)
+  useReaderNavigation(area, !!book && !browsingPackage, paged, turn)
   // Measure once the reading toolbar and the loading indicator have settled.
   useLayoutEffect(() => {
     currentMode.current = mode
-    view.current?.layout(mode)
-  }, [mode, style, settings, loading])
+    if (!browsingPackage) view.current?.layout(mode)
+  }, [mode, style, browsingPackage, settings, loading])
   function changeMode(next: typeof mode) {
     if (!pictures) {
       const flow = next === 'scroll' ? 'scroll' : 'paged'
@@ -98,8 +98,9 @@ export default function EpubView({ entry, file, onDetails }: ViewerProps) {
         setBook(data)
         onDetails?.({
           书名: data.title, 作者: data.author, 章节数: data.chapters.length,
-          语言: data.language, 出版社: data.publisher, 资源数: data.files.length,
+          语言: data.language, 出版社: data.publisher, 清单资源数: !entry.bookRoot && data.files.length,
         })
+        onPackageInfo?.(data.contents)
         if (saved.value < data.chapters.length)
           move({ index: Math.floor(saved.value), fraction: saved.value % 1, location: saved.location })
       })
@@ -110,7 +111,7 @@ export default function EpubView({ entry, file, onDetails }: ViewerProps) {
       controller.abort()
       current?.close()
     }
-  }, [entry.url, file, saved, onDetails])
+  }, [entry.url, file, saved, onDetails, onPackageInfo])
   function stop() {
     if (reading.current) {
       reading.current = false
@@ -118,6 +119,9 @@ export default function EpubView({ entry, file, onDetails }: ViewerProps) {
       setSpeaking(false)
     }
   }
+  useEffect(() => {
+    if (browsingPackage) stop()
+  }, [browsingPackage])
   useEffect(() => {
     if (!book) return
     const controller = new AbortController()

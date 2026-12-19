@@ -2,14 +2,13 @@ import { lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'reac
 import { ArrowUp, ChevronLeft, ChevronRight, File, Folder, FolderOpen } from 'lucide-react'
 import type { Entry } from '../sources'
 import { readRange } from '../sources/boundedFile'
-import type { ArchiveSource } from '../sources/archive'
 import { classifyPrefix, isTransportStream } from '../sources/detect'
 import { compareEntries, initialQuery } from '../sources/fileQuery'
 import { MediaPlayer } from './MediaPlayer'
 import { mediaKind, readableSize } from '../browser/Files'
 import { archiveInfo, type Member, type Package } from './packages'
 import { openIndexedArchive, openRangeZip } from './archivePreview'
-import { RegisteredView, detectFormat, type ViewerProps } from './registry'
+import { RegisteredView, detectFormat, type RegisteredProps } from './registry'
 import { DownloadButton } from './DownloadButton'
 import { ImagePreview, ImageToolbar, type ImageToolState } from './ImagePreview'
 import { TextPreview } from './Preview'
@@ -146,9 +145,7 @@ function MemberIcon({ item }: { item: Member }) {
   )
 }
 
-type ArchiveProps = Omit<ViewerProps, 'file'> & { archiveSource?: ArchiveSource }
-
-async function openArchive({ entry, archiveSource }: ArchiveProps, signal: AbortSignal) {
+async function openArchive({ entry, archiveSource }: RegisteredProps, signal: AbortSignal) {
   if (archiveSource === 'index') return openIndexedArchive(entry, signal)
   // A file detected from its signature may have no archive extension.
   if (!archiveSource) {
@@ -159,10 +156,10 @@ async function openArchive({ entry, archiveSource }: ArchiveProps, signal: Abort
   return (await import('./streamArchive')).openStreamArchive(entry, signal)
 }
 
-export default function ArchiveView(props: ArchiveProps) {
-  const { entry, format, archiveSource, onArchiveInfo, resumeArchive, onPlayMember } = props
+export default function ArchiveView(props: RegisteredProps) {
+  const { entry, format, archiveSource, documentMembers, onPackageInfo, resumeArchive, onPlayMember } = props
   const [pack, setPack] = useState<Package | undefined>(resumeArchive?.pack)
-  const items = pack?.items
+  const items = documentMembers ?? pack?.items
   const [error, setError] = useState('')
   const [prefix, setPrefix] = useState(resumeArchive?.prefix ?? '')
   const [query, setQuery] = useState(resumeArchive?.query ?? '')
@@ -185,6 +182,7 @@ export default function ArchiveView(props: ArchiveProps) {
     [items],
   )
   useEffect(() => {
+    if (documentMembers) return
     const controller = new AbortController()
     const { signal } = controller
     let opened: Package | undefined
@@ -192,7 +190,7 @@ export default function ArchiveView(props: ArchiveProps) {
       const next = resumeArchive?.pack ?? await openArchive(props, signal)
       if (signal.aborted) return next.close()
       opened = next
-      onArchiveInfo?.(archiveInfo(next))
+      onPackageInfo?.(archiveInfo(next))
       setPack(next)
     }
     void open().catch((err) => {
@@ -202,7 +200,7 @@ export default function ArchiveView(props: ArchiveProps) {
       controller.abort()
       opened?.close()
     }
-  }, [entry.url, archiveSource, onArchiveInfo, resumeArchive])
+  }, [entry.url, archiveSource, documentMembers, onPackageInfo, resumeArchive])
   // Resolve the initial page before mounting any list thumbnails.
   const active = useMemo(() => {
     if (selection !== undefined || format !== 'comic' || !pages.length) return selection

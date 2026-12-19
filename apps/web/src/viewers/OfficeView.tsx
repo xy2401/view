@@ -6,7 +6,7 @@ import type { ViewerProps } from './registry'
 import { PreviewError } from './PreviewError'
 import { PreviewTools } from './PreviewTools'
 
-export default function OfficeView({ file, format, onDetails, toolbarHost }: ViewerProps) {
+export default function OfficeView({ file, format, onDetails, onPackageInfo, toolbarHost }: ViewerProps) {
   const frame = useRef<HTMLIFrameElement>(null)
   const sent = useRef(false)
   const [zoom, setZoom] = useState<number | null>(null)
@@ -36,10 +36,12 @@ export default function OfficeView({ file, format, onDetails, toolbarHost }: Vie
     }
     window.addEventListener('message', receive)
     async function prepare() {
-      await checkOffice(file, controller.signal, (fields) => {
+      const contents = await checkOffice(file, controller.signal, (fields) => {
         properties = fields
         onDetails?.(fields)
       })
+      if (controller.signal.aborted) return
+      onPackageInfo?.(contents)
       const { default: js } = await (format === 'word'
         ? import('virtual:office-word')
         : import('virtual:office-slides'))
@@ -68,7 +70,7 @@ export default function OfficeView({ file, format, onDetails, toolbarHost }: Vie
       controller.abort()
       window.removeEventListener('message', receive)
     }
-  }, [file, format, onDetails])
+  }, [file, format, onDetails, onPackageInfo])
   useEffect(() => {
     frame.current?.contentWindow?.postMessage({ zoom: scale }, '*')
   }, [scale, ready])

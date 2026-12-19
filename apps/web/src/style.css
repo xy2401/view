@@ -457,9 +457,24 @@ button[aria-pressed=true], .sidebar button[aria-current=page] { color: var(--blu
   overflow: auto; max-height: 50%; scrollbar-width: thin; overscroll-behavior: contain;
 }
 .file-details dt { color: var(--muted); }
-.file-details .original-file { grid-column: 1 / -1; }
+.file-details :is(.file-title, .package-summary, .original-file) { grid-column: 1 / -1; }
+.file-details > div { grid-template-columns: 5em minmax(0, 1fr); gap: 8px; align-items: baseline; }
+.file-details .package-summary {
+  display: grid; border-top: 1px solid var(--line); padding-top: 8px;
+}
+.file-details .package-summary dt { color: inherit; font-weight: 600; }
+.package-summary dd { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+.package-summary .text-btn { margin-left: auto; padding: 3px 5px; font-size: inherit; }
+@container preview (max-width: 370px) {
+  .file-details .package-summary { grid-template-columns: max-content minmax(0, 1fr); }
+  .package-summary dd { column-gap: 4px; }
+  .package-summary .text-btn svg { display: none; }
+}
+@container preview (min-width: 400px) {
+  .file-details:has(.package-summary) > div { display: grid; }
+}
 @container preview (min-width: 460px) {
-  .file-details > div { display: grid; grid-template-columns: 5em minmax(0, 1fr); gap: 8px; align-items: baseline; }
+  .file-details > div { display: grid; }
 }
 .original-file dd, .file-checks {
   display: flex; align-items: center; flex-wrap: wrap; gap: 4px; font-size: 12px;
@@ -471,6 +486,9 @@ button[aria-pressed=true], .sidebar button[aria-current=page] { color: var(--blu
 .file-checks button:not(.btn) { color: var(--blue); }
 .immersive .file-checks { --blue: #9dccff; --hover: #ffffff24; }
 .preview-stage { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: auto; background: var(--inset); }
+.preview-stage:has(> .document-preview) { position: relative; }
+.document-preview { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.document-preview[inert] { position: absolute; inset: 0; visibility: hidden; overflow: hidden; }
 .stage-message { margin: auto; }
 .media-tools, .pdf-pagination { flex-wrap: wrap; justify-content: flex-start; padding: 5px 10px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12px; gap: 4px; }
 .media-tools small { margin-left: auto; }

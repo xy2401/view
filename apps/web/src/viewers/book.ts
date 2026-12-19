@@ -1,6 +1,7 @@
 import { boundedFile, MiB } from '../sources/boundedFile'
 import type { Entry } from '../sources'
-import { openZip, type Package } from './packages'
+import { packageContents } from '../sources/packageContents'
+import { documentInfo, openZip, type DocumentInfo, type Package } from './packages'
 
 export const children = (node: Document | Element, name: string) => [
   ...node.getElementsByTagNameNS('*', name),
@@ -52,6 +53,7 @@ export type Book = {
   chapters: Chapter[]
   rtl: boolean
   files: string[]
+  contents: DocumentInfo
   chapter: (
     path: string,
     signal: AbortSignal,
@@ -275,6 +277,9 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
     const files = [...manifest.keys()]
     return {
       title, chapters, rtl, chapter, files, close,
+      contents: pack
+        ? documentInfo(pack, packageContents(pack.items, { manifest }))
+        : packageContents(files.map((path) => ({ path })), { manifest }),
       author: children(opf, 'creator').map((item) => item.textContent?.trim()).filter(Boolean).slice(0, 5).join('、'),
       language: children(opf, 'language')[0]?.textContent?.trim(),
       publisher: children(opf, 'publisher')[0]?.textContent?.trim(),

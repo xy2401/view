@@ -4,7 +4,13 @@ self.onmessage = ({ data: { text, extension } }) => {
   const aliases: Record<string, string> = {
     cc: 'cpp',
     h: 'c',
+    htm: 'xml',
     html: 'xml',
+    xht: 'xml',
+    xhtml: 'xml',
+    ncx: 'xml',
+    opf: 'xml',
+    rels: 'xml',
     mjs: 'javascript',
     jsx: 'javascript',
     tsx: 'typescript',

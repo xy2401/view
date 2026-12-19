@@ -4,8 +4,9 @@ import { checkOffice } from './packages'
 import type { DetailFields } from '../sources/fileDetails'
 import type { ViewerProps } from './registry'
 import { PreviewError } from './PreviewError'
+import { PreviewTools } from './PreviewTools'
 
-export default function OfficeView({ file, format, onDetails }: ViewerProps) {
+export default function OfficeView({ file, format, onDetails, toolbarHost }: ViewerProps) {
   const frame = useRef<HTMLIFrameElement>(null)
   const sent = useRef(false)
   const [zoom, setZoom] = useState<number | null>(null)
@@ -74,7 +75,7 @@ export default function OfficeView({ file, format, onDetails }: ViewerProps) {
   if (error) return <PreviewError>{error}</PreviewError>
   return (
     <>
-      <div className="media-tools">
+      <PreviewTools host={toolbarHost} className="office-tools">
         <button aria-label="缩小文档" onClick={() => setZoom(Math.max(0.2, scale - 0.1))}>
           <Minus />
         </button>
@@ -87,7 +88,7 @@ export default function OfficeView({ file, format, onDetails }: ViewerProps) {
           适应宽度
         </button>
         {!ready && <small role="status">正在排版…</small>}
-      </div>
+      </PreviewTools>
       {/* Create the sandbox with its final content. Navigating from an empty
         srcdoc leaves the frame without a layout in packaged Electron. */}
       {src && (

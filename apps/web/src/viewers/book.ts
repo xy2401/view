@@ -32,18 +32,30 @@ export function resolve(path: string, ref: string) {
   }
 }
 
-export type Chapter = { path: string; title: string }
+export type Chapter = {
+  path: string
+  title: string
+  fixed: boolean
+  partner?: number
+  landscape?: boolean
+}
+export type ChapterContent = {
+  content: HTMLElement
+  release: () => void
+  picture?: HTMLImageElement
+}
 export type Book = {
   title: string
   author?: string
   language?: string
   publisher?: string
   chapters: Chapter[]
+  rtl: boolean
   files: string[]
   chapter: (
     path: string,
     signal: AbortSignal,
-  ) => Promise<{ content: HTMLElement; release: () => void }>
+  ) => Promise<ChapterContent>
   close: () => void
 }
 
@@ -82,7 +94,7 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
     const opf = xml(await (root ? file : await read(path, signal)).text())
     const title = children(opf, 'title')[0]?.textContent?.trim() || entry.name
     const names = new Map<string, string>()
-    const allowed = new Set<string>()
+    const manifest = new Map<string, string>()
     let nav = ''
     let ncx = ''
     for (const item of children(opf, 'item')) {
@@ -90,9 +102,10 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
       const id = item.getAttribute('id')
       if (!id || !target) continue
       names.set(id, target)
-      allowed.add(target)
+      const mediaType = item.getAttribute('media-type') ?? ''
+      manifest.set(target, mediaType)
       if (item.getAttribute('properties')?.split(/\s+/).includes('nav')) nav = target
-      if (item.getAttribute('media-type') === 'application/x-dtbncx+xml') ncx = target
+      if (mediaType === 'application/x-dtbncx+xml') ncx = target
     }
     const labels = new Map<string, string>()
     const toc = nav || ncx
@@ -109,19 +122,35 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
         signal.throwIfAborted()
       }
     }
+    const meta = (property: string) => children(opf, 'meta')
+      .find((node) => node.getAttribute('property') === property)?.textContent?.trim()
+    const fixed = meta('rendition:layout') === 'pre-paginated'
+    const spread = meta('rendition:spread')
+    const rtl = children(opf, 'spine')[0]?.getAttribute('page-progression-direction') === 'rtl'
     const chapters: Chapter[] = []
+    let pending: Chapter | undefined
     for (const ref of children(opf, 'itemref')) {
       const target = names.get(ref.getAttribute('idref') || '')
-      if (target)
-        chapters.push({
-          path: target,
-          title:
-            labels.get(target) ||
-            target
-              .split('/')
-              .at(-1)!
-              .replace(/\.[^.]+$/, ''),
-        })
+      if (!target) continue
+      const props = (ref.getAttribute('properties') ?? '').split(/\s+/)
+      const page = props.includes('rendition:layout-pre-paginated') ||
+        (fixed && !props.includes('rendition:layout-reflowable'))
+      const pairing = props.find((p) => p.startsWith('rendition:spread-'))?.slice('rendition:spread-'.length) ?? spread
+      const item: Chapter = {
+        path: target,
+        title: labels.get(target) || target.split('/').at(-1)!.replace(/\.[^.]+$/, ''),
+        fixed: page,
+        landscape: pairing === 'landscape',
+      }
+      // Decide pairs once, independent of window width and the current page.
+      const side = props.find((p) => p.includes('page-spread-'))?.split('-').at(-1)
+      if (!page || pairing === 'none' || side === 'center') pending = undefined
+      else if (pending && side !== (rtl ? 'right' : 'left')) {
+        pending.partner = chapters.length
+        item.partner = chapters.length - 1
+        pending = undefined
+      } else pending = side === (rtl ? 'left' : 'right') ? undefined : item
+      chapters.push(item)
     }
     if (!chapters.length) throw new Error('这本电子书没有可阅读的章节。')
     const tags = new Set(
@@ -129,13 +158,16 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
         ' ',
       ),
     )
-    async function chapter(path: string, abort: AbortSignal) {
-      const source = xml(await (await read(path, abort)).text())
-      const body = children(source, 'body')[0] ?? source.documentElement
+    async function chapter(path: string, abort: AbortSignal): Promise<ChapterContent> {
+      const direct = /^image\/(?:png|jpeg|gif|webp|avif)$/.test(manifest.get(path) ?? '')
       const content = document.createElement('article')
       const urls: string[] = []
       const release = () => urls.forEach((url) => URL.revokeObjectURL(url))
       const images: { node: HTMLImageElement; path: string }[] = []
+      // Check the original page, before sanitizing. A page with positioned
+      // captions, background layers or vector art isn't a flattened picture.
+      let simple = true
+      let imageCount = 0
       let count = 0
       // Copy only reading content. Never mount book scripts, styles, event handlers or external URLs.
       function append(source: Element, target: HTMLElement, depth = 0) {
@@ -143,11 +175,14 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
         for (const node of source.childNodes) {
           if (++count > 60000) throw new Error('章节过大。')
           if (node.nodeType === Node.TEXT_NODE) {
+            if (node.textContent?.trim()) simple = false
             target.append(node.textContent || '')
             continue
           }
           if (!(node instanceof Element)) continue
           const tag = node.localName.toLowerCase()
+          if (!['div', 'figure', 'span', 'p', 'a', 'svg', 'g', 'img', 'image', 'br'].includes(tag))
+            simple = false
           if (
             [
               'style',
@@ -163,6 +198,7 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
           )
             continue
           if (tag === 'img' || tag === 'image') {
+            imageCount++
             const ref =
               node.getAttribute('src') ||
               node.getAttribute('href') ||
@@ -170,13 +206,14 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
             const src = ref && resolve(path, ref)
             if (
               !src ||
-              !allowed.has(src) ||
+              !manifest.has(src) ||
               !/\.(?:png|jpe?g|gif|webp|avif|svg)$/i.test(src) ||
               images.length >= 64
             )
               continue
             const img = document.createElement('img')
             img.alt = node.getAttribute('alt') || ''
+            if (node.id) img.dataset.anchor = node.id
             target.append(img)
             images.push({ node: img, path: src })
             continue
@@ -188,7 +225,9 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
             const dest = resolve(path, href)
             if (href && chapters.some((ch) => ch.path === dest)) {
               el.dataset.chapter = dest
-              el.dataset.fragment = href.split('#')[1] || ''
+            const fragment = href.split('#')[1] || ''
+            try { el.dataset.fragment = decodeURIComponent(fragment) }
+            catch { el.dataset.fragment = fragment }
               el.tabIndex = 0
               el.setAttribute('role', 'link')
             }
@@ -197,7 +236,16 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
           target.append(el)
         }
       }
-      append(body, content)
+      if (direct) {
+        const node = document.createElement('img')
+        content.append(node)
+        images.push({ node, path })
+        imageCount++
+      } else {
+        const source = xml(await (await read(path, abort)).text())
+        const body = children(source, 'body')[0] ?? source.documentElement
+        append(body, content)
+      }
       let total = 0
       try {
         for (const img of images) {
@@ -216,15 +264,17 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
           }
         }
         abort.throwIfAborted()
-        return { content, release }
+        const picture = simple && imageCount === 1 && images.length === 1 ? images[0].node : undefined
+        return { content, release, picture }
       } catch (err) {
         release()
         throw err
       }
     }
     signal.throwIfAborted()
+    const files = [...manifest.keys()]
     return {
-      title, chapters, chapter, files: [...allowed], close,
+      title, chapters, rtl, chapter, files, close,
       author: children(opf, 'creator').map((item) => item.textContent?.trim()).filter(Boolean).slice(0, 5).join('、'),
       language: children(opf, 'language')[0]?.textContent?.trim(),
       publisher: children(opf, 'publisher')[0]?.textContent?.trim(),

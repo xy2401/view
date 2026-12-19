@@ -1,6 +1,7 @@
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   BookOpen,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   Minus,
@@ -12,6 +13,7 @@ import {
   getDocument,
   GlobalWorkerOptions,
   type PDFDocumentProxy,
+  type PDFPageProxy,
   type RenderTask,
 } from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
@@ -20,11 +22,11 @@ import { FullscreenControls } from './FullscreenButton'
 import { PreviewError } from './PreviewError'
 import { localPdfSource } from './localPdfRange'
 import type { ReportDetails } from '../sources/fileDetails'
-import { readProgress, saveProgress } from './progress'
+import { readBookProgress, saveProgress, type PageLayout } from './progress'
+import { facingPages, gutter, minSpreadWidth, showPair } from './readingLayout'
+import { LayoutSelect, useReaderNavigation } from './ReadingControls'
 
 GlobalWorkerOptions.workerSrc = workerUrl
-
-const gutter = 4
 
 type Props = {
   url: string
@@ -103,10 +105,12 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
   const container = useRef<HTMLDivElement>(null)
   const sheets = useRef<HTMLDivElement>(null)
   const [{ width, height }, setSize] = useState({ width: 0, height: 0 })
-  const [aspect, setAspect] = useState(1)
+  const [saved] = useState(() => readBookProgress(progressKey))
   const [rotation, setRotation] = useState(0)
-  const [dual, setDual] = useState<boolean>()
-  const [fitWidth, setFitWidth] = useState(false)
+  const [layout, setLayout] = useState(saved.layout)
+  const [fit, setFit] = useState(saved.fit)
+  const [pair, setPair] = useState<PDFPageProxy[]>([])
+  const drawnPage = useRef(0)
   const [screenZoom, setScreenZoom] = useState(1)
   const [paneZoom, setPaneZoom] = useState(1)
   const full = !!fullscreen
@@ -114,13 +118,27 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
   const zoom = full ? screenZoom : paneZoom
   const setZoom = full ? setScreenZoom : setPaneZoom
   const count = doc?.numPages ?? 0
-  const ratio = rotation % 180 ? 1 / aspect : aspect
-  const autoSpread = height > 0 && width >= 2 * height * ratio + gutter
-  const spread = full && count > 1 && (dual ?? autoSpread)
-  // A magazine opens with a single cover, then even/odd facing pages.
-  const first = !spread ? page : count === 2 || page === 1 ? 1 : page - (page % 2)
-  const last = spread && (first > 1 || count === 2) ? Math.min(first + 1, count) : first
-  const byWidth = !full || fitWidth
+  const choice = layout ?? 'auto'
+  const candidates = choice === 'single' || width < minSpreadWidth ? [page] : facingPages(page, count)
+  const ready = pair.length === candidates.length && pair.every((p, i) => p.pageNumber === candidates[i])
+  const spread = ready && showPair(choice, { width, height }, pair.map((sheet) => {
+    const raw = sheet.getViewport({ scale: 1, rotation: (sheet.rotate + rotation) % 360 })
+    return raw.width / raw.height
+  }))
+  const first = spread ? candidates[0] : page
+  const last = spread ? candidates[1] : page
+  const byWidth = fit ? fit === 'width' : !full
+
+  function chooseLayout(mode: PageLayout) {
+    setLayout(mode)
+    setPaneZoom(1)
+    setScreenZoom(1)
+  }
+  function chooseFit(next: 'page' | 'width') {
+    setFit(next)
+    setPaneZoom(1)
+    setScreenZoom(1)
+  }
 
   useLayoutEffect(() => {
     const node = container.current!
@@ -133,22 +151,20 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
   }, [])
 
   useEffect(() => {
-    if (!full) {
-      setScreenZoom(1)
-      setFitWidth(false)
-    }
+    if (!full) setScreenZoom(1)
   }, [full])
 
   useEffect(() => {
-    if (doc) saveProgress(progressKey, page === 1 ? 0 : page)
-  }, [page, doc, progressKey])
+    if (doc) saveProgress(progressKey, page === 1 ? 0 : page, { layout, fit })
+  }, [page, doc, progressKey, layout, fit])
 
   useEffect(() => {
     const controller = new AbortController()
     let task: ReturnType<typeof getDocument> | undefined
     setDoc(null)
     setError('')
-    setPage(1)
+    setPair([])
+    drawnPage.current = 0
     function fail() {
       if (controller.signal.aborted) return
       setError('无法打开 PDF，文件可能已变化、损坏或受密码保护。')
@@ -164,13 +180,8 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
       task = getDocument({ ...source, isEvalSupported: false, useWasm: false })
       const result = await task.promise
       if (controller.signal.aborted) return
-      const saved = readProgress(progressKey)
-      const initial = Number.isInteger(saved) && saved > 1 && saved <= result.numPages ? saved : 1
-      const sheet = await result.getPage(initial)
-      if (controller.signal.aborted) return
-      const raw = sheet.getViewport({ scale: 1 })
-      setAspect(raw.width / raw.height)
-      setPage(initial)
+      const initial = saved.value
+      setPage(Number.isInteger(initial) && initial > 1 && initial <= result.numPages ? initial : 1)
       setDoc(result)
       if (onDetails) {
         const basic = { 页数: result.numPages }
@@ -190,18 +201,31 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
       controller.abort()
       void task?.destroy()
     }
-  }, [url, progressKey, onDetails])
+  }, [url, saved, onDetails])
+
+  // Measure only the target pair. Never infer the rest of the document
+  // from the orientation of the cover, or from the previous spread.
+  const [left, right] = candidates
+  useEffect(() => {
+    if (!doc) return
+    let active = true
+    const pages = right ? [left, right] : [left]
+    void Promise.all(pages.map((n) => doc.getPage(n))).then((result) => {
+      if (active) setPair(result)
+    }).catch(() => {
+      if (active) setError('无法读取这一页。')
+    })
+    return () => { active = false }
+  }, [doc, left, right])
 
   useEffect(() => {
     const viewer = container.current
     const row = sheets.current
-    if (!doc || !viewer || !row || !width || !height) return
-    const pages = first === last ? [first] : [first, last]
+    if (!doc || !viewer || !row || !width || !height || !ready) return
     let active = true
     const tasks: RenderTask[] = []
     const draw = async () => {
-      const pdfPages = await Promise.all(pages.map((n) => doc.getPage(n)))
-      if (!active) return
+      const pdfPages = pair.filter((sheet) => sheet.pageNumber >= first && sheet.pageNumber <= last)
       const sizes = pdfPages.map((sheet) => {
         const angle = (sheet.rotate + rotation) % 360
         const raw = sheet.getViewport({ scale: 1, rotation: angle })
@@ -210,7 +234,7 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
       const available = width - (sizes.length - 1) * gutter
       const widthFit = available / sizes.reduce((sum, size) => sum + size.aspect, 0)
       const displayHeight = Math.max(1, (byWidth ? widthFit : Math.min(widthFit, height)) * zoom)
-      const canvases = sizes.map(({ sheet, angle, aspect, height: original }, i) => {
+      const canvases = sizes.map(({ sheet, angle, aspect, height: original }) => {
         const displayWidth = displayHeight * aspect
         const density = Math.min(
           window.devicePixelRatio || 1,
@@ -226,15 +250,19 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
         canvas.height = Math.ceil(viewport.height)
         canvas.style.width = displayWidth + 'px'
         canvas.style.height = displayHeight + 'px'
-        canvas.setAttribute('aria-label', '第 ' + pages[i] + ' 页')
+        canvas.setAttribute('aria-label', '第 ' + sheet.pageNumber + ' 页')
         tasks.push(sheet.render({ canvas, viewport }))
         return canvas
       })
       // Swap the whole spread at once so a slower page never leaves a blank half.
       await Promise.all(tasks.map((task) => task.promise))
       if (!active) return
+      const same = drawnPage.current === page
+      const x = same ? viewer.scrollLeft / Math.max(1, viewer.scrollWidth - viewer.clientWidth) : 0
+      const y = same ? viewer.scrollTop / Math.max(1, viewer.scrollHeight - viewer.clientHeight) : 0
       row.replaceChildren(...canvases)
-      viewer.scrollTo(0, 0)
+      viewer.scrollTo(x * (viewer.scrollWidth - viewer.clientWidth), y * (viewer.scrollHeight - viewer.clientHeight))
+      drawnPage.current = page
     }
     void draw().catch(() => {
       if (active) setError('无法渲染这一页。')
@@ -243,48 +271,14 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
       active = false
       for (const task of tasks) task.cancel()
     }
-  }, [doc, first, last, width, height, byWidth, zoom, rotation])
+  }, [doc, ready, pair, first, last, page, width, height, byWidth, zoom, rotation])
 
   function turn(delta: number) {
-    if (delta < 0 && first > 1) setPage(Math.max(1, first - (spread ? 2 : 1)))
+    if (!ready) return
+    if (delta < 0 && first > 1) setPage(first - 1)
     if (delta > 0 && last < count) setPage(last + 1)
   }
-
-  const keyDown = useEffectEvent((event: KeyboardEvent) => {
-    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.isComposing)
-      return
-    if (event.target instanceof Element && event.target.closest('input, select, textarea, dialog'))
-      return
-    if (event.key === 'ArrowLeft' || event.key === 'PageUp') turn(-1)
-    else if (event.key === 'ArrowRight' || event.key === 'PageDown') turn(1)
-    else if (event.key === 'Home') setPage(1)
-    else if (event.key === 'End') setPage(count)
-    else return
-    event.preventDefault()
-  })
-  const wheelTurn = useEffectEvent(turn)
-  useEffect(() => {
-    const node = container.current!
-    const surface = node.closest<HTMLElement>('[data-fullscreen]')
-    if (!full || !doc || !surface) return
-    let lastWheel = -Infinity
-    function wheel(e: WheelEvent) {
-      if (e.ctrlKey || e.metaKey || !e.deltaY || node.scrollHeight > node.clientHeight + 1) return
-      e.preventDefault()
-      if (e.timeStamp - lastWheel > 240) wheelTurn(e.deltaY)
-      lastWheel = e.timeStamp
-    }
-    // Focus may fall back to the document when a page button becomes disabled.
-    function shortcut(event: KeyboardEvent) {
-      if (document.fullscreenElement === surface) keyDown(event)
-    }
-    window.addEventListener('keydown', shortcut)
-    node.addEventListener('wheel', wheel, { passive: false })
-    return () => {
-      window.removeEventListener('keydown', shortcut)
-      node.removeEventListener('wheel', wheel)
-    }
-  }, [full, doc])
+  useReaderNavigation(container, !!doc && !error, true, turn, (end) => setPage(end ? count : 1))
 
   const tools = doc && !error && (
     <>
@@ -313,20 +307,23 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
       >
         <ChevronRight />
       </button>
-      {full && count > 1 && (
-        <button
-          className="icon-btn"
-          aria-label="双页阅读"
-          title={spread ? '切换为单页阅读' : '切换为双页阅读'}
-          aria-pressed={spread}
-          onClick={() => {
-            setDual(!spread)
-            setFitWidth(false)
-            setZoom(1)
-          }}
+      {count > 1 && (
+        <LayoutSelect
+          value={choice}
+          change={(next) => { if (next !== 'scroll') chooseLayout(next) }}
+          paired={spread}
         >
-          <BookOpen />
-        </button>
+          {full && (
+            <button
+              className="icon-btn" aria-label="双页阅读"
+              title={spread ? '切换为单页阅读' : '切换为双页阅读'}
+              aria-pressed={spread}
+              onClick={() => chooseLayout(spread ? 'single' : 'double')}
+            >
+              <BookOpen />
+            </button>
+          )}
+        </LayoutSelect>
       )}
       <button
         className="icon-btn"
@@ -337,16 +334,25 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
       >
         <Minus />
       </button>
-      <button
-        className="text-btn"
-        title={full ? '适应整页' : '适应宽度'}
-        onClick={() => {
-          setZoom(1)
-          setFitWidth(false)
-        }}
-      >
-        {full && zoom === 1 ? (byWidth ? '页宽' : '整页') : zoom * 100 + '%'}
-      </button>
+      {full ? (
+        <button className="text-btn" title="适应整页" onClick={() => chooseFit('page')}>
+          {zoom === 1 ? (byWidth ? '页宽' : '整页') : zoom * 100 + '%'}
+        </button>
+      ) : (
+        <label className="pdf-fit" title="缩放方式">
+          <span>{zoom === 1 ? (byWidth ? '页宽' : '整页') : zoom * 100 + '%'}</span>
+          <ChevronDown />
+          <select
+            aria-label="缩放方式"
+            value={zoom !== 1 ? 'zoom' : byWidth ? 'width' : 'page'}
+            onChange={(e) => chooseFit(e.target.value === 'page' ? 'page' : 'width')}
+          >
+            {zoom !== 1 && <option disabled value="zoom">{zoom * 100}%</option>}
+            <option value="page">适应整页</option>
+            <option value="width">适应宽度</option>
+          </select>
+        </label>
+      )}
       <button
         className="icon-btn"
         aria-label="放大 PDF"
@@ -360,12 +366,9 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
         <button
           className="icon-btn"
           aria-label="适应宽度"
-          aria-pressed={fitWidth}
+          aria-pressed={byWidth}
           title="适应宽度"
-          onClick={() => {
-            setFitWidth(!fitWidth)
-            setZoom(1)
-          }}
+          onClick={() => chooseFit(byWidth ? 'page' : 'width')}
         >
           <MoveHorizontal />
         </button>
@@ -401,6 +404,8 @@ export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) 
       <div
         ref={container}
         className="pdf-page"
+        tabIndex={0}
+        aria-label="PDF 阅读区"
         data-fitted={(!byWidth && zoom <= 1) || undefined}
         hidden={!doc || !!error}
       >

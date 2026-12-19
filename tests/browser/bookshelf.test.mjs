@@ -385,6 +385,58 @@ test('standalone reader seeks over a large RAR, rejects a full response and shar
   await page.locator('.package-view .image-frame img[alt="2.png"]').waitFor()
 })
 
+test('unpacked EPUB reads only the active chapter when turning pages, then pairs fixed images', async (t) => {
+  const { page } = await open(t)
+  const png = await readFile(fixturePath('sample.png'))
+  let chapters = 0
+  const server = await listen(t, (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*')
+    if (req.url === '/subject_top.json') return res.end(JSON.stringify({
+      schema_version: 2, subjects: [{ slug: 'art', name_zh: '绘画' }],
+      books: [{ repo_name: 'sample', title: '画册', asset_path: 'volume', subjects: ['art'] }],
+    }))
+    if (req.url === '/volume/content.opf') return res.end(
+      '<package><manifest><item id="a" href="a.xhtml"/><item id="b" href="b.xhtml"/>' +
+      '<item id="c" href="c.xhtml"/><item id="pic" href="art.png" media-type="image/png"/>' +
+      '<item id="missing" href="missing.png"/></manifest><spine><itemref idref="a"/>' +
+      '<itemref idref="b" properties="rendition:layout-pre-paginated"/>' +
+      '<itemref idref="c" properties="rendition:layout-pre-paginated"/></spine></package>')
+    if (req.url === '/volume/a.xhtml') {
+      chapters++
+      return res.end('<html><body><img src="missing.png"/><script>throw Error()</script>' +
+        '<table><tr><td>' + 'longtext'.repeat(23) + '</td><td>第二列</td></tr></table>' +
+        '<p>正文段落</p>'.repeat(200) + '</body></html>')
+    }
+    if (req.url === '/volume/b.xhtml' || req.url === '/volume/c.xhtml')
+      return res.end('<html><body><img src="art.png"/></body></html>')
+    if (req.url === '/volume/art.png') return res.end(png)
+    res.writeHead(404).end()
+  })
+  await page.getByLabel('地址栏').fill(server + '/subject_top.json')
+  await page.getByLabel('地址栏').press('Enter')
+  await file(page, '分类').dblclick()
+  await file(page, '绘画').dblclick()
+  await file(page, '画册').click()
+  await page.locator('.reader article').waitFor()
+  await button(page, '放大预览').click()
+  const initial = chapters
+  await page.getByLabel('页面布局', { exact: true }).selectOption('double')
+  await page.locator('.reader-pagination').filter({ hasText: '本章第 1–2' }).waitFor()
+  const table = page.locator('.reader-page table')
+  assert(await table.evaluate((el) => {
+    const box = el.getBoundingClientRect()
+    const viewport = el.closest('.reader-viewport').getBoundingClientRect()
+    return box.right <= (viewport.left + viewport.right) / 2 && el.scrollWidth <= el.clientWidth + 1
+  }))
+  await button(page, '下一页').click()
+  await page.locator('.reader-pagination').filter({ hasText: '本章第 3–4' }).waitFor()
+  assert.equal(chapters, initial)
+  assert.equal(await page.locator('.reader script').count(), 0)
+  await button(page, '下一章').click()
+  await page.locator('.picture-spread img').nth(1).waitFor()
+  assert.equal(await page.locator('.picture-spread img').count(), 2)
+})
+
 test('site v1 and libr catalogues validate resources, resolve references and open unpacked books', async (t) => {
   const { page } = await open(t)
   let reads = 0

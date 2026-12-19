@@ -441,6 +441,31 @@ export function FolderPreview({
   onClose: () => void
 }) {
   const [depth, setDepth] = useState(1)
+  const scanControls = (canExpand || scanning) && (
+    <div className="scan-controls">
+      {scanning ? (
+        <button className="btn" onClick={onStop}>
+          停止展开
+        </button>
+      ) : (
+        <>
+          <select
+            aria-label="展开深度"
+            value={depth}
+            onChange={(e) => setDepth(Number(e.target.value))}
+          >
+            <option value={1}>1 层</option>
+            <option value={2}>2 层</option>
+            <option value={3}>3 层</option>
+            <option value={Infinity}>全部层级</option>
+          </select>
+          <button className="btn" onClick={() => onExpand(depth)}>
+            展开子目录
+          </button>
+        </>
+      )}
+    </div>
+  )
   return (
     <div className="preview-content">
       <header className="pane-heading preview-heading">
@@ -468,38 +493,18 @@ export function FolderPreview({
             open={openChild}
             feed={playFolder}
             enter={onEnter}
-          />
+          >
+            {scanControls}
+          </FolderOverview>
         ) : (
-          <p>
-            单击文件在这里查看，双击或按 Enter 放大。
-            <br />
-            双击文件夹进入，点左侧目录树的箭头查看子目录。
-          </p>
-        )}
-        {(canExpand || scanning) && (
-          <div className="scan-controls">
-            {scanning ? (
-              <button className="btn" onClick={onStop}>
-                停止展开
-              </button>
-            ) : (
-              <>
-                <select
-                  aria-label="展开深度"
-                  value={depth}
-                  onChange={(e) => setDepth(Number(e.target.value))}
-                >
-                  <option value={1}>1 层</option>
-                  <option value={2}>2 层</option>
-                  <option value={3}>3 层</option>
-                  <option value={Infinity}>全部层级</option>
-                </select>
-                <button className="btn" onClick={() => onExpand(depth)}>
-                  展开子目录
-                </button>
-              </>
-            )}
-          </div>
+          <>
+            <p>
+              单击文件在这里查看，双击或按 Enter 放大。
+              <br />
+              双击文件夹进入，点左侧目录树的箭头查看子目录。
+            </p>
+            {scanControls}
+          </>
         )}
       </div>
     </div>

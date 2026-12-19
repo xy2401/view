@@ -11,7 +11,7 @@ const png = await readFile(fixturePath('sample.png'))
 const button = (page, name) => page.getByRole('button', { name, exact: true })
 const entry = (page, name) => page.locator('[data-entry-url$="/' + name + '"]')
 const frame = (page, name) => page.locator('.image-frame:not(.holding) img[alt="' + name + '"]')
-async function album(t, { browsing = {}, layout = 'list', init, initArg, handle, restore = false } = {}) {
+async function album(t, { browsing = {}, layout = 'list', init, initArg, handle, restore = false, hasTouch = false } = {}) {
   const server = await startSharing({
     host: '127.0.0.1',
     webRoot: fileURLToPath(new URL('../../apps/web/dist/', import.meta.url)),
@@ -21,7 +21,7 @@ async function album(t, { browsing = {}, layout = 'list', init, initArg, handle,
   t.after(() => server.stop())
   const browser = await chromium.launch({ executablePath: process.env.VIEW_CHROMIUM_PATH })
   t.after(() => browser.close())
-  const page = await browser.newPage({ viewport: { width: 1360, height: 850 } })
+  const page = await browser.newPage({ viewport: { width: 1360, height: 850 }, hasTouch })
   page.setDefaultTimeout(6500)
   const errors = []
   page.on('pageerror', (e) => errors.push(e.message))
@@ -93,6 +93,8 @@ test('folder overview, file menu, dark theme and workspace survive desktop reloa
   await page.locator('html[data-theme=dark]').waitFor()
   await entry(page, 'nested/').click()
   await button(page, '播放此文件夹').waitFor()
+  const actions = page.locator('.folder-actions')
+  assert.equal((await button(actions, '进入文件夹').boundingBox()).y, (await button(actions, '展开子目录').boundingBox()).y)
   assert.match(await page.locator('.folder-overview').innerText(), /图片 4/)
   await button(page, '预览 03.png').click()
   await frame(page, '03.png').waitFor()
@@ -272,12 +274,15 @@ test('preview heading keeps file details on one line and leaves actions visible 
   })
   const heading = page.locator('.preview-heading')
   const title = heading.locator('h2')
-  const details = heading.locator('small')
+  const details = heading.locator('.heading-text small')
   async function checkRow() {
     const box = await heading.boundingBox()
     const name = await title.boundingBox()
     const info = await details.boundingBox()
-    assert.equal(box.height, 40)
+    assert.equal(box.height, box.width < 860 ? 76 : 40)
+    assert(name.y + name.height <= box.y + 40)
+    const close = await button(heading, '关闭预览栏').boundingBox()
+    assert(close.y + close.height <= box.y + 40)
     assert(name.x + name.width <= info.x && Math.abs(name.y - info.y) < 6)
     assert(await heading.evaluate((el) => el.scrollWidth <= el.clientWidth))
     assert(await button(heading, '关闭预览栏').isVisible())
@@ -312,7 +317,8 @@ test('desktop chrome stays compact and image navigation shares the toolbar in ev
   assert.equal(await height('.directory-toolbar'), 36)
   assert.equal(await height('.statusbar'), 24)
   assert.equal(await height('.file-scroll'), 980)
-  assert.equal(await height('.image-frame'), 940)
+  assert.equal(await height('.preview-heading'), 40)
+  assert.equal(await height('.image-frame'), 976)
   assert.equal(await page.locator('.preview-footer').count(), 0)
   assert.equal(await tools.locator('.steps span').innerText(), '1 / 4')
   assert(await button(tools, '上一个').isDisabled())
@@ -328,10 +334,25 @@ test('desktop chrome stays compact and image navigation shares the toolbar in ev
   await button(tools, '下一个').click()
   await frame(page, '02.png').waitFor()
   await button(page, '放大预览').click()
-  assert.equal(await height('.image-frame'), 1004)
+  assert.equal(await height('.image-frame'), 1040)
   assert.equal(await tools.locator('.steps span').innerText(), '2 / 4')
   await button(tools, '上一个').click()
   await frame(page, '01.png').waitFor()
+})
+
+test('touch preview never clips the image controls or file navigation', async (t) => {
+  const page = await album(t, { hasTouch: true })
+  await entry(page, '01.png').dblclick()
+  await frame(page, '01.png').waitFor()
+  const tools = page.getByRole('toolbar', { name: '图片工具' })
+  for (const width of [860, 390, 320, 268]) {
+    await page.setViewportSize({ width, height: 720 })
+    assert(await tools.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    const next = await button(tools, '下一个').boundingBox()
+    assert(next.x + next.width <= width)
+  }
+  await button(tools, '下一个').tap()
+  await frame(page, '02.png').waitFor()
 })
 
 test('fitted photos stay inside a fractional split pane after zoom and rotation', async (t) => {

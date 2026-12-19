@@ -1,4 +1,4 @@
-import { lazy, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrowUp, ChevronLeft, ChevronRight, File, Folder, FolderOpen } from 'lucide-react'
 import type { Entry } from '../sources'
 import { readRange } from '../sources/boundedFile'
@@ -14,12 +14,18 @@ import { DownloadButton } from './DownloadButton'
 import { ImagePreview, ImageToolbar, type ImageToolState } from './ImagePreview'
 import { TextPreview } from './Preview'
 import { PreviewError, RecoveryActions } from './PreviewError'
+import { PreviewTools } from './PreviewTools'
 import { progressId, readProgress, saveProgress } from './progress'
 
 const Pdf = lazy(() => import('./Pdf'))
 const order = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
-function MemberView({ item }: { item: Member }) {
+function MemberView({ item, toolbarHost, back, children }: {
+  item: Member
+  toolbarHost?: HTMLElement | null
+  back: () => void
+  children: ReactNode
+}) {
   const [data, setData] = useState<{ entry: Entry; bytes: Uint8Array }>()
   const [error, setError] = useState('')
   const [checked, setChecked] = useState(false)
@@ -47,43 +53,50 @@ function MemberView({ item }: { item: Member }) {
       if (url) URL.revokeObjectURL(url)
     }
   }, [item])
-  if (error)
-    return (
-      <p className="stage-message" role="alert">
-        {error}
-      </p>
-    )
-  if (!data) return <p className="stage-message">正在读取…</p>
+  const kind = data && (classifyPrefix(data.bytes) ?? mediaKind(data.entry.name))
+  const memberTools = (
+    <PreviewTools host={toolbarHost} className="member-tools">
+      <button aria-label="返回目录" title="返回目录" onClick={back}>
+        <FolderOpen />
+        <span>返回目录</span>
+      </button>
+      <span title={item.path}>{item.path}</span>
+      {data && <DownloadButton entry={data.entry} />}
+      {!error && kind === 'image' && (
+        <ImageToolbar
+          state={tools}
+          coverAction={null}
+          onCheckerboard={setChecked}
+          checked={checked}
+          commands={commands}
+          playing={false}
+        />
+      )}
+      {children}
+    </PreviewTools>
+  )
+  if (error || !data) return (
+    <>
+      {memberTools}
+      <p className="stage-message" role={error ? 'alert' : 'status'}>{error || '正在读取…'}</p>
+    </>
+  )
   const { entry, bytes } = data
-  const kind = classifyPrefix(bytes) ?? mediaKind(entry.name)
   const format = detectFormat(entry.name, bytes)
   return (
     <>
-      <div className="member-name">
-        <span title={item.path}>{item.path}</span>
-        <DownloadButton entry={entry} />
-      </div>
+      {memberTools}
       {kind === 'image' ? (
-        <>
-          <ImageToolbar
-            state={tools}
-            coverAction={null}
-            onCheckerboard={setChecked}
-            checked={checked}
-            commands={commands}
-            playing={false}
-          />
-          <ImagePreview
-            entry={entry}
-            fullscreen={false}
-            onToolsChange={setTools}
-            checked={checked}
-            previous={null}
-            commands={commands}
-            ready={() => {}}
-            onError={() => setError('无法解码图片')}
-          />
-        </>
+        <ImagePreview
+          entry={entry}
+          fullscreen={false}
+          onToolsChange={setTools}
+          checked={checked}
+          previous={null}
+          commands={commands}
+          ready={() => {}}
+          onError={() => setError('无法解码图片')}
+        />
       ) : kind === 'text' ? (
         <TextPreview entry={entry} markdown={/\.(?:md|markdown)$/i.test(entry.name)} />
       ) : kind === 'pdf' ? (
@@ -200,6 +213,7 @@ export default function ArchiveView(props: ArchiveProps) {
     [active, items, prefix, query],
   )
   const index = active ? pages.indexOf(active) : -1
+  const locationLabel = (query ? '搜索结果' : '/' + prefix) + ' · ' + list.length + ' 项'
   function show(item?: Member) {
     const selected = item?.entry
     if (selected?.archiveStored && pack && onPlayMember) {
@@ -245,12 +259,8 @@ export default function ArchiveView(props: ArchiveProps) {
       }}
     >
       {active ? (
-        <>
-          <div className="media-tools">
-            <button onClick={() => show()}>
-              <FolderOpen />
-              返回目录
-            </button>
+        <RecoveryActions value={null}>
+          <MemberView key={active.path} item={active} toolbarHost={props.toolbarHost} back={() => show()}>
             {index >= 0 && (
               <div className="steps">
                 <button
@@ -260,7 +270,7 @@ export default function ArchiveView(props: ArchiveProps) {
                 >
                   <ChevronLeft />
                 </button>
-                {index + 1} / {pages.length}
+                <span title={index + 1 + ' / ' + pages.length}>{index + 1} / {pages.length}</span>
                 <button
                   aria-label="下一页"
                   disabled={index === pages.length - 1}
@@ -270,14 +280,11 @@ export default function ArchiveView(props: ArchiveProps) {
                 </button>
               </div>
             )}
-          </div>
-          <RecoveryActions value={null}>
-            <MemberView key={active.path} item={active} />
-          </RecoveryActions>
-        </>
+          </MemberView>
+        </RecoveryActions>
       ) : (
         <>
-          <div className="media-tools">
+          <PreviewTools host={props.toolbarHost} className="package-tools">
             <button
               aria-label="压缩包上一级"
               disabled={!prefix && !query}
@@ -285,6 +292,7 @@ export default function ArchiveView(props: ArchiveProps) {
             >
               <ArrowUp />
             </button>
+            <span className="package-path" title={locationLabel}>{locationLabel}</span>
             <input
               aria-label="搜索压缩包"
               placeholder="搜索压缩包"
@@ -297,10 +305,7 @@ export default function ArchiveView(props: ArchiveProps) {
             {!!pages.length && (
               <button onClick={() => show(pages[0])}>看图 · {pages.length}</button>
             )}
-          </div>
-          <small className="package-path">
-            {query ? '搜索结果' : '/' + prefix} · {list.length} 项
-          </small>
+          </PreviewTools>
           <div className="package-list" key={prefix + query}>
             {list.slice(0, limit).map((item) => (
               <button

@@ -183,13 +183,16 @@ test('zip directories, search, individual extraction and comic pages work offlin
   await file(page, 'album.zip').click()
   const list = page.locator('.package-list')
   await list.getByText('chapter').click()
+  const header = page.locator('.preview-heading')
+  await header.locator('.package-path').filter({ hasText: 'chapter/' }).waitFor()
   await button(page, '压缩包上一级').click()
-  await page.getByLabel('搜索压缩包').fill('txt')
+  await header.getByLabel('搜索压缩包').fill('txt')
   assert.deepEqual(reads.splice(0), ['album.zip/?archive-index=1'])
   await list.getByText('chapter/note.txt').click()
   await page.getByText('Embedded text').waitFor()
+  assert(await header.getByText('chapter/note.txt').isVisible())
   assert.deepEqual(reads.splice(0), ['album.zip/chapter/note.txt'])
-  await button(page, '返回目录').click()
+  await button(header, '返回目录').click()
   assert.equal(await list.getByRole('button').count(), 1)
   await file(page, 'book.cbz').click()
   await page.locator('.image-frame img[alt="2.png"]').waitFor()
@@ -197,7 +200,12 @@ test('zip directories, search, individual extraction and comic pages work offlin
   await page.locator('.file-details').getByText('CBZ（ZIP）').waitFor()
   await button(page, '文件信息').click()
   assert.deepEqual(reads.splice(0), ['book.cbz/?archive-index=1', 'book.cbz/chapter/2.png'])
-  await button(page, '下一页').click()
+  const member = header.locator('.member-tools')
+  await button(member, '放大').click()
+  const zoom = await button(member, '放大').boundingBox()
+  const next = await button(member, '下一页').boundingBox()
+  assert(Math.abs(zoom.y + zoom.height / 2 - next.y - next.height / 2) < 1)
+  await button(member, '下一页').click()
   await page.locator('.image-frame img[alt="10.png"]').waitFor()
   assert.deepEqual(reads.splice(0), ['book.cbz/chapter/10.png'])
   await file(page, 'album.zip').click()
@@ -582,14 +590,326 @@ test('real Office, Photoshop and source previews stay local and untrusted links 
   await page.locator('.file-details').getByText('工作表数').waitFor()
   await file(page, 'design.psd').click()
   await page.locator('.psd-view canvas[width="1080"]').waitFor()
-  await page.locator('.layer-list summary').click()
+  const before = await page.locator('.psd-view').boundingBox()
+  await page.locator('.preview-heading .layer-list summary').click()
   assert.equal(await page.locator('.layer-list li').count(), 3)
+  assert.deepEqual(await page.locator('.psd-view').boundingBox(), before)
   await page.locator('.file-details').getByText('图层数').waitFor()
   await button(page, '文件信息').click()
   await file(page, 'code.ts').click()
   await page.locator('.source-code .hljs-keyword').first().waitFor()
   assert.match(await fontFamily(page.locator('.source-code')), /\bmonospace$/)
   assert.equal(await page.locator('.source-code img').count(), 0)
+})
+
+test('large sheets leave room for the file name and keep row and column navigation accessible', async (t) => {
+  const { utils, write } = createRequire(new URL('../../apps/web/package.json', import.meta.url))('xlsx')
+  const book = utils.book_new()
+  const rows = Array.from({ length: 150 }, (_, i) =>
+    Array.from({ length: 36 }, (_, j) => 'R' + (i + 1) + 'C' + (j + 1)))
+  utils.book_append_sheet(book, utils.aoa_to_sheet(rows), '这是一份工作表名称很长的测试表格')
+  const data = write(book, { bookType: 'xlsx', type: 'buffer' })
+  const page = await open(t, { 'first.xlsx': data, 'second.xlsx': data })
+  await file(page, 'first.xlsx').dblclick()
+  const header = page.locator('.preview-heading')
+  const tools = header.locator('.sheet-tools')
+  await page.getByRole('cell', { name: 'R1C1', exact: true }).waitFor()
+  await button(header, '下一个').waitFor()
+  for (const width of [1280, 1000, 860, 680, 390, 268]) {
+    await page.setViewportSize({ width, height: 720 })
+    const box = await header.boundingBox()
+    assert(width >= 860 ? box.height === 40 : box.height <= 80)
+    assert((await header.locator('h2').boundingBox()).width > 40)
+    for (const row of [header, tools])
+      assert(await row.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    const sheet = await page.locator('.sheet-view').boundingBox()
+    assert.equal(sheet.y + sheet.height, 720)
+  }
+  await button(tools, '下一组行').click()
+  await page.getByRole('cell', { name: 'R81C1', exact: true }).waitFor()
+  await button(tools, '后 32 列').click()
+  await page.getByRole('cell', { name: 'R81C33', exact: true }).waitFor()
+  await button(header, '下一个').click()
+  await header.getByText('second.xlsx', { exact: true }).waitFor()
+  await page.getByRole('cell', { name: 'R1C1', exact: true }).waitFor()
+})
+
+function readingBook(sections, resources = {}, metadata = '') {
+  const items = Object.keys(resources).map((name, i) => '<item id="i' + i + '" href="' + name + '"/>')
+  const refs = sections.map((section, i) => {
+    items.push('<item id="s' + i + '" href="' + i + '.xhtml"/>')
+    return '<itemref idref="s' + i + '" properties="' + (section.properties ?? '') + '"/>'
+  })
+  return zip({
+    'META-INF/container.xml': '<container><rootfile full-path="book.opf"/></container>',
+    'book.opf': '<package><metadata>' + metadata + '</metadata><manifest>' + items.join('') +
+      '</manifest><spine>' + refs.join('') + '</spine></package>',
+    ...resources,
+    ...Object.fromEntries(sections.map(({ body }, i) => [i + '.xhtml', '<html><body>' + body + '</body></html>'])),
+  })
+}
+
+test('EPUB keeps file and page controls above the text in wide and narrow previews', async (t) => {
+  const book = readingBook([{ body: '<p>正文</p>'.repeat(300) }, { body: '<p>第二章</p>' }])
+  const page = await open(t, { 'a.epub': book, 'b.epub': book })
+  await file(page, 'a.epub').click()
+  const header = page.locator('.preview-heading')
+  const tools = page.locator('.reader-tools')
+  const layout = tools.getByLabel('页面布局', { exact: true })
+  const pagination = tools.locator('.reader-pagination')
+  await layout.waitFor()
+  assert.equal(await page.locator('.preview-footer, .reader-pagination').count(), 0)
+  await button(header, '下一个').click()
+  await header.getByText('b.epub', { exact: true }).waitFor()
+  await button(header, '上一个').click()
+  await header.getByText('a.epub', { exact: true }).waitFor()
+  await layout.selectOption('double')
+  await pagination.waitFor()
+  await button(page, '放大预览').click()
+  await header.getByText('文件 1 / 2', { exact: true }).waitFor()
+  await pagination.filter({ hasText: '本章第 1–2' }).waitFor()
+  for (const width of [1280, 390, 268]) {
+    await page.setViewportSize({ width, height: 800 })
+    assert.equal(await page.locator('.preview-footer').count(), 0)
+    for (const row of [header, tools]) {
+      assert(await row.evaluate((el) => el.scrollWidth <= el.clientWidth && el.clientHeight < 50))
+    }
+    const reader = await page.locator('.reader-page').boundingBox()
+    const frame = await page.locator('.preview-content').boundingBox()
+    assert(Math.abs(reader.y + reader.height - frame.y - frame.height) < 1)
+  }
+  await button(tools, '下一页').click()
+  await pagination.filter({ hasText: '本章第 2 /' }).waitFor()
+  await tools.getByLabel('章节目录').selectOption('1')
+  await page.locator('.reader-page').getByText('第二章').waitFor()
+  await layout.selectOption('scroll')
+  assert.equal(await page.locator('.reader-pagination, .preview-footer').count(), 0)
+})
+
+test('EPUB reflows long paragraphs, keeps visible text and remembers each book layout', async (t) => {
+  const paragraph = Array.from({ length: 1300 }, (_, i) => '第' + i + '句，沿着河岸一直走到石桥。').join('')
+  const book = readingBook([{ body: '<p>' + paragraph + '</p>' }, { body: 'End' }])
+  const page = await open(t, { 'story.epub': book, 'manual.epub': book })
+  await file(page, 'story.epub').dblclick()
+  const layout = page.getByLabel('页面布局', { exact: true })
+  const reader = page.locator('.reader-page')
+  const caption = page.locator('.reader-pagination span')
+  const expectPage = (first) => caption.filter({ hasText: '本章第 ' + first }).waitFor()
+  await layout.selectOption('double')
+  await expectPage('1–2')
+  // Expanding initially focuses the close button, not the article.
+  await button(page, '关闭预览栏').focus()
+  await page.keyboard.press('ArrowRight')
+  await expectPage('3–4')
+  await reader.focus()
+  await page.keyboard.press('PageDown')
+  await expectPage('5–6')
+  // The entire paragraph is present in the DOM. Check the actual character
+  // rectangles against the clipped reader, including after a fresh mount.
+  function visibleOffset(offset) {
+    const article = document.querySelector('.reader-page article')
+    const text = article?.querySelector('p')?.firstChild
+    if (!text) return false
+    const rect = article.parentElement.getBoundingClientRect()
+    const window = document.querySelector('.reader-page').getBoundingClientRect()
+    const range = document.createRange()
+    const bounds = (i) => {
+      range.setStart(text, i)
+      range.setEnd(text, i + 1)
+      return range.getBoundingClientRect()
+    }
+    if (offset == null) {
+      let low = 0
+      let high = text.length
+      while (low < high) {
+        const middle = (low + high) >> 1
+        if (bounds(middle).right < rect.left) low = middle + 1
+        else high = middle
+      }
+      return low
+    }
+    const box = bounds(offset)
+    return box.left >= rect.left - 1 && box.right <= rect.right + 1 &&
+      box.top >= window.top && box.bottom <= window.bottom
+  }
+  const offset = await page.evaluate(visibleOffset)
+  assert(offset > 500)
+  await button(page, '阅读设置').click()
+  for (let i = 0; i < 6; i++) await button(page, '增大字号').click()
+  await page.waitForFunction(visibleOffset, offset)
+  await layout.selectOption('single')
+  await page.waitForFunction(visibleOffset, offset)
+  await layout.selectOption('scroll')
+  await page.waitForFunction(visibleOffset, offset)
+  await layout.selectOption('double')
+  await page.keyboard.press('Escape')
+  await page.waitForFunction(visibleOffset, offset)
+  await file(page, 'manual.epub').click()
+  await page.locator('.reader article').waitFor()
+  assert.equal(await layout.inputValue(), 'scroll')
+  assert.equal(await reader.evaluate((node) => getComputedStyle(node).fontSize), '24px')
+  await layout.selectOption('single')
+  await file(page, 'story.epub').click()
+  await page.waitForFunction(visibleOffset, offset)
+  assert.equal(await layout.inputValue(), 'double')
+  await button(page, '预览全屏').click()
+  await page.waitForFunction(visibleOffset, offset)
+  await button(page, '退出预览全屏').click()
+  await file(page, 'manual.epub').click()
+  await page.locator('.reader article').waitFor()
+  assert.equal(await layout.inputValue(), 'single')
+})
+
+test('EPUB pages cover every character once, and old scroll progress and fragment links still work', async (t) => {
+  const paragraph = '一二三四五六七八九十'.repeat(1055)
+  const book = readingBook([
+    { body: '<a href="1.xhtml#end">前往末段</a>' },
+    { body: '<p id="start">' + paragraph + '</p><h2 id="end">真正的末段</h2><a href="#start">开头</a>' },
+  ])
+  const page = await open(t, { 'legacy.epub': book, 'other.txt': 'Other' })
+  await file(page, 'legacy.epub').click()
+  const layout = page.getByLabel('页面布局', { exact: true })
+  await layout.selectOption('single')
+  await file(page, 'other.txt').click()
+  await page.getByText('Other', { exact: true }).waitFor()
+  await page.evaluate(() => {
+    const [{ id }] = JSON.parse(localStorage.getItem('view.reading.v1'))
+    localStorage.setItem('view.reading.v1', JSON.stringify([{ id, value: 1.5 }]))
+  })
+  await file(page, 'legacy.epub').dblclick()
+  const reader = page.locator('.reader-page')
+  await page.waitForFunction(() => {
+    const el = document.querySelector('.reader-page')
+    return el && Math.abs(el.scrollTop / (el.scrollHeight - el.clientHeight) - 0.5) < 0.02
+  })
+  assert.equal(await layout.inputValue(), 'scroll')
+  await layout.selectOption('double')
+  await button(page, '上一章').click()
+  await page.getByRole('link', { name: '前往末段' }).click()
+  const heading = reader.locator('h2')
+  await heading.waitFor()
+  await page.waitForFunction(() => {
+    const box = document.querySelector('.reader-page h2').getBoundingClientRect()
+    return box.left >= 0 && box.right <= innerWidth && box.bottom <= innerHeight
+  })
+  for (const mode of ['single', 'double']) {
+    await layout.selectOption(mode)
+    await button(page, '上一章').click()
+    await page.getByRole('link', { name: '前往末段' }).waitFor()
+    await button(page, '下一章').click()
+    await heading.waitFor()
+    await page.locator('.reader-pagination').filter({ hasText: '本章第 1' }).waitFor()
+    const ranges = await reader.evaluate(async (el) => {
+      const text = el.querySelector('p').firstChild
+      const viewport = el.querySelector('.reader-viewport')
+      const range = document.createRange()
+      const frame = () => new Promise((resolve) => requestAnimationFrame(resolve))
+      await frame()
+      await frame()
+      const boundary = (x) => {
+        let start = 0, end = text.length
+        while (start < end) {
+          const mid = (start + end) >> 1
+          range.setStart(text, mid)
+          range.setEnd(text, mid + 1)
+          if (range.getBoundingClientRect().left < x - 1) start = mid + 1
+          else end = mid
+        }
+        return start
+      }
+      const result = []
+      const next = document.querySelector('.reader-pagination button[aria-label="下一页"]')
+      for (let i = 0; i < 80; i++) {
+        const box = viewport.getBoundingClientRect()
+        result.push([boundary(box.left), boundary(box.right)])
+        if (next.disabled) break
+        next.click()
+        await frame()
+      }
+      return result
+    })
+    assert(ranges.length > 2 && ranges.length < 80)
+    assert.equal(ranges[0][0], 0)
+    for (let i = 1; i < ranges.length; i++) assert.equal(ranges[i][0], ranges[i - 1][1])
+    assert.equal(ranges.at(-1)[1], paragraph.length)
+    await page.getByRole('link', { name: '开头' }).click()
+    await page.locator('.reader-pagination').filter({ hasText: /本章第 1[– ]/ }).waitFor()
+  }
+})
+
+test('EPUB turns an odd chapter in both directions without repeating the penultimate page', async (t) => {
+  const tall = await sharp({ create: { width: 100, height: 1600, channels: 3, background: 'teal' } }).png().toBuffer()
+  const body = Array.from({ length: 5 }, (_, i) => '<img alt="Sheet' + (i + 1) + '" src="tall.png"/>').join('')
+  const page = await open(t, { 'odd.epub': readingBook([
+    { body }, { body: '<p>Next chapter</p><a href="0.xhtml">Back</a>' },
+  ], { 'tall.png': tall }) })
+  await file(page, 'odd.epub').dblclick()
+  await page.getByLabel('页面布局', { exact: true }).selectOption('double')
+  async function visible(...sheets) {
+    await page.waitForFunction((expected) => {
+      const frame = document.querySelector('.reader-viewport')?.getBoundingClientRect()
+      if (!frame) return false
+      const images = [...document.querySelectorAll('.reader-page img')].filter((img) => {
+        const rect = img.getBoundingClientRect()
+        return rect.left >= frame.left - 1 && rect.right <= frame.right + 1 &&
+          rect.top >= frame.top - 1 && rect.bottom <= frame.bottom + 1
+      })
+      return images.length === expected.length && images.every((img, i) => img.alt === 'Sheet' + expected[i])
+    }, sheets)
+  }
+  const next = button(page, '下一页')
+  await visible(1, 2)
+  await next.click()
+  await visible(3, 4)
+  await next.click()
+  await visible(5)
+  await next.click()
+  await page.getByText('Next chapter').waitFor()
+  assert(await next.isDisabled())
+  await button(page, '上一页').click()
+  await visible(5)
+  await button(page, '上一页').click()
+  await visible(3, 4)
+  await button(page, '下一章').click()
+  await page.getByRole('link', { name: 'Back' }).click()
+  await visible(1, 2)
+})
+
+test('EPUB pairs fixed picture pages, honors reflow overrides and leaves complex pages readable', async (t) => {
+  const img = await sharp({ create: { width: 400, height: 600, channels: 3, background: 'orange' } }).png().toBuffer()
+  const pages = Array.from({ length: 3 }, (_, i) => ({ body: '<img src="page.png" alt="图' + i + '"/>' }))
+  const book = readingBook([
+    ...pages,
+    { body: '<img src="page.png"/><span style="position:absolute">文字层</span>' },
+    { body: '<img src="page.png"/>', properties: 'rendition:layout-reflowable' },
+  ], { 'page.png': img }, '<meta property="rendition:layout">pre-paginated</meta>')
+  const page = await open(t, { 'art.epub': book })
+  await file(page, 'art.epub').dblclick()
+  const pictures = page.locator('.picture-spread img')
+  await pictures.first().waitFor()
+  const layout = page.getByLabel('页面布局', { exact: true })
+  await layout.selectOption('double')
+  await pictures.nth(1).waitFor()
+  const box = await pictures.first().boundingBox()
+  assert(Math.abs(box.width / box.height - 2 / 3) < 0.01)
+  await page.getByLabel('章节目录').selectOption('1')
+  await layout.selectOption('single')
+  await page.locator('.picture-spread img[alt="图1"]:only-child').waitFor()
+  await layout.selectOption('double')
+  await pictures.nth(1).waitFor()
+  await page.setViewportSize({ width: 390, height: 780 })
+  await page.locator('.picture-spread img[alt="图1"]:only-child').waitFor()
+  assert.equal(await layout.inputValue(), 'double')
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await pictures.nth(1).waitFor()
+  await button(page, '下一页').click()
+  await page.locator('.picture-spread img[alt="图2"]:only-child').waitFor()
+  await button(page, '下一章').click()
+  await page.getByText('文字层').waitFor()
+  assert.equal(await pictures.count(), 0)
+  await button(page, '下一章').click()
+  await page.locator('.reader article img').waitFor()
+  assert.equal(await pictures.count(), 0)
 })
 
 test('EPUB renders only book content, restores the chapter and persists typography', async (t) => {

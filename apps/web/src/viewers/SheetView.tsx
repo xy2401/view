@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { ChevronLeft, ChevronRight } from 'lucide-react'
+import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react'
 import { checkOffice } from './packages'
 import type { ViewerProps } from './registry'
 import { PreviewError } from './PreviewError'
+import { PreviewTools } from './PreviewTools'
 import type { SheetData } from './sheet.worker'
 
-export default function SheetView({ file, onDetails }: ViewerProps) {
+export default function SheetView({ file, onDetails, toolbarHost }: ViewerProps) {
   const worker = useRef<Worker | null>(null)
   const [data, setData] = useState<SheetData>()
   const [error, setError] = useState('')
@@ -44,11 +45,12 @@ export default function SheetView({ file, onDetails }: ViewerProps) {
       </p>
     )
   const { sheets, index, columns, rows, row, col, height, width } = data
+  const rowRange = height > 80 ? (row + 1) + '–' + (row + rows.length) + ' / ' + height + ' 行' : height + ' 行'
   const move = (row: number, col: number, sheet = index) =>
     worker.current?.postMessage({ row, col, index: sheet })
   return (
     <>
-      <div className="media-tools sheet-tools">
+      <PreviewTools host={toolbarHost} className="sheet-tools">
         <select
           aria-label="工作表"
           value={index}
@@ -60,28 +62,32 @@ export default function SheetView({ file, onDetails }: ViewerProps) {
             </option>
           ))}
         </select>
-        <button aria-label="上一组行" disabled={row === 0} onClick={() => move(row - 80, col)}>
-          <ChevronLeft />
-        </button>
-        {row + 1}–{row + rows.length} / {height} 行
-        <button
-          aria-label="下一组行"
-          disabled={row + rows.length >= height}
-          onClick={() => move(row + 80, col)}
-        >
-          <ChevronRight />
-        </button>
+        {height > 80 && (
+          <button aria-label="上一组行" title="上一组行" disabled={row === 0} onClick={() => move(row - 80, col)}>
+            <ChevronLeft />
+          </button>
+        )}
+        <span title={rowRange}>{rowRange}</span>
+        {height > 80 && (
+          <button
+            aria-label="下一组行" title="下一组行"
+            disabled={row + rows.length >= height}
+            onClick={() => move(row + 80, col)}
+          >
+            <ChevronRight />
+          </button>
+        )}
         {width > 32 && (
           <>
-            <button disabled={col === 0} onClick={() => move(row, col - 32)}>
-              前 32 列
+            <button aria-label="前 32 列" title="前 32 列" disabled={col === 0} onClick={() => move(row, col - 32)}>
+              <ChevronsLeft /><span>前 32 列</span>
             </button>
-            <button disabled={col + columns.length >= width} onClick={() => move(row, col + 32)}>
-              后 32 列
+            <button aria-label="后 32 列" title="后 32 列" disabled={col + columns.length >= width} onClick={() => move(row, col + 32)}>
+              <span>后 32 列</span><ChevronsRight />
             </button>
           </>
         )}
-      </div>
+      </PreviewTools>
       <div className="sheet-view" key={[index, row, col].join('-')}>
         <table>
           <thead>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Clapperboard, FolderOpen, Image, Music } from 'lucide-react'
 import { listEntries, type Entry, type Place } from '../sources'
 import { entryKind, formatOf, formats, isMediaKind, type ObservedKinds } from '../sources/fileQuery'
@@ -41,6 +41,7 @@ export function FolderOverview({
   open,
   feed,
   enter,
+  children,
 }: {
   folder: Entry
   coverRules: string
@@ -48,6 +49,7 @@ export function FolderOverview({
   open: (file: Entry) => void
   feed: (items: Entry[]) => void
   enter: () => void
+  children?: ReactNode
 }) {
   const [items, setItems] = useState<Entry[]>()
   const [error, setError] = useState('')
@@ -148,6 +150,7 @@ export function FolderOverview({
             播放此文件夹
           </button>
         )}
+        {children}
       </div>
     </div>
   )

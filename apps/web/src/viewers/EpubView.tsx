@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState } from 'react'
-import { ChevronLeft, ChevronRight, Minus, Plus, Square, Volume2, Settings2 } from 'lucide-react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Minus, Plus, Square, Volume2, Settings2 } from 'lucide-react'
 import type { ViewerProps } from './registry'
 import { PreviewError } from './PreviewError'
 import { openBook, type Book } from './book'
-import { readProgress, progressId, saveProgress } from './progress'
+import { progressId, readBookProgress, saveProgress } from './progress'
+import { LayoutSelect, useReaderNavigation } from './ReadingControls'
+import { textPages, type PageInfo, type TextPosition } from './textPages'
+import { loadSection, picturePages } from './picturePages'
 
 const key = 'view.reader.v1'
 function preferences() {
@@ -24,8 +27,19 @@ function preferences() {
 export default function EpubView({ entry, file, onDetails }: ViewerProps) {
   const [book, setBook] = useState<Book>()
   const id = progressId(entry, 'epub')
-  const [saved] = useState(() => readProgress(id))
-  const [position, move] = useState({ index: 0, offset: 0, anchor: '' })
+  const [saved] = useState(() => readBookProgress(id))
+  const [position, move] = useState<TextPosition & { index: number; fragment?: string; end?: boolean }>({
+    index: 0, fraction: 0,
+  })
+  const [layout, setLayout] = useState(saved.layout ?? 'auto')
+  const [flow, setFlow] = useState(saved.flow ?? 'scroll')
+  const [pictures, setPictures] = useState(false)
+  const [pages, setPages] = useState<PageInfo>()
+  const view = useRef<ReturnType<typeof textPages> | ReturnType<typeof picturePages> | null>(null)
+  const progress = useRef({ ...saved })
+  const paged = pictures || flow === 'paged'
+  const mode = paged ? layout : 'scroll'
+  const currentMode = useRef<typeof mode>(mode)
   const [style, setStyle] = useState(preferences)
   const [settings, setSettings] = useState(false)
   const [error, setError] = useState('')
@@ -35,8 +49,37 @@ export default function EpubView({ entry, file, onDetails }: ViewerProps) {
   const area = useRef<HTMLDivElement>(null)
   const { index } = position
   const count = book?.chapters.length || 0
-  function jump(index: number, anchor = '') {
-    if (index >= 0 && index < count) move({ index, offset: 0, anchor })
+  function jump(index: number, fragment = '', end = false) {
+    if (index >= 0 && index < count) move({ index, fraction: 0, fragment, end })
+  }
+  function turn(direction: number) {
+    if (loading || view.current?.turn(direction)) return
+    const target = pictures && pages
+      ? direction > 0 ? pages.last : pages.first - 2
+      : index + direction
+    jump(target, '', direction < 0 && paged)
+  }
+  function save() {
+    const { value, ...options } = progress.current
+    saveProgress(id, value, options)
+  }
+  useReaderNavigation(area, !!book, paged, turn)
+  // Measure once the reading toolbar and the loading indicator have settled.
+  useLayoutEffect(() => {
+    currentMode.current = mode
+    view.current?.layout(mode)
+  }, [mode, style, settings, loading])
+  function changeMode(next: typeof mode) {
+    if (!pictures) {
+      const flow = next === 'scroll' ? 'scroll' : 'paged'
+      progress.current.flow = flow
+      setFlow(flow)
+    }
+    if (next !== 'scroll') {
+      progress.current.layout = next
+      setLayout(next)
+    }
+    save()
   }
   useEffect(() => {
     try {
@@ -57,8 +100,8 @@ export default function EpubView({ entry, file, onDetails }: ViewerProps) {
           书名: data.title, 作者: data.author, 章节数: data.chapters.length,
           语言: data.language, 出版社: data.publisher, 资源数: data.files.length,
         })
-        if (saved >= 0 && saved < data.chapters.length)
-          move({ index: Math.floor(saved), offset: saved % 1, anchor: '' })
+        if (saved.value < data.chapters.length)
+          move({ index: Math.floor(saved.value), fraction: saved.value % 1, location: saved.location })
       })
       .catch((err) => {
         if (!controller.signal.aborted) setError(err.message)
@@ -79,55 +122,66 @@ export default function EpubView({ entry, file, onDetails }: ViewerProps) {
     if (!book) return
     const controller = new AbortController()
     const node = area.current!
+    const item = book.chapters[index]
     let release: (() => void) | undefined
-    let shown = false
-    let timer: number
+    let timer: number | undefined
     setError('')
     setLoading(true)
-    function save() {
-      if (!shown) return
-      const fraction = node.scrollTop / Math.max(1, node.scrollHeight - node.clientHeight)
-      saveProgress(id, index + Math.min(0.999, Math.max(0, fraction)))
-    }
-    function scroll() {
+    setPages(undefined)
+    function record({ fraction, location }: TextPosition) {
+      progress.current = { ...progress.current, value: index + fraction, location }
       clearTimeout(timer)
-      timer = window.setTimeout(save, 250)
+      timer = window.setTimeout(flush, 200)
     }
-    void book
-      .chapter(book.chapters[index].path, controller.signal)
-      .then(async (result) => {
+    function flush() {
+      if (timer === undefined) return
+      clearTimeout(timer)
+      timer = undefined
+      save()
+    }
+    function refresh() {
+      view.current?.layout(currentMode.current)
+    }
+    const observer = new ResizeObserver(refresh)
+    function fontsChanged() {
+      view.current?.layout(currentMode.current, true)
+    }
+    void loadSection(book, index, controller.signal)
+      .then((result) => {
         if (controller.signal.aborted) return result.release()
         release = result.release
-        node.replaceChildren(result.content)
-        await Promise.all(
-          [...node.querySelectorAll('img')].map((img) => img.decode().catch(() => {})),
-        )
-        if (controller.signal.aborted) return
+        const picture = item.fixed && result.picture
+        setPictures(!!picture)
+        if (picture) {
+          view.current = picturePages(node, book, index, picture, setPages)
+          record({ fraction: 0 })
+        } else {
+          view.current = textPages(node, result.content, position, (at, info) => {
+            setPages(info)
+            record(at)
+          })
+        }
         setLoading(false)
-        node.scrollTop = (node.scrollHeight - node.clientHeight) * position.offset
-        if (position.anchor)
-          [...node.querySelectorAll<HTMLElement>('[data-anchor]')]
-            .find((el) => el.dataset.anchor === position.anchor)
-            ?.scrollIntoView({ block: 'start' })
-        shown = true
-        save()
+        observer.observe(node)
+        document.fonts.addEventListener('loadingdone', fontsChanged)
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
-          setError(err.message)
           setLoading(false)
+          setPictures(false)
+          setError(err.message)
         }
       })
-    window.addEventListener('pagehide', save)
-    node.addEventListener('scroll', scroll)
+    window.addEventListener('pagehide', flush)
     return () => {
-      save()
+      flush()
       stop()
-      clearTimeout(timer)
-      window.removeEventListener('pagehide', save)
-      node.removeEventListener('scroll', scroll)
+      observer.disconnect()
+      document.fonts.removeEventListener('loadingdone', fontsChanged)
+      window.removeEventListener('pagehide', flush)
       controller.abort()
-      node.replaceChildren()
+      view.current?.dispose()
+      view.current = null
       release?.()
     }
   }, [book, position, id, index])
@@ -177,14 +231,10 @@ export default function EpubView({ entry, file, onDetails }: ViewerProps) {
       onKeyDown={(e) => {
         if ((e.target as HTMLElement).closest('select, input')) return
         if (e.key === 'Enter') follow(e.target as HTMLElement)
-        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
-        e.stopPropagation()
-        e.preventDefault()
-        jump(index + (e.key === 'ArrowLeft' ? -1 : 1))
       }}
     >
       {book && (
-        <div className="media-tools">
+        <div className="media-tools reader-tools">
           <select
             aria-label="章节目录"
             title={book.title}
@@ -197,17 +247,47 @@ export default function EpubView({ entry, file, onDetails }: ViewerProps) {
               </option>
             ))}
           </select>
-          <button aria-label="上一章" disabled={!index} onClick={() => jump(index - 1)}>
-            <ChevronLeft />
-          </button>
-          {index + 1} / {count}
-          <button
-            aria-label="下一章"
-            disabled={index + 1 === count}
-            onClick={() => jump(index + 1)}
-          >
-            <ChevronRight />
-          </button>
+          <div className="reader-chapters">
+            <button aria-label="上一章" title="上一章" disabled={!index} onClick={() => jump(index - 1)}>
+              <ChevronsLeft />
+            </button>
+            <span className="chapter-count">{index + 1} / {count}</span>
+            <button
+              aria-label="下一章" title="下一章"
+              disabled={index + 1 === count}
+              onClick={() => jump(index + 1)}
+            >
+              <ChevronsRight />
+            </button>
+          </div>
+          {paged && (
+            <div className="reader-pagination">
+              <button
+                aria-label="上一页" title="上一页"
+                disabled={loading || ((!pages || pages.first === 1) && (pictures || index === 0))}
+                onClick={() => turn(-1)}
+              >
+                <ChevronLeft />
+              </button>
+              <span aria-live="polite">
+                {pages ? (
+                  <>
+                    <span>{pictures ? '第 ' : '本章第 '}</span>
+                    {pages.first}{pages.last !== pages.first && '–' + pages.last} / {pages.total}
+                    <span> 页</span>
+                  </>
+                ) : '—'}
+              </span>
+              <button
+                aria-label="下一页" title="下一页"
+                disabled={loading || ((!pages || pages.last === pages.total) && (pictures || index === count - 1))}
+                onClick={() => turn(1)}
+              >
+                <ChevronRight />
+              </button>
+            </div>
+          )}
+          <LayoutSelect value={mode} change={changeMode} reflow={!pictures} paired={!!pages && pages.last > pages.first} />
           <button
             aria-label="阅读设置"
             title="阅读设置"
@@ -216,7 +296,7 @@ export default function EpubView({ entry, file, onDetails }: ViewerProps) {
           >
             <Settings2 />
           </button>
-          {'speechSynthesis' in window && (
+          {!pictures && 'speechSynthesis' in window && (
             <button
               disabled={loading}
               aria-label={speaking ? '停止朗读' : '朗读本章'}

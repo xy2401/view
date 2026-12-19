@@ -2,8 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import type { ViewerProps } from './registry'
 import { dimensions } from '../sources/fileDetails'
 import { PreviewError } from './PreviewError'
+import { PreviewTools } from './PreviewTools'
 
-export default function PsdView({ file, onDetails }: ViewerProps) {
+export default function PsdView({ file, onDetails, toolbarHost }: ViewerProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const [info, setInfo] = useState<{
     width: number
@@ -42,20 +43,30 @@ export default function PsdView({ file, onDetails }: ViewerProps) {
   if (error) return <PreviewError>{error}</PreviewError>
   return (
     <>
-      <div className="media-tools">
+      <PreviewTools host={toolbarHost} className="psd-tools">
         {info ? (
           <>
             <button onClick={() => setOriginal(!original)}>
               {original ? '适应窗口' : '原始尺寸'}
             </button>
             <small>
-              {info.width} × {info.height} · {info.depth} bit · {info.layers.length} 个图层
+              {info.width} × {info.height} · {info.depth} bit
             </small>
+            {!!info.layers.length && (
+              <details className="layer-list">
+                <summary>图层 · {info.layers.length}</summary>
+                <ol>
+                  {info.layers.map((name, i) => (
+                    <li key={i}>{name}</li>
+                  ))}
+                </ol>
+              </details>
+            )}
           </>
         ) : (
           <span role="status">正在合成图层…</span>
         )}
-      </div>
+      </PreviewTools>
       <div className="psd-view">
         <canvas
           hidden={!info}
@@ -64,16 +75,6 @@ export default function PsdView({ file, onDetails }: ViewerProps) {
           onDoubleClick={() => setOriginal(!original)}
         />
       </div>
-      {!!info?.layers.length && (
-        <details className="layer-list">
-          <summary>图层</summary>
-          <ol>
-            {info.layers.map((name, i) => (
-              <li key={i}>{name}</li>
-            ))}
-          </ol>
-        </details>
-      )}
     </>
   )
 }

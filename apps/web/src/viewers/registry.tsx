@@ -19,6 +19,7 @@ export type ViewerProps = {
   entry: Entry
   file: File
   format: Format
+  toolbarHost?: HTMLElement | null
   onDetails?: ReportDetails
   onArchiveInfo?: (info: ArchiveInfo) => void
   resumeArchive?: ArchiveLocation
@@ -66,6 +67,7 @@ class ViewerBoundary extends Component<{ children: ReactNode }> {
 
 export function RegisteredView({
   entry, format, archiveSource, onArchiveInfo, onDetails, resumeArchive, onPlayMember,
+  toolbarHost,
 }: Omit<ViewerProps, 'file'> & { archiveSource?: ArchiveSource }) {
   const [file, setFile] = useState<File>()
   const [error, setError] = useState('')
@@ -95,10 +97,14 @@ export function RegisteredView({
         {isArchive ? (
           <Archive
             entry={entry} format={format} archiveSource={archiveSource} onArchiveInfo={onArchiveInfo}
+            toolbarHost={toolbarHost}
             resumeArchive={resumeArchive} onPlayMember={onPlayMember}
           />
         ) : file && View ? (
-          <View entry={entry} file={file} format={format} onArchiveInfo={onArchiveInfo} onDetails={onDetails} />
+          <View
+            entry={entry} file={file} format={format} onArchiveInfo={onArchiveInfo}
+            toolbarHost={toolbarHost} onDetails={onDetails}
+          />
         ) : loading}
       </Suspense>
     </ViewerBoundary>

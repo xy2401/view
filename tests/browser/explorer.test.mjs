@@ -909,13 +909,25 @@ test('fullscreen PDF fits facing pages, turns within the document and keeps the 
   await page.locator('[data-entry-url]').filter({ hasText: 'magazine.pdf' }).click()
   await button('下一页').click()
   await page.locator('canvas[aria-label="第 2 页"]').waitFor()
-  const footer = page.locator('.preview-footer')
-  await footer.getByText('文件 1 / 2', { exact: true }).waitFor()
-  assert.equal(await footer.locator('button').count(), 2)
-  for (const selector of ['.pdf-pagination', '.preview-footer']) {
-    const box = await page.locator(selector).boundingBox()
+  const files = page.locator('.preview-heading .steps')
+  assert.equal(await page.locator('.preview-footer').count(), 0)
+  assert(await files.getByText('文件 1 / 2', { exact: true }).isHidden())
+  assert(await button('上一个').isDisabled())
+  for (const selector of ['.preview-heading', '.pdf-pagination']) {
+    const row = page.locator(selector)
+    const box = await row.boundingBox()
     assert(box.width <= 320 && box.height < 50, selector + ' should fit in a single row')
+    assert(await row.evaluate((el) => el.scrollWidth <= el.clientWidth))
   }
+  await button('下一个').click()
+  await page.locator('.preview-heading h2').filter({ hasText: 'other.pdf' }).waitFor()
+  await page.locator('canvas[aria-label="第 1 页"]').waitFor()
+  await button('上一个').click()
+  await page.locator('canvas[aria-label="第 2 页"]').waitFor()
+  await button('放大预览').click()
+  await files.getByText('文件 1 / 2', { exact: true }).waitFor()
+  assert.equal(await page.locator('.preview-footer').count(), 0)
+  await button('返回列表').click()
   await button('预览全屏').click()
   const bar = page.getByRole('toolbar', { name: '全屏操作' })
   await bar.waitFor()
@@ -998,14 +1010,20 @@ test('fullscreen PDF fits facing pages, turns within the document and keeps the 
   assert.equal(await pane.evaluate(hasScroll), false)
 })
 
-function samplePdf(count = 2, width = 200, height = 200) {
+function samplePdf(count = 2, width = 200, height = 200, sizes = []) {
   const kids = Array.from({ length: count }, (_, i) => (i + 3) + ' 0 R').join(' ')
   const objects = [
     '<< /Type /Catalog /Pages 2 0 R >>',
     `<< /Type /Pages /Kids [${kids}] /Count ${count} >>`,
-    ...Array(count).fill(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${width} ${height}] /Resources << >> >>`,
-    ),
+    ...Array.from({ length: count }, (_, i) => {
+      const [w, h, rotation = 0] = sizes[i] ?? [width, height]
+      const content = sizes.length ? '/Contents ' + (count + 3 + i) + ' 0 R' : ''
+      return `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] /Rotate ${rotation} /Resources << >> ${content} >>`
+    }),
+    ...sizes.map(([w, h], i) => {
+      const stream = `0.${i + 1} 0 0 rg 0 0 ${w} ${h} re f\n`
+      return `<< /Length ${stream.length} >>\nstream\n${stream}endstream`
+    }),
   ]
   let data = '%PDF-1.4\n'
   const offsets = objects.map((object, i) => {
@@ -1023,6 +1041,97 @@ function samplePdf(count = 2, width = 200, height = 200) {
     '\n%%EOF\n'
   )
 }
+
+test('mixed PDF pages preserve pairing, target, fit and layout across resizes and reloads', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.list = async () =>
+      ['marked.pdf', 'independent.pdf'].map((name) => ({
+        name, directory: false, url: location.origin + '/docs/' + name, fileId: name,
+      }))
+  })
+  const sizes = [[800, 450], [400, 600], [600, 400, 90], [800, 450], [400, 600],
+    [400, 600], [400, 600], [500, 500], [200, 1800]]
+  await page.route('**/docs/*', (route) => route.fulfill({
+    contentType: 'application/pdf', body: samplePdf(sizes.length, 400, 600, sizes),
+  }))
+  const choose = (name) => page.locator('[data-entry-url]').filter({ hasText: name }).click()
+  const button = (name) => page.getByRole('button', { name, exact: true })
+  const layout = page.getByLabel('页面布局', { exact: true })
+  const area = page.locator('.pdf-page')
+  const expectSpread = (...pages) => page.waitForFunction(({ pages, sizes }) => {
+    const pane = document.querySelector('.pdf-page')?.getBoundingClientRect()
+    const canvases = document.querySelectorAll('.pdf-page canvas')
+    if (!pane || pages.length !== canvases.length) return false
+    return pages.every((n, i) => {
+      const canvas = canvases[i]
+      const box = canvas.getBoundingClientRect()
+      const [width, height, rotation] = sizes[n - 1]
+      const ratio = rotation === 90 ? height / width : width / height
+      const red = canvas.getContext('2d').getImageData(canvas.width / 2, canvas.height / 2, 1, 1).data[0]
+      return canvas.getAttribute('aria-label') === '第 ' + n + ' 页' &&
+        Math.abs(red - 25.5 * n) < 2 && Math.abs(box.width / box.height - ratio) < 0.01 &&
+        box.left >= pane.left - 1 && box.right <= pane.right + 1 &&
+        box.top >= pane.top - 1 && box.bottom <= pane.bottom + 1
+    })
+  }, { pages, sizes })
+  await choose('marked.pdf')
+  await expectSpread(1)
+  await page.getByLabel('缩放方式', { exact: true }).selectOption('page')
+  await button('预览全屏').click()
+  await expectSpread(1)
+  for (const pages of [[2, 3], [4], [5], [6, 7]]) {
+    await button('下一页').click()
+    await expectSpread(...pages)
+  }
+  for (const pages of [[5], [4], [2, 3]]) {
+    await page.keyboard.press('ArrowLeft')
+    await expectSpread(...pages)
+  }
+  await page.getByTitle('跳转到页码').click()
+  await page.getByLabel('跳转到页码').fill('5')
+  await page.keyboard.press('Enter')
+  await expectSpread(5)
+  await page.setViewportSize({ width: 2160, height: 800 })
+  await expectSpread(4, 5)
+  await page.setViewportSize({ width: 390, height: 780 })
+  await expectSpread(5)
+  await layout.selectOption('double')
+  await expectSpread(5)
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await expectSpread(4, 5)
+  await layout.selectOption('single')
+  await expectSpread(5)
+  await area.focus()
+  await page.keyboard.press('End')
+  await expectSpread(9)
+  await button('适应宽度').click()
+  await page.waitForFunction(() => document.querySelector('.pdf-page').scrollHeight > innerHeight)
+  await page.getByTitle('适应整页').click()
+  await expectSpread(9)
+  await button('退出预览全屏').click()
+  await expectSpread(9)
+  await area.focus()
+  await page.keyboard.press('Home')
+  await expectSpread(1)
+  await choose('independent.pdf')
+  await expectSpread(1)
+  assert.equal(await layout.inputValue(), 'auto')
+  assert.equal(await page.getByLabel('缩放方式', { exact: true }).inputValue(), 'width')
+  await layout.selectOption('double')
+  await page.reload()
+  await button('浏览历史').click()
+  await page.locator('.location-open').filter({ hasText: 'marked.pdf' }).click()
+  await expectSpread(1)
+  assert.equal(await layout.inputValue(), 'single')
+  await page.locator('.pdf-pagination').getByText('整页', { exact: true }).waitFor()
+  await choose('independent.pdf')
+  await expectSpread(1)
+  assert.equal(await layout.inputValue(), 'double')
+  await button('浏览历史').click()
+  await button('清除历史').click()
+  await button('确认清除').click()
+  assert.equal(await page.evaluate(() => localStorage.getItem('view.reading.v1')), null)
+})
 
 test('recent files reopen PDF pages and text/Markdown progress across refresh, and clear erases it', async (t) => {
   const page = await explorer(t, () => {

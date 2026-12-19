@@ -15,6 +15,7 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  CornerUpLeft,
   FileText,
   FolderOpen,
   Info,
@@ -353,6 +354,7 @@ export function Preview(props: Props) {
   const [playMode, setPlayMode] = useState(playbackSettings.previewMode)
   const [imageTools, setImageTools] = useState<ImageToolState>({ percent: 100, mode: 'fit' })
   const [playbackSlot, setPlaybackSlot] = useState<HTMLDivElement | null>(null)
+  const [toolbarHost, setToolbarHost] = useState<HTMLDivElement | null>(null)
   const [engineSlot, setEngineSlot] = useState<HTMLDivElement | null>(null)
   const close = useRef<HTMLButtonElement>(null)
   const frame = useRef<HTMLDivElement>(null)
@@ -536,6 +538,7 @@ export function Preview(props: Props) {
   const showMarkdownSwitch = type === 'markdown' && mode !== 'hex'
   const canStep = siblings.length > 1
   const showImageToolbar = photoMode && !fullscreen
+  const headerSteps = !showImageToolbar && !showPlayback
   const spreadButton = photoMode && pictures.length > 1 && (
     <button
       className="icon-btn"
@@ -548,9 +551,9 @@ export function Preview(props: Props) {
     </button>
   )
   const pageNumber = companion ? (index + 1) + '–' + (index + 2) : String(index + 1)
-  const positionLabel = (kind === 'pdf' ? '文件 ' : '') + pageNumber + ' / ' + siblings.length
+  const positionLabel = (headerSteps ? '文件 ' : '') + pageNumber + ' / ' + siblings.length
   const steps = canStep && !immersive && (
-    <div className="steps">
+    <div className="steps" title={headerSteps ? positionLabel : undefined}>
       {spreadButton}
       <button
         disabled={index <= 0}
@@ -768,6 +771,35 @@ export function Preview(props: Props) {
               {metadata && <span className="preview-extra"> · {metadata}</span>}
             </small>
           </div>
+          {showMarkdownSwitch ? (
+            <button
+              className="text-btn preview-mode"
+              onClick={() => update({ override: mode === 'preview' ? 'source' : 'preview' })}
+            >
+              {mode === 'preview' ? '源码' : '预览'}
+            </button>
+          ) : mode !== 'preview' && (
+            <button
+              className="text-btn preview-mode"
+              aria-label="返回预览"
+              title="返回预览"
+              onClick={() => inspectAs('preview')}
+            >
+              <CornerUpLeft />
+              <span>返回预览</span>
+            </button>
+          )}
+          {format && <div className="viewer-tools-slot" ref={setToolbarHost} />}
+          {showImageToolbar && (
+            <ImageToolbar {...toolProps} state={imageTools}>{steps}</ImageToolbar>
+          )}
+          {showPlayback && (
+            <div className="media-tools playback-tools">
+              <div className="playback-slot" ref={setPlaybackSlot} />
+              {steps}
+            </div>
+          )}
+          {headerSteps && steps}
           {showPlayback && <PlaybackMode value={playMode} change={setPlayMode} />}
           {star}
           <button
@@ -816,14 +848,12 @@ export function Preview(props: Props) {
             {checks(false)}
           </FileDetails>
         )}
-        {showImageToolbar && (
-          <ImageToolbar {...toolProps} state={imageTools}>{steps}</ImageToolbar>
-        )}
         <RecoveryActions value={mode === 'preview' ? recoveryActions : null}>
           <div
             className="preview-stage"
             onDoubleClick={(e) => {
-              if (!(e.target as HTMLElement).closest('.image-frame, .pdf-page')) return
+              if (!(e.target as HTMLElement).closest('.image-frame, .pdf-page, .reader-page')) return
+              if ((e.target as HTMLElement).closest('[role=link]')) return
               if (fullscreen) void document.exitFullscreen()
               else onExpand()
             }}
@@ -844,6 +874,7 @@ export function Preview(props: Props) {
               <RegisteredView
                 key={format}
                 entry={entry}
+                toolbarHost={toolbarHost}
                 format={format}
                 archiveSource={archiveSource}
                 resumeArchive={inside?.location}
@@ -929,35 +960,6 @@ export function Preview(props: Props) {
             )}
           </div>
         </RecoveryActions>
-        {(showPlayback || showMarkdownSwitch || mode !== 'preview' || (steps && !showImageToolbar)) && (
-          <footer className="preview-footer">
-            {showPlayback && <div className="playback-slot" ref={setPlaybackSlot} />}
-            {showMarkdownSwitch ? (
-              <div className="view-controls">
-                <button
-                  aria-pressed={mode === 'preview'}
-                  onClick={() => update({ override: 'preview' })}
-                >
-                  预览
-                </button>
-                <button
-                  aria-pressed={mode === 'source'}
-                  onClick={() => update({ override: 'source' })}
-                >
-                  源码
-                </button>
-              </div>
-            ) : (
-              mode !== 'preview' && (
-                <button className="text-btn" onClick={() => inspectAs('preview')}>
-                  <ChevronLeft />
-                  返回预览
-                </button>
-              )
-            )}
-            {steps}
-          </footer>
-        )}
       </Fragment>
       {immersive && visual && (
         <FullscreenControls

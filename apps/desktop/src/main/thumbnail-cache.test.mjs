@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict'
-import { access, mkdir, mkdtemp, readdir, realpath, rm, utimes, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { access, mkdir, readdir, rm, utimes, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { zipSync } from 'fflate'
+import sharp from 'sharp'
+import { readImageDimensions } from './render-thumbnail.mjs'
 import { createThumbnailCache } from './thumbnail-cache.mjs'
+import { testDirectory } from '../../../../tests/paths.mjs'
 
 async function fixture(t) {
-  const base = await realpath(await mkdtemp(path.join(tmpdir(), 'view-thumb-')))
+  const base = await testDirectory('thumb')
   const caches = []
   t.after(async () => {
     for (const cache of caches) cache.close()
@@ -33,6 +36,29 @@ async function fixture(t) {
 function image(text) {
   return { data: Buffer.from(text), mime: 'image/jpeg' }
 }
+
+test('document covers supply layout dimensions, retain missing artwork and honor file changes', async (t) => {
+  const { root, file, openCache } = await fixture(t)
+  const pdf = await file('A.PDF')
+  const book = await file('B.epub')
+  let count = 0
+  const cache = openCache(async () => ++count === 2
+    ? { data: Buffer.alloc(0), mime: 'application/octet-stream' }
+    : { ...image('cover'), width: 215, height: 320 }, undefined, () => assert.fail('wrong raster probe'))
+  assert.deepEqual(await cache.cover(root, root), {
+    names: ['A.PDF', 'B.epub'], images: 0, videos: 0, documents: 2,
+  })
+  assert.deepEqual(await cache.dimensions(root, [pdf, book]), [null, null])
+  assert.equal(await cache.get(root, pdf, undefined, { warm: true }), 'generated')
+  assert.deepEqual(await cache.dimensions(root, [pdf]), [{ width: 215, height: 320 }])
+  assert.equal(await cache.get(root, book, undefined, { warm: true }), 'skipped')
+  assert.equal((await cache.get(root, book)).data.length, 0)
+  assert.equal(cache.info().roots[0].count, 1)
+  assert.equal(count, 2)
+  await writeFile(book, 'now has artwork')
+  assert.equal((await cache.get(root, book)).data.toString(), 'cover')
+  assert.equal(count, 3)
+})
 
 test('dimensions are independent of encoding, persist by file version and share cache cleanup', async (t) => {
   const { root, file, openCache } = await fixture(t)
@@ -64,6 +90,32 @@ test('dimensions are independent of encoding, persist by file version and share 
     { width: 300, height: 120 },
     null,
   ])
+})
+
+test('Store image dimensions are bounded, auto-oriented and reused only for the same archive version', async (t) => {
+  const { root, file, openCache } = await fixture(t)
+  const volume = await file('pictures.zip')
+  const image = await sharp({ create: { width: 800, height: 400, channels: 3, background: 'navy' } })
+    .withMetadata({ orientation: 6 }).jpeg().toBuffer()
+  const stored = { file: volume, path: '第 1 卷/1.jpg' }
+  const compressed = { file: volume, path: '第 1 卷/2.jpg' }
+  await writeFile(volume, zipSync({
+    [stored.path]: [Buffer.concat([image, Buffer.alloc(200000)]), { level: 0 }],
+    [compressed.path]: image,
+  }))
+  const probes = []
+  const cache = openCache(undefined, undefined, (bytes) => {
+    probes.push(bytes.length)
+    return readImageDimensions(bytes)
+  })
+  assert.deepEqual(await cache.dimensions(root, [stored, compressed]), [{ width: 400, height: 800 }, null])
+  assert.deepEqual(probes, [65536])
+  assert.deepEqual(await cache.dimensions(root, [stored]), [{ width: 400, height: 800 }])
+  assert.deepEqual(probes, [65536])
+  const replacement = await sharp(image).resize(120, 80).jpeg().toBuffer()
+  await writeFile(volume, zipSync({ [stored.path]: replacement }, { level: 0 }))
+  assert.deepEqual(await cache.dimensions(root, [stored]), [{ width: 120, height: 80 }])
+  assert.deepEqual(probes, [65536, replacement.length])
 })
 
 test('clearing a cache while reading headers prevents late writes', async (t) => {
@@ -467,6 +519,31 @@ test('a folder cover stores ordered choices and counts and invalidates after cha
   })
   assert.equal(await second.cover(root, path.dirname(root)), null)
   assert.equal(await second.cover(root, root, AbortSignal.abort()), null)
+})
+
+test('cover preferences search past the first four images and invalidate only the saved choices', async (t) => {
+  const { root, file, openCache } = await fixture(t)
+  await Promise.all([
+    '10.jpg', '1.jpg', '2.jpg', '3.jpg', '4.jpg', 'Cover.PNG', 'P-CoVeR.JPEG',
+    '5-back-COVER.png', '封面[1].png', 'cover.mp4',
+  ].map(file))
+  const cache = openCache()
+  let reads = 0
+  const readDirectory = () => {
+    reads++
+    return readdir(root, { withFileTypes: true })
+  }
+  const cover = (rules) => cache.cover(root, root, undefined, { rules, readDirectory })
+  const initial = await cover()
+  assert.deepEqual(initial, {
+    images: 9, videos: 1, names: ['P-CoVeR.JPEG', 'Cover.PNG', '5-back-COVER.png', '1.jpg'],
+  })
+  const custom = '封面[1]，*BACK-*.png, 10.jpg'
+  assert.deepEqual((await cover(custom)).names, ['封面[1].png', '5-back-COVER.png', '10.jpg', '1.jpg'])
+  await cover(custom)
+  assert.equal(reads, 2)
+  assert.deepEqual((await cover('')).names, ['1.jpg', '2.jpg', '3.jpg', '4.jpg'])
+  assert.deepEqual(await cover(), initial)
 })
 
 test('preview and visible requests overtake idle jobs without overwriting the disk thumbnail', async (t) => {

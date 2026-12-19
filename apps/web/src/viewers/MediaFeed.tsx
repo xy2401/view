@@ -31,7 +31,9 @@ import { FeedPlaylist } from './FeedPlaylist'
 import { FeedImage } from './FeedImage'
 import { PlaybackMode, nextIndex } from './PlaybackMode'
 import { playbackSettings } from './playback'
+import type { PlaybackControl } from './NativePlayer'
 import { MediaPlayer } from './MediaPlayer'
+import { mediaStep, useMediaWheel } from './mediaNavigation'
 import { useMediaFeed, type FeedItem, type FeedKind } from './useMediaFeed'
 import { slideshowIntervals, type ChangeBar, type ViewerPreferences } from '../settings/preferences'
 
@@ -87,8 +89,9 @@ export function MediaFeed({
     observed,
     onUnauthorized,
   )
-  const player = useRef<HTMLMediaElement>(null)
+  const player = useRef<PlaybackControl>(null)
   const [playbackSlot, setPlaybackSlot] = useState<HTMLDivElement | null>(null)
+  const [engineSlot, setEngineSlot] = useState<HTMLDivElement | null>(null)
   const feedMuted = useRef(preferences.muted)
   const rail = useRef<HTMLDivElement>(null)
 
@@ -146,7 +149,7 @@ export function MediaFeed({
   const align = useEffectEvent((node: HTMLElement) => {
     node.scrollTop = index * node.getBoundingClientRect().height
   })
-  const wheelStep = useEffectEvent((delta: number) => go(index + Math.sign(delta)))
+  useMediaWheel(rail, (delta) => go(index + delta))
   useLayoutEffect(() => {
     rail.current?.focus({ preventScroll: true })
   }, [fullscreen])
@@ -154,20 +157,7 @@ export function MediaFeed({
     const node = rail.current!
     const observer = new ResizeObserver(() => align(node))
     observer.observe(node)
-    let last = -Infinity
-    function wheel(event: WheelEvent) {
-      if (event.ctrlKey || !event.deltaY || (event.target as HTMLElement).closest('select')) return
-      event.preventDefault()
-      // Don't let native snapping and the same wheel notch advance twice.
-      if (event.timeStamp - last < 230) return
-      last = event.timeStamp
-      wheelStep(event.deltaY)
-    }
-    node.addEventListener('wheel', wheel, { passive: false })
-    return () => {
-      observer.disconnect()
-      node.removeEventListener('wheel', wheel)
-    }
+    return () => observer.disconnect()
   }, [])
   const fullScan = scanAll || (showPlaylist && !!filterText)
   const nearEnd = visible.length - index <= 8 && Object.values(enabled).some(Boolean)
@@ -204,29 +194,25 @@ export function MediaFeed({
     rail.current?.focus({ preventScroll: true })
   }
   function keyDown(event: KeyboardEvent) {
-    if (event.ctrlKey || event.metaKey || event.altKey) return
+    if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return
     const target = event.target as HTMLElement
-    if (target.closest('input, select')) return
+    if (target.isContentEditable || target.closest('input, select, textarea')) return
     const media = player.current
+    const step = mediaStep(event.key)
+    if (step) {
+      if (event.shiftKey) return
+      event.preventDefault()
+      if (media && (event.key === 'ArrowLeft' || event.key === 'ArrowRight'))
+        media.currentTime = Math.max(0, media.currentTime + step * preferences.seek)
+      else go(index + step)
+      return
+    }
     switch (event.key.toLowerCase()) {
-      case 'arrowdown':
-      case 'pagedown':
       case 'j':
         go(index + 1)
         break
-      case 'arrowup':
-      case 'pageup':
       case 'k':
         go(index - 1)
-        break
-      case 'arrowright':
-      case 'arrowleft':
-        if (media)
-          media.currentTime = Math.max(
-            0,
-            media.currentTime + (event.key === 'ArrowRight' ? preferences.seek : -preferences.seek),
-          )
-        else go(index + (event.key === 'ArrowRight' ? 1 : -1))
         break
       case ' ':
         if (target.closest('button') && target.matches(':focus-visible')) return
@@ -359,6 +345,9 @@ export function MediaFeed({
                   ) : (
                     <MediaPlayer
                       controlsHost={playbackSlot}
+                      engineHost={engineSlot}
+                      videoOrder={preferences.videoOrder}
+                      audioEngine={preferences.audioEngine}
                       autoSubtitles={preferences.subtitles}
                       entry={item.entry}
                       siblings={item.siblings}
@@ -464,7 +453,9 @@ export function MediaFeed({
             onBarChange={onBarChange}
             navigation={{ entries: fullscreenEntries, index, choose: go }}
             video={current?.kind === 'video'}
-          />
+          >
+            {current?.kind === 'video' && <div className="engine-slot" ref={setEngineSlot} />}
+          </FullscreenControls>
         )}
       </div>
     </Modal>

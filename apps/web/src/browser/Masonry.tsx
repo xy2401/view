@@ -16,6 +16,7 @@ import { packPhotos } from './packPhotos'
 export function MasonryBlock({
   rows,
   columns,
+  maxHeight,
   ratios,
   nearby,
   priority,
@@ -25,6 +26,7 @@ export function MasonryBlock({
 }: {
   rows: TreeRow[]
   columns: number
+  maxHeight?: number
   ratios?: number[]
   nearby: ReadonlyMap<string, unknown>
   priority: number
@@ -114,11 +116,12 @@ export function MasonryBlock({
     () => packPhotos(ratios ?? Array(rows.length).fill(1), count),
     [ratios, rows.length, count],
   )
+  const aspectRatio = pending ? (count * count) / rows.length : width
   return (
     <div
       className="masonry-block"
       data-pending={hidden || undefined}
-      style={{ aspectRatio: pending ? (count * count) / rows.length : width }}
+      style={{ aspectRatio, maxWidth: maxHeight ? maxHeight * aspectRatio : undefined }}
     >
       {tiles.map(({ column, top, height }, i) => {
         const row = rows[i]

@@ -13,6 +13,14 @@ test('default sort keeps folders first, groups media suffixes and respects numer
   assert.deepEqual(names({ ...initialQuery, descending: true }), ['z.2', 'a.3', ...files.reverse()])
 })
 
+test('MPEG-TS sorts with videos even when TypeScript uses the same suffix', () => {
+  const rows = ['code.ts', 'a.txt', 'b.mp4', 'c.webm', 'a.png', 'video.ts'].map((name) => ({
+    name, directory: false, transportStream: name === 'video.ts',
+  }))
+  assert.deepEqual(rows.sort(compareEntries(initialQuery)).map((row) => row.name),
+    ['a.png', 'b.mp4', 'video.ts', 'c.webm', 'code.ts', 'a.txt'])
+})
+
 test('old automatic name order follows the new default, explicit choices survive reload', () => {
   const name = { sort: 'name', descending: false }
   const size = { sort: 'size', descending: true }

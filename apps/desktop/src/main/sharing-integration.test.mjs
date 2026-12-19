@@ -1,15 +1,17 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { zipSync } from 'fflate'
+import sharp from 'sharp'
 import { openLibrary } from './library.mjs'
+import { createThumbnailCache } from './thumbnail-cache.mjs'
 import { startDesktopSharing } from './sharing-port.mjs'
 import { startSharing } from '../sharing/server.mjs'
+import { testDirectory } from '../../../../tests/paths.mjs'
 
 test('five saved favorites and seven HTTP shares remain independent after restart', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'view-locations-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
+  const dir = await testDirectory('locations', t)
   const config = path.join(dir, 'locations.json')
   const library = await openLibrary(config)
   for (const name of 'ABCDEFGHIJ') {
@@ -71,9 +73,60 @@ test('five saved favorites and seven HTTP shares remain independent after restar
   assert.equal((await fetch(oldFile, { headers: { ...headers, Range: 'bytes=0-2' } })).status, 404)
 })
 
+test('Store pages share bounded dimensions and byte ranges only while the grant is current', async (t) => {
+  // Release the SQLite file before testDirectory's cleanup on Windows.
+  let thumbnails
+  t.after(() => thumbnails?.close())
+  const dir = await testDirectory('sharing-archive', t)
+  const root = path.join(dir, 'photos')
+  await mkdir(root)
+  const photo = await sharp({ create: { width: 72, height: 123, channels: 3, background: 'red' } })
+    .png().toBuffer()
+  const leaf = '照片 100%.png'
+  const chapter = '卷 #1'
+  await writeFile(path.join(root, 'album.zip'), zipSync({
+    [chapter + '/' + leaf]: [photo, { level: 0 }],
+    [chapter + '/compressed.png']: photo,
+  }))
+  thumbnails = createThumbnailCache({ directory: path.join(dir, 'cache') })
+  let shares = [{ id: 'photos', name: 'Photos', path: root }]
+  let revoke = false
+  const server = await startSharing({
+    host: '127.0.0.1', webRoot: root, accessKey: 'test', getShares: () => shares,
+    getThumbnail: async () => null,
+    async getDimensions(files, signal) {
+      const result = await thumbnails.dimensions(root, files, signal)
+      if (revoke) shares = []
+      return result
+    },
+  })
+  t.after(() => server.stop())
+  const origin = 'http://127.0.0.1:' + server.port
+  const login = await fetch(origin + '/api/session', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: 'test' }),
+  })
+  const cookie = login.headers.get('set-cookie').split(';')[0]
+  const url = origin + '/files/photos/album.zip/' + encodeURIComponent(chapter) + '/'
+  const listing = await (await fetch(url, { headers: { cookie } })).text()
+  assert.match(listing, /view-image-dimensions/)
+  assert.match(listing, /data-stored="1"/)
+  const dimensions = (names) => fetch(url + '?dimensions=1', {
+    method: 'POST', headers: { cookie, 'Content-Type': 'application/json' }, body: JSON.stringify(names),
+  })
+  const encoded = encodeURIComponent(leaf)
+  assert.deepEqual(await (await dimensions([encoded, 'compressed.png', 'missing.png'])).json(), [
+    { width: 72, height: 123 }, null, null,
+  ])
+  assert.equal((await dimensions(['..%2Foutside.png'])).status, 400)
+  const part = await fetch(url + encoded, { headers: { cookie, Range: 'bytes=12-27' } })
+  assert.equal(part.status, 206)
+  assert.deepEqual(Buffer.from(await part.arrayBuffer()), photo.subarray(12, 28))
+  revoke = true
+  assert.equal((await dimensions([encoded])).status, 404)
+})
+
 test('desktop sharing reuses a free port, rejects old sessions and falls back when occupied', async (t) => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'view-port-'))
-  t.after(() => rm(dir, { recursive: true, force: true }))
+  const dir = await testDirectory('port', t)
   const portFile = path.join(dir, 'port')
   const start = (accessKey) =>
     startDesktopSharing(portFile, {

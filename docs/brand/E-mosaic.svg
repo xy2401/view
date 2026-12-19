@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" role="img">
+  <title>View · 瀑布流文件夹</title>
+  <defs>
+    <linearGradient id="back" x1=".32" x2=".34" y2=".44">
+      <stop stop-color="#17bbff"/><stop offset=".55" stop-color="#087aff"/><stop offset="1" stop-color="#0641c1"/>
+    </linearGradient>
+    <linearGradient id="page" x2="0" y2="1">
+      <stop stop-color="#adffff"/><stop offset=".32" stop-color="#4deaff"/><stop offset="1" stop-color="#0078f8"/>
+    </linearGradient>
+    <linearGradient id="photo" x1=".2" x2=".68" y2="1">
+      <stop stop-color="#02b5ff"/><stop offset=".55" stop-color="#0073ff"/><stop offset="1" stop-color="#0840e6"/>
+    </linearGradient>
+    <linearGradient id="amber" x1=".2" x2=".84" y2="1">
+      <stop stop-color="#ffdf33"/><stop offset="1" stop-color="#ff9400"/>
+    </linearGradient>
+    <linearGradient id="mint" x1=".2" x2=".75" y2="1">
+      <stop stop-color="#25f8c8"/><stop offset="1" stop-color="#00b8b4"/>
+    </linearGradient>
+    <linearGradient id="movie" x1=".23" x2=".74" y2="1">
+      <stop stop-color="#ff7b48"/><stop offset=".54" stop-color="#ff4822"/><stop offset="1" stop-color="#ed2021"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#back)" d="M8 82V23a12 12 0 0 1 12-12h20c11 0 11 12 22 12h46a12 12 0 0 1 12 12v47Z"/>
+  <rect x="14" y="29" width="100" height="30" rx="7" fill="url(#page)"/>
+  <path fill="#082dae" d="M15 36h98c8 0 12.7 4.8 12 13l-5 54c-.9 8.9-6.2 14-15 14H23c-8.8 0-14.1-5.1-15-14L3 49c-.7-8.2 4-13 12-13Z"/>
+  <path fill="url(#photo)" d="M15 36h41q6 0 6 6v41q0 6-6 6H13q-6 0-6.85-6.5L3 49c-.7-8.2 4-13 12-13Z"/>
+  <path fill="url(#amber)" d="M72 36h41c8 0 12.7 4.8 12 13l-.45 5q-.55 6-6.55 6H72q-6 0-6-6V42q0-6 6-6Z"/>
+  <path fill="url(#mint)" d="M13.5 93H56q6 0 6 6v12q0 6-6 6H23c-8.8 0-14.1-5.1-15-14l-.4-4Q7 93 13.5 93Z"/>
+  <path fill="url(#movie)" d="M72 64h45.5q6 0 5.6 6l-3.1 33c-.9 8.9-6.2 14-15 14H72q-6 0-6-6V70q0-6 6-6Z"/>
+  <g fill="#fff">
+    <circle cx="43" cy="52.5" r="7.1"/>
+    <path d="m14 74 11.2-17.3q3-4.7 6.2 0L39.6 69l3.65-5q2.7-3.8 5.4.15l6.4 9.85q2.6 4.3-2.65 4.3H16.65Q11.3 78.3 14 74Z"/>
+    <path d="M83 77.6c0-3.2 2.6-4.6 5.3-3l21.4 13c2.8 1.7 2.8 4.4 0 6.1l-21.4 13c-2.7 1.6-5.3.2-5.3-3Z"/>
+  </g>
+</svg>

@@ -50,8 +50,24 @@ window.addEventListener('submit', () => {
   submission = undefined
 })
 
+async function submitAddress(channel, address) {
+  const current = submission
+  submission = undefined
+  if (!current?.event.eventPhase || !address || current.address !== address)
+    throw new Error('请在地址栏输入地址并按回车。')
+  return ipcRenderer.invoke(channel, current.address)
+}
+
 contextBridge.exposeInMainWorld('viewDesktop', {
   state: () => ipcRenderer.invoke('view:state'),
+  setAppIcon: (id) => ipcRenderer.invoke('view:setAppIcon', id),
+  diagnostics: {
+    read: () => ipcRenderer.invoke('view:diagnostics'),
+    open: (kind) => ipcRenderer.invoke('view:openDiagnostics', kind),
+    export: () => ipcRenderer.invoke('view:exportDiagnostics'),
+    report: (kind, line, column) => ipcRenderer.invoke('view:rendererIssue', kind, line, column),
+  },
+  openChromiumNotices: () => ipcRenderer.invoke('view:openChromiumNotices'),
   chooseAppDirectory: () => ipcRenderer.invoke('view:chooseAppDirectory'),
   setAppDirectory: (directory) => ipcRenderer.invoke('view:setAppDirectory', directory),
   openAppDirectory: () => ipcRenderer.invoke('view:openAppDirectory'),
@@ -71,23 +87,26 @@ contextBridge.exposeInMainWorld('viewDesktop', {
     return () => ipcRenderer.removeListener('view:openTarget', notify)
   },
   openFolder: (defaultPath) => ipcRenderer.invoke('view:openFolder', defaultPath),
-  openFolderAddress: async (address) => {
-    const current = submission
-    submission = undefined
-    if (!current?.event.eventPhase || !address || current.address !== address)
-      throw new Error('请在地址栏输入文件夹路径并按回车。')
-    return ipcRenderer.invoke('view:openFolderAddress', current.address)
-  },
+  openFolderAddress: (address) => submitAddress('view:openFolderAddress', address),
+  openPlaylistAddress: (address) => submitAddress('view:openPlaylistAddress', address),
+  closePlaylist: (id) => ipcRenderer.invoke('view:closePlaylist', id),
   list: (url) => ipcRenderer.invoke('view:list', url),
   directoryIndex: (url) => ipcRenderer.invoke('view:directoryIndex', url),
-  folderCover: (url) => ipcRenderer.invoke('view:folderCover', url),
+  folderCover: (url, rules) => ipcRenderer.invoke('view:folderCover', url, rules),
   directoryDetails: (url, names) => ipcRenderer.invoke('view:directoryDetails', url, names),
   imageDimensions: (urls, id) => ipcRenderer.invoke('view:imageDimensions', urls, id),
   cancelImageDimensions: (id) => ipcRenderer.invoke('view:cancelImageDimensions', id),
   rememberWorkspace: (url) => ipcRenderer.invoke('view:rememberWorkspace', url),
   restoreWorkspace: () => ipcRenderer.invoke('view:restoreWorkspace'),
   copyPath: (url) => ipcRenderer.invoke('view:copyPath', url),
-  reveal: (url) => ipcRenderer.invoke('view:reveal', url),
+  reveal: (url, action) => ipcRenderer.invoke('view:reveal', url, action),
+  openMediaNotices: () => ipcRenderer.invoke('view:openMediaNotices'),
+  nativeMedia: process.argv.includes('--view-native-media') ? {
+    open: (url, muted, hover, hardware) => ipcRenderer.invoke('view:mediaOpen', url, muted, hover, hardware),
+    poll: (id, w, h) => ipcRenderer.invoke('view:mediaPoll', id, w, h),
+    set: (id, name, value) => ipcRenderer.invoke('view:mediaSet', id, name, value),
+    close: (id) => ipcRenderer.invoke('view:mediaClose', id),
+  } : undefined,
   openInSystem: (url) => ipcRenderer.invoke('view:openInSystem', url),
   downloadFile: (url) => ipcRenderer.invoke('view:downloadFile', url),
   setFavorite: (url, value) => ipcRenderer.invoke('view:setFavorite', url, value),

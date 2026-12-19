@@ -1,6 +1,7 @@
-import { useState } from 'react'
-import { ChevronRight, Star, Trash2 } from 'lucide-react'
+import { useState, type MouseEvent } from 'react'
+import { ChevronRight, Star, StarOff, Trash2 } from 'lucide-react'
 import { normalizeRemoteUrl, type Entry, type Place } from '../sources'
+import { ContextMenu, type MenuPosition } from './FileMenu'
 import { FileIcon } from './Files'
 
 export function StarButton({
@@ -106,7 +107,37 @@ export type FavoriteRow = {
   remove: () => void
 }
 
-export function Favorites({ items }: { items: FavoriteRow[] }) {
+export type FavoriteMenuTarget = MenuPosition & { favoriteId: string }
+export type FavoriteMenuHandler = (event: MouseEvent<HTMLElement>, id: string) => void
+
+export function FavoriteMenu({
+  target,
+  items,
+  close,
+}: {
+  target: FavoriteMenuTarget
+  items: FavoriteRow[]
+  close: () => void
+}) {
+  const item = items.find((row) => row.id === target.favoriteId)
+  if (!item) return null
+  return (
+    <ContextMenu target={target} name={item.name} close={close}>
+      <button
+        role="menuitem"
+        onClick={() => {
+          close()
+          item.remove()
+        }}
+      >
+        <StarOff />
+        取消收藏
+      </button>
+    </ContextMenu>
+  )
+}
+
+export function Favorites({ items, onMenu }: { items: FavoriteRow[]; onMenu: FavoriteMenuHandler }) {
   const [confirm, setConfirm] = useState('')
   if (!items.length)
     return (
@@ -119,7 +150,11 @@ export function Favorites({ items }: { items: FavoriteRow[] }) {
   return (
     <div className="location-grid favorites">
       {items.map((item) => (
-        <div className="location-card" key={item.id}>
+        <div
+          className="location-card"
+          key={item.id}
+          onContextMenu={item.offline ? undefined : (event) => onMenu(event, item.id)}
+        >
           <button className="location-open" title={item.path} onClick={item.open}>
             <FileIcon entry={{ name: item.name, directory: item.directory, url: item.id }} />
             <span>

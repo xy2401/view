@@ -38,7 +38,11 @@ exec_arg=${exec_arg//$'\t'/\\t}
   # GIO checks argv[0] before expanding %% escapes. Use a fixed executable
   # and pass the real package path and filename as literal positional arguments.
   printf '%s "%s" %%f\n' 'Exec=/bin/sh -c "exec \\"\\$@\\"" View' "$exec_arg"
-  printf 'Icon=system-file-manager\nTerminal=false\nCategories=Graphics;Viewer;\n'
+  icon=$PWD/resources/dist/assets/view-a.png
+  icon=${icon//\\/\\\\}
+  icon=${icon//$'\n'/\\n}
+  icon=${icon//$'\r'/\\r}
+  printf 'Icon=%s\nTerminal=false\nCategories=Graphics;Viewer;\n' "$icon"
   printf 'MimeType=%s\n' 'image/jpeg;image/png;image/gif;image/webp;image/avif;image/bmp;image/svg+xml;audio/mpeg;audio/flac;audio/ogg;audio/mp4;audio/x-wav;video/mp4;video/webm;video/quicktime;application/pdf;text/plain;text/markdown;application/json;application/octet-stream;'
 } > "$entry"
 chmod 644 -- "$entry"

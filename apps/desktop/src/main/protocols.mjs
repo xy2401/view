@@ -4,7 +4,8 @@ import { open, stat } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { byteRange } from '../sharing/byte-range.mjs'
-import { supportsThumbnail, thumbnailOptions } from '../sharing/thumbnail-types.mjs'
+import { mediaHeaders, supportsThumbnail, thumbnailOptions } from '../sharing/thumbnail-types.mjs'
+import { archiveResponse } from '../sharing/archive-folder.mjs'
 
 const types = {
   jpg: 'image/jpeg',
@@ -19,6 +20,8 @@ const types = {
   mp4: 'video/mp4',
   m4v: 'video/mp4',
   mov: 'video/quicktime',
+  m3u8: 'application/vnd.apple.mpegurl',
+  m4s: 'video/iso.segment',
   webm: 'video/webm',
   mkv: 'video/x-matroska',
   weba: 'audio/webm',
@@ -41,6 +44,13 @@ export async function fileResponse(request, library, getThumbnail) {
   if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405 })
   let handle
   try {
+    const archive = await library.archiveLocation?.(request.url)
+    if (archive) {
+      const response = await archiveResponse(archive, request, types, getThumbnail)
+      if ((await library.archiveLocation(request.url))?.file !== archive.file)
+        return new Response(null, { status: 404 })
+      return response
+    }
     const target = await library.resolveUrl(request.url)
     handle = await open(
       target,
@@ -51,20 +61,22 @@ export async function fileResponse(request, library, getThumbnail) {
     if (!info.isFile() || current.dev !== info.dev || current.ino !== info.ino) {
       return new Response(null, { status: 404 })
     }
-    if (new URL(request.url).searchParams.get('thumbnail') === '1') {
+    const params = new URL(request.url).searchParams
+    if (params.has('mov-preview')) return new Response(null, { status: 404 })
+    if (params.get('thumbnail') === '1') {
       const thumb =
         supportsThumbnail(target) &&
         (await getThumbnail?.(target, request.signal, thumbnailOptions(request.url, target)))
       if (!thumb || (await library.resolveUrl(request.url)) !== target)
         return new Response(null, { status: 404 })
-      return new Response(request.method === 'HEAD' ? null : thumb.data, {
+      const metadata = mediaHeaders(target, thumb)
+      return new Response(request.method === 'HEAD' || !thumb.data.length ? null : thumb.data, {
+        status: thumb.data.length ? 200 : 204,
         headers: {
           'Content-Type': thumb.mime,
-          ...(thumb.duration ? {
-            'X-Video-Duration': String(thumb.duration),
-            'Access-Control-Expose-Headers': 'X-Video-Duration',
-          } : {}),
-          'Content-Length': String(thumb.data.length),
+          ...metadata,
+          'Access-Control-Expose-Headers': Object.keys(metadata).join(', '),
+          ...(thumb.data.length ? { 'Content-Length': String(thumb.data.length) } : {}),
           'Cache-Control': 'no-store',
           'Access-Control-Allow-Origin': 'view-app://app',
           'X-Content-Type-Options': 'nosniff',

@@ -1,8 +1,10 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { ChevronRight, Folder, FolderOpen } from 'lucide-react'
 import { SourceError, type Entry, type LocationRef, type Place } from '../sources'
-import { listFolders, savedFolder } from '../sources/folder'
+import { folderError, listFolders, savedFolder } from '../sources/folder'
+import { treeFolders } from '../sources/archive'
 import { addressOf, type Directory } from './navigation'
+import type { FavoriteMenuHandler } from './Favorites'
 import type { Branch as InlineBranch } from './useTree'
 
 type Tree = {
@@ -15,6 +17,7 @@ type Tree = {
   error?: string
   branches?: ReadonlyMap<string, InlineBranch>
   onOpen: (directory: Directory) => void
+  onMenu?: FavoriteMenuHandler
   onUnauthorized: () => void
 }
 
@@ -32,16 +35,16 @@ function useFolders(tree: Tree, url: string, open: boolean, ancestor: boolean) {
   const [listing, setListing] = useState<Listing>()
   useLayoutEffect(() => {
     if (!open) return
-    if (source) setListing({ folders: source.filter((entry) => entry.directory) })
+    if (source) setListing({ folders: treeFolders(place, source) })
     else if (error) setListing({ folders: [], error })
-  }, [open, source, error])
+  }, [open, source, error, place])
 
   const pending = inline?.open && !inline.children && !inline.error
   useEffect(() => {
     if (!open || current || source || pending || listing) return
     const cached = ancestor && place.kind === 'local' && savedFolder(place, url)
     if (cached) {
-      setListing({ folders: cached.filter((entry) => entry.directory) })
+      setListing({ folders: treeFolders(place, cached) })
       return
     }
     const controller = new AbortController()
@@ -56,7 +59,7 @@ function useFolders(tree: Tree, url: string, open: boolean, ancestor: boolean) {
           return onUnauthorized()
         setListing({
           folders: [],
-          error: err instanceof Error ? err.message : '读取失败',
+          error: folderError(err),
           needsLogin: place.kind === 'webdav' && err instanceof SourceError && err.status === 401,
         })
       })
@@ -133,6 +136,7 @@ function Branch({ tree, path, visible }: { tree: Tree; path: LocationRef[]; visi
       <div
         className="tree-row"
         onKeyDown={horizontal}
+        onContextMenu={(event) => tree.onMenu?.(event, item.url)}
         style={{ paddingLeft: `min(${depth * 14}px, 35%)` }}
       >
         {empty ? (

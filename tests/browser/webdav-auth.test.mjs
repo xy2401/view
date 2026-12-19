@@ -5,19 +5,19 @@ import { listen, serveStatic } from './static-server.mjs'
 import { test } from 'node:test'
 import { chromium } from 'playwright'
 import { byteRange } from '../../apps/desktop/src/sharing/byte-range.mjs'
+import { fixturePath } from '../paths.mjs'
 
-const fixtures = new URL('./fixtures/', import.meta.url)
 
 async function serveDav(t, app, authorization, requests) {
   // seek.webm is a three-second 48×32 VP8 test pattern generated with FFmpeg testsrc2.
   const items = new Map([
-    ['photo.png', ['image/png', await readFile(new URL('magika/magika_test.png', fixtures))]],
+    ['photo.png', ['image/png', await readFile(fixturePath('sample.png'))]],
     ['large.png', ['image/png', Buffer.concat([
-      await readFile(new URL('magika/magika_test.png', fixtures)), Buffer.alloc(64 * 1024),
+      await readFile(fixturePath('sample.png')), Buffer.alloc(64 * 1024),
     ])]],
-    ['seek.webm', ['video/webm', await readFile(new URL('seek.webm', fixtures))]],
+    ['seek.webm', ['video/webm', await readFile(fixturePath('video.webm'))]],
     ['notes.html', ['text/html', Buffer.from('<h1>Private DAV reading notes</h1>')]],
-    ['plans/doc.pdf', ['application/pdf', await readFile(new URL('magika/magika_test.pdf', fixtures))]],
+    ['plans/doc.pdf', ['application/pdf', await readFile(fixturePath('sample.pdf'))]],
   ])
   const fileEntry = ([name, [mime, data]]) => `
     <d:response><d:href>/private/${name}</d:href>
@@ -143,7 +143,7 @@ test(
       assert.equal(download.suggestedFilename(), 'photo.png')
       assert.deepEqual(
         await readFile(await download.path()),
-        await readFile(new URL('magika/magika_test.png', fixtures)),
+        await readFile(fixturePath('sample.png')),
       )
     }
     const details = page.locator('.inspector').getByRole('button', { name: '文件信息' })

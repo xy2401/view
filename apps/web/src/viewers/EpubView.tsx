@@ -21,7 +21,7 @@ function preferences() {
   }
 }
 
-export default function EpubView({ entry, file }: ViewerProps) {
+export default function EpubView({ entry, file, onDetails }: ViewerProps) {
   const [book, setBook] = useState<Book>()
   const id = progressId(entry, 'epub')
   const [saved] = useState(() => readProgress(id))
@@ -53,6 +53,10 @@ export default function EpubView({ entry, file }: ViewerProps) {
         if (controller.signal.aborted) return data.close()
         current = data
         setBook(data)
+        onDetails?.({
+          书名: data.title, 作者: data.author, 章节数: data.chapters.length,
+          语言: data.language, 出版社: data.publisher, 资源数: data.files.length,
+        })
         if (saved >= 0 && saved < data.chapters.length)
           move({ index: Math.floor(saved), offset: saved % 1, anchor: '' })
       })
@@ -63,7 +67,7 @@ export default function EpubView({ entry, file }: ViewerProps) {
       controller.abort()
       current?.close()
     }
-  }, [entry.url, file, saved])
+  }, [entry.url, file, saved, onDetails])
   function stop() {
     if (reading.current) {
       reading.current = false
@@ -169,6 +173,7 @@ export default function EpubView({ entry, file }: ViewerProps) {
     <div
       className="reader"
       data-paper={style.theme}
+      data-serif={style.serif}
       onKeyDown={(e) => {
         if ((e.target as HTMLElement).closest('select, input')) return
         if (e.key === 'Enter') follow(e.target as HTMLElement)
@@ -281,7 +286,6 @@ export default function EpubView({ entry, file }: ViewerProps) {
         style={{
           fontSize: style.size,
           lineHeight: style.spacing,
-          fontFamily: style.serif ? 'Georgia, "Songti SC", SimSun, serif' : 'inherit',
         }}
         onClick={(e) => follow(e.target as HTMLElement)}
       />

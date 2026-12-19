@@ -5,12 +5,13 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { startSharing } from '../../apps/desktop/src/sharing/server.mjs'
+import { fixturePath } from '../paths.mjs'
 
-const png = await readFile(new URL('./fixtures/magika/magika_test.png', import.meta.url))
+const png = await readFile(fixturePath('sample.png'))
 const button = (page, name) => page.getByRole('button', { name, exact: true })
 const entry = (page, name) => page.locator('[data-entry-url$="/' + name + '"]')
 const frame = (page, name) => page.locator('.image-frame:not(.holding) img[alt="' + name + '"]')
-async function album(t, { browsing = {}, layout = 'list', init, handle, restore = false } = {}) {
+async function album(t, { browsing = {}, layout = 'list', init, initArg, handle, restore = false } = {}) {
   const server = await startSharing({
     host: '127.0.0.1',
     webRoot: fileURLToPath(new URL('../../apps/web/dist/', import.meta.url)),
@@ -64,7 +65,7 @@ async function album(t, { browsing = {}, layout = 'list', init, handle, restore 
     },
     { layout, browsing, restore },
   )
-  if (init) await page.addInitScript(init)
+  if (init) await page.addInitScript(init, initArg)
   await page.goto('http://127.0.0.1:' + server.port)
   await page.locator('.location-open').click()
   return page
@@ -106,6 +107,233 @@ test('folder overview, file menu, dark theme and workspace survive desktop reloa
   await frame(page, '01.png').waitFor()
 })
 
+test('blank space and file menus target the current folder and the clicked item in each layout', async (t) => {
+  const page = await album(t, {
+    init: () => {
+      const folder = { name: 'Album', url: 'view-file://test/', localPath: 'D:/Album' }
+      window.viewDesktop.state = async () => ({ favorites: [folder], shares: [], fileFavorites: [] })
+      window.items = ['first.txt']
+      window.viewDesktop.list = async (url) =>
+        window.items.map((name) => ({ name, url: url + name, directory: false }))
+      window.viewDesktop.reveal = async (url, action) => { window.locationRequest = [url, action] }
+    },
+  })
+  const menu = page.getByRole('menu')
+  const action = (name) => menu.getByRole('menuitem', { name, exact: true })
+  const blank = async () => {
+    const rect = await page.locator('.file-scroll').boundingBox()
+    await page.mouse.click(rect.x + rect.width - 24, rect.y + rect.height - 20, { button: 'right' })
+    await page.getByRole('menu', { name: 'Album', exact: true }).waitFor()
+    assert.equal(await menu.getByRole('menuitem').count(), 2)
+    const box = await menu.boundingBox()
+    assert(box.x + box.width <= page.viewportSize().width && box.y + box.height <= page.viewportSize().height)
+  }
+  for (const layout of ['列表视图', '网格视图', '瀑布流视图']) {
+    await button(page, layout).click()
+    await entry(page, 'first.txt').click({ button: 'right' })
+    await action('在文件管理器中显示').click()
+    assert.deepEqual(await page.evaluate(() => window.locationRequest), ['view-file://test/first.txt', 'select'])
+    await blank()
+    await action('在文件管理器中打开').click()
+    assert.deepEqual(await page.evaluate(() => window.locationRequest), ['view-file://test/', 'openFolder'])
+  }
+  await page.evaluate(() => { window.items = [] })
+  await entry(page, 'first.txt').click({ button: 'right' })
+  await action('刷新').click()
+  await page.getByText('空文件夹', { exact: true }).waitFor()
+  await page.evaluate(() => { window.items = ['new.txt'] })
+  await blank()
+  await page.keyboard.press('ArrowDown')
+  assert(await action('刷新').evaluate((element) => element === document.activeElement))
+  await page.keyboard.press('Enter')
+  await entry(page, 'new.txt').waitFor()
+  await blank()
+  await page.keyboard.press('Escape')
+  assert.equal(await menu.count(), 0)
+})
+
+test('local video follows the selected order, reports the actual decoder and stops after all attempts', async (t) => {
+  const page = await album(t, {
+    init: () => {
+      const folder = { name: 'Album', url: 'view-file://test/', localPath: 'D:/Album' }
+      window.viewDesktop.state = async () => ({ favorites: [folder], shares: [], fileFavorites: [] })
+      window.viewDesktop.list = async (url) =>
+        ['a.webm', 'b.webm'].map((name) => ({ name, url: url + name, size: 1000, directory: false }))
+      // Chromium can't load the desktop scheme in this test. Record its real
+      // error alongside controlled mpv responses, without requiring a GPU.
+      window.attempts = []
+      document.addEventListener('error', (event) => {
+        if (event.target instanceof HTMLVideoElement) window.attempts.push('browser')
+      }, true)
+      window.decoder = 'no'
+      window.viewDesktop.nativeMedia = {
+        open: async (url, muted, hover, hardware) => {
+          if (hover) throw new Error('no hover')
+          const name = hardware ? 'hardware' : 'software'
+          window.attempts.push(name)
+          if (window.decoder === 'fail') throw new Error('cannot open')
+          return hardware ? window.decoder : 'no'
+        },
+        poll: async (id) => ({
+          loaded: true, time: 0, duration: 30, sourceWidth: 1, sourceHeight: 1, width: 1, height: 1,
+          hwdec: id, pixels: new Uint8Array(4),
+        }),
+        set: async () => {},
+        close: async () => {},
+      }
+    },
+  })
+  const attempts = () => page.evaluate(() => window.attempts)
+  const engine = page.getByLabel('视频播放引擎', { exact: true })
+  const label = page.locator('.engine-control span')
+  await entry(page, 'a.webm').click()
+  await label.getByText('mpv 软解', { exact: true }).waitFor()
+  assert.deepEqual(await attempts(), ['browser', 'hardware'])
+  await page.evaluate(() => { window.decoder = 'd3d11va-copy' })
+  await engine.selectOption('hardware')
+  await label.getByText('mpv 硬解', { exact: true }).waitFor()
+  assert.match(await page.locator('.engine-control').getAttribute('title'), /d3d11va-copy/)
+  await page.evaluate(() => { window.decoder = 'fail'; window.attempts = [] })
+  await engine.selectOption('software')
+  await page.locator('.media-failure').waitFor()
+  assert.deepEqual(await attempts(), ['software', 'browser', 'hardware'])
+  await page.evaluate(() => { window.decoder = 'no'; window.attempts = [] })
+  await button(page, '重新加载').click()
+  await label.getByText('mpv 软解', { exact: true }).waitFor()
+  assert.deepEqual(await attempts(), ['browser', 'hardware'])
+  await button(page, '设置').click()
+  await button(page, '视频与音频').click()
+  await button(page, '左移 mpv 硬解').click()
+  await button(page, '保存设置').click()
+  await label.getByText('mpv 软解', { exact: true }).waitFor()
+  await page.evaluate(() => { window.attempts = [] })
+  await entry(page, 'b.webm').click()
+  await page.waitForFunction(() => window.attempts.length >= 3)
+  await label.getByText('mpv 软解', { exact: true }).waitFor()
+  assert.deepEqual(await attempts(), ['hardware', 'browser', 'software'])
+  assert.equal(await engine.inputValue(), 'auto')
+})
+
+test('video priority uses a separate horizontal row for dragging and arrow moves at all widths', async (t) => {
+  const page = await album(t, {
+    init: () => {
+      window.viewDesktop.nativeMedia = {}
+      const prefs = JSON.parse(localStorage.getItem('view.explorer.v1'))
+      prefs.viewer.videoOrder = ['software', 'browser', 'hardware']
+      localStorage.setItem('view.explorer.v1', JSON.stringify(prefs))
+    },
+  })
+  const open = async () => {
+    await button(page, '设置').click()
+    await button(page, '视频与音频').click()
+  }
+  const list = page.getByRole('list', { name: '视频播放优先级' })
+  const ranking = () => list.getByRole('listitem').evaluateAll((rows) => rows.map((row) => row.ariaLabel))
+  await open()
+  for (const width of [1360, 780, 620, 390]) {
+    await page.setViewportSize({ width, height: 760 })
+    assert(await list.evaluate((node) => {
+      const row = node.getBoundingClientRect()
+      const heading = node.previousElementSibling.getBoundingClientRect()
+      const items = Array.from(node.children, (item) => item.getBoundingClientRect())
+      return row.top >= heading.bottom && Math.abs(row.left - heading.left) < 1 &&
+        Math.abs(row.right - heading.right) < 1 && node.scrollWidth <= node.clientWidth &&
+        items.every((item, index) => item.top === items[0].top && (!index || item.left > items[index - 1].right))
+    }), 'priority order should stay on one line at ' + width + 'px')
+  }
+  assert.deepEqual(await ranking(), ['mpv 软解', '浏览器', 'mpv 硬解'])
+  assert(await button(list, '左移 mpv 软解').isDisabled())
+  assert(await button(list, '右移 mpv 硬解').isDisabled())
+  await list.getByText('mpv 硬解', { exact: true }).dragTo(list.getByText('mpv 软解', { exact: true }))
+  assert.deepEqual(await ranking(), ['mpv 硬解', 'mpv 软解', '浏览器'])
+  await button(page, '取消').click()
+  await page.setViewportSize({ width: 1360, height: 850 })
+  await open()
+  assert.deepEqual(await ranking(), ['mpv 软解', '浏览器', 'mpv 硬解'])
+  await button(list, '右移 mpv 软解').press('Enter')
+  await button(page, '保存设置').click()
+  await open()
+  assert.deepEqual(await ranking(), ['浏览器', 'mpv 软解', 'mpv 硬解'])
+  await button(page, '恢复本页默认值').click()
+  assert.deepEqual(await ranking(), ['浏览器', 'mpv 硬解', 'mpv 软解'])
+  await button(list, '左移 mpv 软解').click()
+  assert.equal(await button(page, '保存设置').count(), 0)
+})
+
+test('preview heading keeps file details on one line and leaves actions visible in narrow panes', async (t) => {
+  const names = ['FEN04187 2.jpg', 'long-filename-'.repeat(12) + '.jpg']
+  const page = await album(t, {
+    initArg: names,
+    init: (names) => {
+      window.viewDesktop.list = async (url) => names.map((name) => ({
+        name, url: url + encodeURIComponent(name), directory: false, size: Math.round(32.2 * 1024 ** 2),
+      }))
+    },
+  })
+  const heading = page.locator('.preview-heading')
+  const title = heading.locator('h2')
+  const details = heading.locator('small')
+  async function checkRow() {
+    const box = await heading.boundingBox()
+    const name = await title.boundingBox()
+    const info = await details.boundingBox()
+    assert.equal(box.height, 40)
+    assert(name.x + name.width <= info.x && Math.abs(name.y - info.y) < 6)
+    assert(await heading.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    assert(await button(heading, '关闭预览栏').isVisible())
+  }
+  await entry(page, encodeURIComponent(names[0])).click()
+  await frame(page, names[0]).waitFor()
+  await checkRow()
+  assert.equal(await details.innerText(), '图片 · 32.2 MB')
+  assert(await title.evaluate((el) => el.scrollWidth <= el.clientWidth))
+  await button(heading, '放大预览').click()
+  await checkRow()
+  await button(heading, '返回列表').click()
+  await page.addStyleTag({ content: '.inspector { width: 320px }' })
+  await checkRow()
+  assert.equal(await details.innerText(), '32.2 MB')
+  assert.equal(await details.getAttribute('title'), '图片 · 32.2 MB')
+  await entry(page, names[1]).click()
+  await frame(page, names[1]).waitFor()
+  await checkRow()
+  assert.equal(await title.getAttribute('title'), names[1])
+  assert(await title.evaluate((el) => el.scrollWidth > el.clientWidth))
+})
+
+test('desktop chrome stays compact and image navigation shares the toolbar in every pane size', async (t) => {
+  const page = await album(t, { layout: 'masonry' })
+  await page.setViewportSize({ width: 1920, height: 1080 })
+  await entry(page, '01.png').click()
+  await frame(page, '01.png').waitFor()
+  const tools = page.getByRole('toolbar', { name: '图片工具' })
+  const height = async (selector) => (await page.locator(selector).boundingBox()).height
+  assert.equal(await height('.topbar'), 40)
+  assert.equal(await height('.directory-toolbar'), 36)
+  assert.equal(await height('.statusbar'), 24)
+  assert.equal(await height('.file-scroll'), 980)
+  assert.equal(await height('.image-frame'), 940)
+  assert.equal(await page.locator('.preview-footer').count(), 0)
+  assert.equal(await tools.locator('.steps span').innerText(), '1 / 4')
+  assert(await button(tools, '上一个').isDisabled())
+  for (const width of [560, 430, 320, 268]) {
+    const style = await page.addStyleTag({ content: '.inspector { width: ' + width + 'px }' })
+    assert.equal((await tools.boundingBox()).height, 36)
+    assert(await tools.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    const first = await button(tools, '缩小').boundingBox()
+    const last = await button(tools, '下一个').boundingBox()
+    assert.equal(first.y, last.y)
+    await style.evaluate((el) => el.remove())
+  }
+  await button(tools, '下一个').click()
+  await frame(page, '02.png').waitFor()
+  await button(page, '放大预览').click()
+  assert.equal(await height('.image-frame'), 1004)
+  assert.equal(await tools.locator('.steps span').innerText(), '2 / 4')
+  await button(tools, '上一个').click()
+  await frame(page, '01.png').waitFor()
+})
+
 test('fitted photos stay inside a fractional split pane after zoom and rotation', async (t) => {
   const page = await album(t)
   await page.addStyleTag({ content: '.image-frame { width: 420.625px }' })
@@ -123,6 +351,69 @@ test('fitted photos stay inside a fractional split pane after zoom and rotation'
   await fits()
   await button(page, '旋转 90°').click()
   await fits()
+})
+
+test('the fit button toggles 100% in the pane, expanded preview and fullscreen', async (t) => {
+  const page = await album(t)
+  await entry(page, '01.png').click()
+  const image = frame(page, '01.png')
+  await image.waitFor()
+  const fit = button(page, '适应窗口')
+  const actual = button(page, '原始尺寸')
+  const canvas = page.locator('.image-canvas')
+  const pane = page.locator('.image-frame')
+  const checkActual = async () => {
+    assert.equal(await actual.innerText(), '100%')
+    assert.equal(await actual.getAttribute('aria-pressed'), 'true')
+    assert.equal(await fit.getAttribute('aria-pressed'), 'false')
+    assert.equal((await canvas.boundingBox()).width, 960)
+  }
+  const checkFit = async () => {
+    assert.equal(await fit.getAttribute('aria-pressed'), 'true')
+    assert.equal(await actual.getAttribute('aria-pressed'), 'false')
+    const box = await pane.boundingBox()
+    const expected = Math.min(box.width / 960, box.height / 540)
+    assert(Math.abs((await canvas.boundingBox()).width - expected * 960) < 0.1)
+  }
+  await checkFit()
+  await fit.click()
+  await checkActual()
+  const area = await pane.boundingBox()
+  const zoomed = await canvas.boundingBox()
+  assert(Math.abs(area.x + area.width / 2 - zoomed.x - zoomed.width / 2) < 2)
+  await page.keyboard.press('1')
+  await checkActual()
+  await fit.click()
+  await page.keyboard.press('0')
+  await checkFit()
+  await button(page, '放大').click()
+  await fit.click()
+  await checkFit()
+  await actual.click()
+  await checkActual()
+  await actual.click()
+  await checkFit()
+  // An image smaller than the pane opens at 100% until the user asks to fit it.
+  await entry(page, '02.png').dblclick()
+  await page.getByRole('dialog', { name: '预览 02.png' }).waitFor()
+  await frame(page, '02.png').waitFor()
+  await page.waitForFunction(() => document.querySelector('.image-canvas').offsetWidth === 960)
+  await checkActual()
+  await fit.click()
+  await checkFit()
+  await fit.click()
+  await checkActual()
+  await button(page, '预览全屏').click()
+  await page.getByRole('toolbar', { name: '全屏操作' }).waitFor()
+  await page.locator('.fullscreen-toolbar [aria-label="适应窗口"][aria-pressed=true]').waitFor()
+  await checkFit()
+  await fit.click()
+  await checkActual()
+  await fit.click()
+  await checkFit()
+  await button(page, '退出预览全屏').click()
+  await button(page, '返回列表').waitFor()
+  await checkActual()
 })
 
 test('image zoom anchors, touch pinch and fullscreen filmstrip navigate reliably', async (t) => {
@@ -452,7 +743,7 @@ test('fullscreen filmstrip can scroll vertically, hide and restore across viewer
   await button(page, '设置').click()
   await button(page, '媒体流与字幕').click()
   await button(page, '恢复本页默认值').click()
-  await button(page, '默认预览').click()
+  await button(page, '图片与阅读').click()
   assert.equal(await picker.inputValue(), 'hidden')
   await button(page, '恢复本页默认值').click()
   assert.equal(await picker.inputValue(), 'bottom')
@@ -531,7 +822,7 @@ test('one fullscreen toolbar supports four edges, hiding and temporary access', 
 
   await page.reload()
   await button(page, '设置').click()
-  await button(page, '默认预览').click()
+  await button(page, '图片与阅读').click()
   assert.equal(await toolbar.inputValue(), 'top')
   assert.equal(await filmstrip.inputValue(), 'hidden')
   await button(page, '恢复本页默认值').click()
@@ -706,7 +997,7 @@ test('prefetch prioritizes the next photo, reuses its decoded node, and settings
   await page.getByLabel('生成并发数').selectOption('3')
   await button(page, '清空内存缓存').click()
   await page.getByText('约 0.0 MB · 0 张').waitFor()
-  await button(page, '看图快捷键').click()
+  await button(page, '快捷键').click()
   await page.getByLabel('顺时针旋转 快捷键').selectOption('I')
   assert.equal(await page.getByLabel('显示或隐藏文件信息 快捷键').inputValue(), 'R')
   await button(page, '保存设置').click()
@@ -812,7 +1103,7 @@ test('large folders publish names before metadata and restore state before reval
 test('visible folders show counts and a mosaic, with a persistent single-image override', async (t) => {
   const page = await album(t, {
     layout: 'grid',
-    browsing: { cover: 'four' },
+    browsing: { cover: 'four', screens: 0 },
     init: () => {
       window.covers = []
       window.viewDesktop.list = async (url) =>
@@ -849,6 +1140,121 @@ test('visible folders show counts and a mosaic, with a persistent single-image o
   await button(page, '后退').click()
   await images.nth(3).waitFor()
 })
+
+for (const [name, screens, network, allowed] of [
+  ['visible only', 0, false, false],
+  ['local', 1, false, true],
+  ['network disabled', 1, true, false],
+  ['network enabled', 1, true, true],
+]) {
+  test('folder cover preloading respects browsing preferences: ' + name, async (t) => {
+    const page = await album(t, {
+      layout: 'grid',
+      browsing: { screens, network: network && allowed },
+      initArg: network,
+      init: (network) => {
+        const state = window.viewDesktop.state
+        window.viewDesktop.state = async () => {
+          const desktop = await state()
+          if (network) desktop.favorites[0].localPath = '\\\\server\\album'
+          return desktop
+        }
+        window.coverCalls = []
+        window.viewDesktop.list = async (url) =>
+          Array.from({ length: 80 }, (_, i) => ({ name: 'F' + i, directory: true, url: url + i + '/' }))
+        window.viewDesktop.folderCover = async (url) => {
+          window.coverCalls.push(url)
+          return { images: 1, videos: 0, names: ['cover.png'] }
+        }
+      },
+    })
+    await entry(page, '0/').locator('.folder-art img').waitFor()
+    if (allowed) await page.locator('.folder-art img[src*="priority=near"]').first().waitFor()
+    else await page.waitForTimeout(400)
+    const extra = await page.evaluate(() => {
+      const box = document.querySelector('.file-scroll').getBoundingClientRect()
+      const visible = [...document.querySelectorAll('.entry-card')]
+        .filter((el) => el.getBoundingClientRect().top < box.bottom)
+        .map((el) => el.dataset.entryUrl)
+      return window.coverCalls.filter((url) => !visible.includes(url)).length
+    })
+    assert.equal(extra > 0, allowed)
+  })
+}
+
+for (const [layout, suffix, count] of [
+  ['grid', '/', 4],
+  ['grid', '.zip', 1],
+  ['masonry', '.cbz', 4],
+]) {
+  test(layout + ' restores decoded covers on the first frame for ' + suffix, async (t) => {
+    const requests = []
+    const page = await album(t, {
+      layout,
+      browsing: { cover: count === 4 ? 'four' : 'first', screens: 1 },
+      handle: (url) => {
+        if (url.pathname.startsWith('/album/0' + (suffix === '/' ? '/' : suffix + '/')))
+          requests.push(url.pathname)
+      },
+      initArg: suffix,
+      init: (suffix) => {
+        window.viewDesktop.list = async (url) =>
+          Array.from({ length: 240 }, (_, i) => ({
+            directory: suffix === '/',
+            name: i + (suffix === '/' ? '' : suffix),
+            url: url + i + suffix,
+          }))
+        window.viewDesktop.folderCover = async (url) => {
+          if (window.holdRefresh && url === window.album + '0' + (suffix === '/' ? '/' : suffix + '/'))
+            return new Promise((resolve) => { window.refreshCover = resolve })
+          return { images: 4, videos: 0, names: ['a.png', 'b.png', 'c.png', 'd.png'] }
+        }
+      },
+    })
+    const first = entry(page, '0' + suffix)
+    await first.waitFor()
+    const selector = '[data-entry-url$="/0' + suffix + '"]'
+    await page.waitForFunction(({ selector, count }) => {
+      const images = [...document.querySelectorAll(selector + ' .folder-art img')]
+      return images.length === count && images.every((img) => img.naturalWidth)
+    }, { selector, count })
+    await page.evaluate((selector) => {
+      const scroller = document.querySelector('.file-scroll')
+      const tile = document.querySelector(selector)
+      window.initialCovers = [...tile.querySelectorAll('.folder-art img')]
+      scroller.scrollTop = tile.getBoundingClientRect().bottom - scroller.getBoundingClientRect().top + 20
+    }, selector)
+    await page.waitForFunction((selector) =>
+      document.querySelector(selector).getBoundingClientRect().bottom <
+        document.querySelector('.file-scroll').getBoundingClientRect().top, selector)
+    await page.waitForTimeout(200)
+    assert(await page.evaluate(() => window.initialCovers.every((img) => img.isConnected)))
+    await page.locator('.file-scroll').evaluate((el) => { el.scrollTop = el.scrollHeight })
+    await first.waitFor({ state: 'detached' })
+    // Force the cover summary to expire. A delayed refresh must not blank a warm tile.
+    await page.evaluate((selector) => {
+      const now = Date.now
+      Date.now = () => now() + 31000
+      window.holdRefresh = true
+      const root = document.querySelector('.file-scroll')
+      const observer = new MutationObserver(() => {
+        const tile = root.querySelector(selector)
+        if (!tile) return
+        observer.disconnect()
+        const images = tile.querySelectorAll('.folder-art img')
+        window.restored = window.initialCovers.every((img, i) => images[i] === img && img.naturalWidth > 0)
+      })
+      observer.observe(root, { childList: true, subtree: true })
+      root.scrollTop = 0
+    }, selector)
+    await page.waitForFunction(() => !!window.refreshCover)
+    assert(await page.evaluate(() => window.restored))
+    assert.equal(requests.length, count)
+    await page.evaluate(() => window.refreshCover({ images: 1, videos: 0, names: ['new.png'] }))
+    await first.locator('.folder-art img[src*="new.png"]').waitFor()
+    assert.equal(await first.locator('.folder-art img').count(), 1)
+  })
+}
 
 test('folders and files share grid cells, including when siblings expand, load or fail', async (t) => {
   const page = await album(t, {
@@ -1020,6 +1426,86 @@ for (const layout of ['grid', 'masonry']) {
   )
 }
 
+test('full-window settings preserve the masonry scroll position and zoomed photo', async (t) => {
+  const page = await album(t, {
+    layout: 'masonry',
+    init: () => {
+      window.lists = 0
+      window.viewDesktop.list = async (url) => {
+        window.lists++
+        return Array.from({ length: 160 }, (_, index) => ({
+          name: index + '.png', url: url + index + '.png', directory: false, size: 7000,
+        }))
+      }
+    },
+  })
+  const scroller = page.locator('.file-scroll')
+  await entry(page, '0.png').waitFor()
+  await scroller.evaluate((node) => { node.scrollTop = node.scrollHeight })
+  await entry(page, '159.png').click()
+  await frame(page, '159.png').waitFor()
+  await button(page, '放大').click()
+  const photo = await frame(page, '159.png').elementHandle()
+  const state = () => photo.evaluate((image) => ({
+    mounted: image.isConnected, width: image.getBoundingClientRect().width,
+    top: document.querySelector('.file-scroll').scrollTop, lists: window.lists,
+  }))
+  const before = await state()
+  assert(before.top > 0)
+  await button(page, '设置').click()
+  await button(page, '图片与阅读').click()
+  await page.getByLabel('幻灯片间隔').selectOption('10')
+  await button(page, '保存设置').click()
+  await page.getByRole('dialog', { name: '设置' }).waitFor({ state: 'hidden' })
+  assert.deepEqual(await state(), before)
+  assert.equal(await entry(page, '159.png').getAttribute('aria-pressed'), 'true')
+})
+
+test('the cache table handles duplicate names, long rows, small screens and scoped cleanup', async (t) => {
+  const page = await album(t, {
+    init: () => {
+      const defaults = { format: 'avif', quality: 78, size: 320, cacheLimitMB: 2048 }
+      const bridge = window.viewDesktop
+      const state = bridge.state
+      bridge.state = async () => ({
+        ...(await state()), thumbnailSettings: defaults,
+        thumbnailPolicy: { defaults, minSize: 64, maxSize: 2048, minQuality: 40, maxQuality: 100, cacheLimitsMB: [256, 2048, 0] },
+      })
+      const roots = Array.from({ length: 38 }, (_, i) => ({
+        name: i < 2 ? 'Photos' : 'Long folder name '.repeat(8) + i,
+        id: String(i).padStart(8, '0'), count: 38 - i, bytes: 1024 ** 2 * (4 + i),
+      }))
+      bridge.thumbnailCacheInfo = async () => ({
+        directory: 'D:/Cache', count: 741, bytes: 896532480, hits: 0, misses: 0, writes: 0, writeMs: 0, roots,
+      })
+      bridge.clearThumbnailCache = async (id) => {
+        window.cleared = id
+        return bridge.thumbnailCacheInfo()
+      }
+    },
+  })
+  await button(page, '设置').click()
+  const table = page.getByRole('table', { name: '目录缓存' })
+  await table.waitFor()
+  assert.equal(await table.getByRole('rowheader').count(), 38)
+  assert(await table.evaluate((el) => el.clientHeight > 1000 && el.scrollHeight <= el.clientHeight + 1))
+  await button(table, '缓存数量').click()
+  assert.equal(await table.getByRole('rowheader').first().innerText(), 'Photos · 00000000')
+  for (const width of [1920, 1024, 768, 360]) {
+    await page.setViewportSize({ width, height: 740 })
+    assert(await page.locator('.settings-content').evaluate((el) => el.scrollWidth <= el.clientWidth))
+  }
+  await page.getByLabel('筛选缓存目录').fill('photos')
+  await button(table, '清理 Photos · 00000001').click()
+  await page.keyboard.press('Escape')
+  await page.getByRole('dialog', { name: '确认清理缓存' }).waitFor({ state: 'hidden' })
+  assert.equal(await page.evaluate(() => window.cleared), undefined)
+  await button(table, '清理 Photos · 00000001').click()
+  await button(page, '确认清理').click()
+  assert.equal(await page.evaluate(() => window.cleared), '00000001')
+  await button(page, '返回浏览').click()
+})
+
 test('folder cache builds outlive settings and navigation, support cancellation and update totals', async (t) => {
   const page = await album(t, {
     init: () => {
@@ -1087,7 +1573,7 @@ test('folder cache builds outlive settings and navigation, support cancellation 
   assert.deepEqual(await page.evaluate(() => window.source), { id: 'd9a556', recursive: true })
   await dialog.getByText(/新生成 20 张/).waitFor()
   assert(await button(dialog, '清空缓存').isDisabled())
-  await button(dialog, '关闭设置').click()
+  await button(dialog, '返回浏览').click()
   await entry(page, 'part/').dblclick()
   await page.locator('[data-entry-url$="/part/01.png"]').waitFor()
   await button(page, '停止生成缓存').click()
@@ -1104,7 +1590,7 @@ test('folder cache builds outlive settings and navigation, support cancellation 
   assert.deepEqual(await page.evaluate(() => window.source), { recursive: false })
   await page.evaluate(() => (window.build.state = 'complete'))
   await dialog.getByText('已完成 · Album').waitFor()
-  await dialog.getByText(/· 300 张/).waitFor()
+  await dialog.locator('.cache-stats').getByText('300 张').waitFor()
   assert(await button(dialog, '清空缓存').isEnabled())
 })
 

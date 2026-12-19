@@ -5,6 +5,7 @@ import { normalizeRemoteUrl } from '../sources/remote'
 export type Directory = { place: Place; trail: LocationRef[] }
 
 export function addressOf({ place, trail }: Directory): string {
+  if (place.mediaUrl) return place.mediaUrl
   if (place.kind === 'browser' || place.kind === 'offline') return trail.map(c => c.name).join(' / ')
   if (place.kind !== 'local') return trail.at(-1)!.url
   const root = place.localPath ?? place.name

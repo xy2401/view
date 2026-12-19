@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { Minus, Plus, Maximize } from 'lucide-react'
 import { checkOffice } from './packages'
+import type { DetailFields } from '../sources/fileDetails'
 import type { ViewerProps } from './registry'
 import { PreviewError } from './PreviewError'
 
-export default function OfficeView({ file, format }: ViewerProps) {
+export default function OfficeView({ file, format, onDetails }: ViewerProps) {
   const frame = useRef<HTMLIFrameElement>(null)
   const sent = useRef(false)
   const [zoom, setZoom] = useState<number | null>(null)
@@ -21,14 +22,23 @@ export default function OfficeView({ file, format }: ViewerProps) {
   }, [src])
   useEffect(() => {
     const controller = new AbortController()
+    let properties: DetailFields = {}
     function receive(e: MessageEvent) {
       if (e.source !== frame.current?.contentWindow) return
+      if (format === 'word' && Number.isSafeInteger(e.data?.paragraphs) && e.data.paragraphs > 0)
+        onDetails?.({
+          ...properties, 正文段落: e.data.paragraphs,
+          表格数: Number.isSafeInteger(e.data.tables) && e.data.tables > 0 && e.data.tables,
+        })
       if (e.data === 'rendered') setReady(true)
       if (e.data === 'failed') setError('文档解析失败，请检查文件是否完整。')
     }
     window.addEventListener('message', receive)
     async function prepare() {
-      await checkOffice(file, controller.signal)
+      await checkOffice(file, controller.signal, (fields) => {
+        properties = fields
+        onDetails?.(fields)
+      })
       const { default: js } = await (format === 'word'
         ? import('virtual:office-word')
         : import('virtual:office-slides'))
@@ -57,7 +67,7 @@ export default function OfficeView({ file, format }: ViewerProps) {
       controller.abort()
       window.removeEventListener('message', receive)
     }
-  }, [file, format])
+  }, [file, format, onDetails])
   useEffect(() => {
     frame.current?.contentWindow?.postMessage({ zoom: scale }, '*')
   }, [scale, ready])

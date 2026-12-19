@@ -1,23 +1,27 @@
 // Run with the packaged Electron executable in Node mode so module resolution
 // and native addons come from the downloadable app on the runner's architecture.
 import assert from 'node:assert/strict'
-import { access, mkdtemp, realpath, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { access, realpath, rm } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { pathToFileURL } from 'node:url'
+import { checkMedia } from '../../tests/native-media.mjs'
+import { fixturePath, testDirectory } from '../../tests/paths.mjs'
 
 assert.ok(process.versions.electron, 'Run this check with the packaged Electron runtime')
 const resources = process.resourcesPath
+if (process.platform === 'win32') await access(join(dirname(process.execPath), 'View_wer.dll'))
+for (const name of ['view-a', 'view-d']) {
+  await access(join(resources, 'dist', 'assets', name + '.png'))
+  if (process.platform === 'win32') await access(join(resources, 'icons', name + '.ico'))
+}
 await access(join(resources, 'dist', 'index.html'))
-await access(join(resources, 'dist', 'video-frame.html'))
+await checkMedia(resources)
 const main = join(resources, 'app', 'src', 'main')
 const { openLibrary } = await import(pathToFileURL(join(main, 'library.mjs')))
 const { createThumbnailCache } = await import(pathToFileURL(join(main, 'thumbnail-cache.mjs')))
 const { renderThumbnail } = await import(pathToFileURL(join(main, 'render-thumbnail.mjs')))
-const input = await realpath(
-  fileURLToPath(new URL('../../tests/browser/fixtures/magika/magika_test.png', import.meta.url)),
-)
-const directory = await mkdtemp(join(tmpdir(), 'view-ci-thumbnails-'))
+const input = await realpath(fixturePath('sample.png'))
+const directory = await testDirectory('ci-thumbnails')
 let cache
 try {
   cache = createThumbnailCache({ directory, generate: renderThumbnail })

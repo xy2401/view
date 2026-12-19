@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, mkdir, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, stat, symlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import test from 'node:test'
 import { startSharing } from './server.mjs'
+import { testDirectory } from '../../../../tests/paths.mjs'
 
 test('browse the authenticated virtual root and revoke access to an existing file URL', async (t) => {
-  const directory = await mkdtemp(path.join(tmpdir(), 'view-sharing-'))
-  t.after(() => rm(directory, { recursive: true, force: true }))
+  const directory = await testDirectory('sharing', t)
   const webRoot = path.join(directory, 'web')
   const photoRoot = path.join(directory, 'photos')
   const folder = path.join(photoRoot, '旅行 合照')
@@ -96,8 +95,7 @@ test('browse the authenticated virtual root and revoke access to an existing fil
 })
 
 test('advertise thumbnails lazily and serve them only from a current, authorized share', async (t) => {
-  const directory = await realpath(await mkdtemp(path.join(tmpdir(), 'view-sharing-thumb-')))
-  t.after(() => rm(directory, { recursive: true, force: true }))
+  const directory = await testDirectory('sharing-thumb', t)
   const photo = path.join(directory, '旅行 & 照片.JPG')
   const cache = path.join(directory, 'cache')
   const profile = path.join(directory, 'view2401')
@@ -107,6 +105,7 @@ test('advertise thumbnails lazily and serve them only from a current, authorized
   const smaller = Buffer.from('preview')
   await Promise.all([
     writeFile(photo, original),
+    writeFile(path.join(directory, 'song.flac'), 'track'),
     writeFile(path.join(directory, 'broken.png'), 'invalid image'),
     writeFile(path.join(directory, 'notes.txt'), 'text'),
     mkdir(path.join(directory, 'album.jpg')),
@@ -127,11 +126,13 @@ test('advertise thumbnails lazily and serve them only from a current, authorized
       if (revokeDuringDecode) shares = []
       return files.map((file) => file && { width: 160, height: 90 })
     },
-    getThumbnail: async (file, root, signal) => {
+    getThumbnail: async (file, root, signal, options) => {
       calls.push(file)
       assert.equal(root, directory)
       assert.ok(signal instanceof AbortSignal)
       if (revokeDuringDecode) shares = []
+      if (file === path.join(directory, 'song.flac'))
+        return { data: Buffer.alloc(0), duration: 22, tags: options.preview ? { title: '曲目' } : undefined }
       return file === photo ? { data: smaller, mime: 'image/jpeg' } : null
     },
   })
@@ -198,6 +199,12 @@ test('advertise thumbnails lazily and serve them only from a current, authorized
   assert.equal(head.headers.get('content-length'), String(smaller.length))
   assert.equal(await head.text(), '')
   assert.equal((await read('/files/home/broken.png?thumbnail=1')).status, 404)
+  assert.match(listing, /data-thumbnail="song\.flac\?thumbnail=1"/)
+  const track = await read('/files/home/song.flac?thumbnail=1&preview=1280')
+  assert.equal(track.status, 204)
+  assert.equal(track.headers.get('x-audio-duration'), '22')
+  assert.equal(track.headers.get('x-video-duration'), null)
+  assert.deepEqual(JSON.parse(decodeURIComponent(track.headers.get('x-audio-tags'))), { title: '曲目' })
   assert.deepEqual(Buffer.from(await (await read(raw)).arrayBuffer()), original)
 
   // The cache can be created after sharing begins. Even an explicitly shared cache stays invisible.
@@ -228,8 +235,7 @@ test('advertise thumbnails lazily and serve them only from a current, authorized
 })
 
 test('large indexes, details and covers are limited to the active share and direct children', async (t) => {
-  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'view-index-')))
-  t.after(() => rm(root, { recursive: true, force: true }))
+  const root = await testDirectory('index', t)
   const album = path.join(root, 'album')
   await mkdir(album)
   await Promise.all(
@@ -245,9 +251,10 @@ test('large indexes, details and covers are limited to the active share and dire
     host: '127.0.0.1',
     getShares: () => shares,
     accessKey: 'key',
-    getCover: async (dir) => {
+    getCover: async (dir, signal, rules) => {
       assert.equal(dir, album)
       if (revoke) shares = []
+      if (rules === '封面, 7') return { ...summary, names: ['7.png'] }
       return summary
     },
     getThumbnail: async () => null,
@@ -286,6 +293,11 @@ test('large indexes, details and covers are limited to the active share and dire
   for (const bad of [['../private.txt'], ['sub/a'], [null], Array(257).fill('1.png')]) {
     assert.equal((await details(bad)).status, 400)
   }
+  assert.deepEqual(await (await cover()).json(), summary)
+  const preferred = await fetch(folder + '?cover=1', {
+    headers: { Cookie, 'X-View-Cover-Rules': encodeURIComponent('封面, 7') },
+  })
+  assert.deepEqual((await preferred.json()).names, ['7.png'])
   assert.deepEqual(await (await cover()).json(), summary)
   revoke = true
   assert.equal((await cover()).status, 404)

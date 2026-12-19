@@ -28,6 +28,7 @@ export function useFileSearch(
   place: Place | undefined,
   root: string | undefined,
   entries: Entry[],
+  listedVersion: number,
   tree: TreeRow[],
   query: FileQuery,
   observed: ObservedKinds,
@@ -99,7 +100,7 @@ export function useFileSearch(
     }
     void scan(place)
     return () => controller.abort()
-  }, [root, place, entries, query.recursive, onUnauthorized])
+  }, [root, place, entries, listedVersion, query.recursive, onUnauthorized])
 
   const current = query.recursive && state.root === root ? state : empty
   const rows = useMemo(() => {

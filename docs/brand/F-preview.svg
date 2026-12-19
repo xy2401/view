@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" role="img">
+  <title>View · 影像预览</title>
+  <defs>
+    <linearGradient id="back" x1=".3" x2=".24" y2=".5">
+      <stop stop-color="#14baff"/><stop offset=".58" stop-color="#0079ff"/><stop offset="1" stop-color="#0c2ebf"/>
+    </linearGradient>
+    <linearGradient id="paper" x1=".48" x2=".5" y2="1">
+      <stop stop-color="#c7ffff"/><stop offset=".28" stop-color="#5deafe"/><stop offset="1" stop-color="#2a82ff"/>
+    </linearGradient>
+    <linearGradient id="blue" x1=".3" x2=".65" y2="1">
+      <stop stop-color="#00adff"/><stop offset=".46" stop-color="#0468fc"/>
+      <stop offset=".84" stop-color="#153dee"/><stop offset="1" stop-color="#1520b9"/>
+    </linearGradient>
+    <linearGradient id="sun" x1=".3" x2=".65" y2="1">
+      <stop stop-color="#ffef63"/><stop offset="1" stop-color="#ffba0d"/>
+    </linearGradient>
+    <linearGradient id="peaks" x1=".6" x2=".3" y2="1">
+      <stop stop-color="#93ffeb"/><stop offset="1" stop-color="#02d2ce"/>
+    </linearGradient>
+    <linearGradient id="play" x1=".36" x2=".68" y2="1">
+      <stop stop-color="#ff8d42"/><stop offset=".47" stop-color="#ff5729"/><stop offset="1" stop-color="#f42416"/>
+    </linearGradient>
+    <clipPath id="flap"><path d="M15 36h94c8 0 12.8 5 12 13l-5.2 48c-.9 9-6 14-15 14H23c-9 0-14-5-15-14L3 49c-.8-8 4-13 12-13Z"/></clipPath>
+  </defs>
+  <path fill="url(#back)" d="M8 80V22a12 12 0 0 1 12-12h19c10 0 11 12 21 12h44a12 12 0 0 1 12 12v46Z"/>
+  <rect x="14" y="28.5" width="96" height="32" rx="7" fill="url(#paper)"/>
+  <g clip-path="url(#flap)">
+    <path fill="url(#blue)" d="M0 36h124v77H0z"/>
+    <path fill="#bbf6ff" opacity=".4" d="M0 36h124v1.5H0z"/>
+    <circle cx="65.5" cy="55" r="10.8" fill="url(#sun)"/>
+    <path fill="url(#peaks)" d="m36 95 18.7-20q5.5-6.8 11 0L82 95Z"/>
+    <path fill="#fff" d="M18.5 91 35 64c3.1-5.3 7.2-5.3 10.4 0L64 95H21.25q-5.25 0-2.75-4Z"/>
+    <circle cx="98" cy="96" r="31" fill="#101789" opacity=".43"/>
+  </g>
+  <circle cx="98" cy="93" r="27.5" fill="url(#play)"/>
+  <circle cx="98" cy="93" r="26.8" stroke="#fff" stroke-width="1.4" stroke-opacity=".23" fill="none"/>
+  <path fill="#fff" d="M89.5 80.4c0-2.8 2.4-4.3 5-2.7l20 12.5c2.4 1.4 2.4 4.2 0 5.6l-20 12.5c-2.6 1.6-5 .1-5-2.7Z"/>
+</svg>

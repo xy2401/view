@@ -1,8 +1,9 @@
 import type { Entry } from './types'
+import { rawExtensions, heifExtensions } from '../../../desktop/src/sharing/document-types.mjs'
 
 const extensions = {
   image: ['avif', 'bmp', 'gif', 'ico', 'jpeg', 'jpg', 'png', 'webp'],
-  video: ['m4v', 'mkv', 'mov', 'mp4', 'ogv', 'webm'],
+  video: ['avi', 'flv', 'mpeg', 'mpg', 'wmv', 'm3u8', 'm4v', 'mkv', 'mov', 'mp4', 'ogv', 'webm'],
   audio: ['aac', 'flac', 'm4a', 'mp3', 'oga', 'ogg', 'opus', 'wav', 'weba'],
   pdf: ['pdf'],
   text: [
@@ -48,8 +49,14 @@ for (const [kind, names] of Object.entries(extensions))
   for (const name of names) byExtension.set(name, kind as MediaKind)
 
 const suffix = (name: string) => name.slice(name.lastIndexOf('.') + 1).toLowerCase()
-export function mediaKind(name: string): MediaKind {
+export function mediaKind(file: string | Pick<Entry, 'name' | 'transportStream'>): MediaKind {
+  if (typeof file !== 'string' && file.transportStream) return 'video'
+  const name = typeof file === 'string' ? file : file.name
   return byExtension.get(suffix(name)) ?? 'other'
+}
+
+export function isMediaKind(kind: keyof typeof types) {
+  return kind === 'image' || kind === 'video' || kind === 'audio'
 }
 
 // Only remember files the user has actually previewed in this directory.
@@ -75,8 +82,8 @@ export const formats = {
   slides: { label: 'PowerPoint', extensions: ['pptx'], group: 'document', mb: 50 },
   sheet: { label: 'Excel', extensions: ['xls', 'xlsx', 'xlsb', 'ods'], group: 'document', mb: 50 },
   psd: { label: 'Photoshop', extensions: ['psd', 'psb'], group: 'image', mb: 128 },
-  archive: { label: '压缩包', extensions: ['zip', 'rar', '7z'], group: 'archive', mb: 256 },
-  comic: { label: '漫画', extensions: ['cbz', 'cbr'], group: 'archive', mb: 256 },
+  archive: { label: '压缩包', extensions: ['zip', 'rar', '7z'], group: 'archive' },
+  comic: { label: '漫画', extensions: ['cbz', 'cbr'], group: 'archive' },
 } as const
 export type Format = keyof typeof formats
 const bySuffix = new Map<string, Format>()
@@ -125,7 +132,7 @@ export function entryKind(item: Entry, observed: ObservedKinds) {
   if (item.bookRoot) return formats.epub.group
   if (item.directory) return 'folder'
   const kind =
-    observed.get(item) ?? (/\.(?:tiff?|heic|heif)$/i.test(item.name) ? 'image' : mediaKind(item.name))
+    observed.get(item) ?? (cameraSuffixes.has(suffix(item.name)) ? 'image' : mediaKind(item))
   const format = kind === 'other' ? formatOf(item.name) : undefined
   return format ? formats[format].group : kind
 }
@@ -143,16 +150,14 @@ export function matchQuery(query: FileQuery, observed: ObservedKinds) {
 
 const byName = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 // Keep image formats together even when a video suffix sorts between e.g. JPG and PNG.
+const cameraSuffixes = new Set(['tif', 'tiff', ...rawExtensions, ...heifExtensions])
 const imageSuffixes = new Set([
   ...extensions.image,
   ...formats.psd.extensions,
-  'tif',
-  'tiff',
-  'heic',
-  'heif',
+  ...cameraSuffixes,
 ])
-function suffixGroup(ext: string) {
-  return imageSuffixes.has(ext) ? 0 : byExtension.get(ext) === 'video' ? 1 : 2
+function suffixGroup(ext: string, entry: Entry) {
+  return imageSuffixes.has(ext) ? 0 : entry.transportStream || byExtension.get(ext) === 'video' ? 1 : 2
 }
 
 export function compareEntries({ sort, descending }: FileOrder) {
@@ -171,8 +176,8 @@ export function compareEntries({ sort, descending }: FileOrder) {
     } else if (sort === 'type' && !a.directory) {
       const left = a.name.includes('.') ? suffix(a.name) : ''
       const right = b.name.includes('.') ? suffix(b.name) : ''
-      if (left !== right)
-        order = suffixGroup(left) - suffixGroup(right) || byName.compare(left, right)
+      if (!(a.archiveMember && b.archiveMember && imageSuffixes.has(left) && imageSuffixes.has(right)))
+        order = suffixGroup(left, a) - suffixGroup(right, b) || (left === right ? 0 : byName.compare(left, right))
     }
     return (order || byName.compare(a.name, b.name)) * direction
   }

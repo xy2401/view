@@ -19,6 +19,7 @@ import type { ChangeBar, FullscreenBar, ViewerPreferences } from '../settings/pr
 import { FullscreenControls } from './FullscreenButton'
 import { PreviewError } from './PreviewError'
 import { localPdfSource } from './localPdfRange'
+import type { ReportDetails } from '../sources/fileDetails'
 import { readProgress, saveProgress } from './progress'
 
 GlobalWorkerOptions.workerSrc = workerUrl
@@ -27,6 +28,7 @@ const gutter = 4
 
 type Props = {
   url: string
+  onDetails?: ReportDetails
   progressKey: string
   fullscreen?: { preferences: Pick<ViewerPreferences, FullscreenBar>; onBarChange: ChangeBar }
 }
@@ -94,7 +96,7 @@ function PageNumber({
   )
 }
 
-export default function Pdf({ url, progressKey, fullscreen }: Props) {
+export default function Pdf({ url, progressKey, fullscreen, onDetails }: Props) {
   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null)
   const [page, setPage] = useState(1)
   const [error, setError] = useState('')
@@ -170,13 +172,25 @@ export default function Pdf({ url, progressKey, fullscreen }: Props) {
       setAspect(raw.width / raw.height)
       setPage(initial)
       setDoc(result)
+      if (onDetails) {
+        const basic = { 页数: result.numPages }
+        onDetails(basic)
+        void result.getMetadata().then(({ info }) => {
+          if (controller.signal.aborted) return
+          const fields = info as Record<string, string>
+          onDetails({
+            ...basic, 'PDF 版本': fields.PDFFormatVersion, 标题: fields.Title,
+            作者: fields.Author, 主题: fields.Subject, 生成程序: fields.Creator, PDF生成器: fields.Producer,
+          })
+        }).catch(() => {})
+      }
     }
     void load().catch(fail)
     return () => {
       controller.abort()
       void task?.destroy()
     }
-  }, [url, progressKey])
+  }, [url, progressKey, onDetails])
 
   useEffect(() => {
     const viewer = container.current

@@ -7,14 +7,17 @@
   },
   "scripts": {
     "dev": "pnpm --filter @view/web dev",
+    "build:media": "python native/media/build.py",
     "build": "pnpm --filter @view/web build",
     "desktop": "pnpm build && pnpm --filter @view/desktop start",
     "package:desktop": "pnpm build && pnpm --filter @view/desktop package",
+    "fixtures": "node tests/setup-magika.mjs",
     "test": "pnpm --filter @view/web test && pnpm --filter @view/desktop test",
-    "test:packaged": "node tests/packaged-preview.mjs",
+    "test:packaged": "pnpm fixtures && node tests/packaged-preview.mjs",
+    "test:media": "node tests/native-media.mjs",
     "test:video": "pnpm build && pnpm --filter @view/desktop exec node scripts/run-video.mjs",
     "bench:list": "pnpm build && node tests/bench-list.mjs",
-    "test:browser": "pnpm build && node --test tests/browser/*.test.mjs"
+    "test:browser": "pnpm fixtures && pnpm build && node --test tests/browser/*.test.mjs"
   },
   "devDependencies": {
     "fflate": "0.8.4",

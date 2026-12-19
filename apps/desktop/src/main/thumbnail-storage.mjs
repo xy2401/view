@@ -75,7 +75,8 @@ function inspect(file) {
   try {
     db = new DatabaseSync(file.filename, { readOnly: true })
     if (!isAlbum(db)) return null
-    const { count } = db.prepare('SELECT COUNT(*) AS count FROM thumbnails').get()
+    // A cached "no artwork" result has a duration but no image to count.
+    const { count } = db.prepare('SELECT COUNT(*) AS count FROM thumbnails WHERE length(data) > 0').get()
     const { name } = db.prepare('SELECT name FROM album LIMIT 1').get()
     return { ...file, count, name, bytes: statSync(file.filename).size }
   } catch {

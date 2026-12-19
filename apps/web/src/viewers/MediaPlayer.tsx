@@ -11,11 +11,18 @@ import {
 import { createPortal } from 'react-dom'
 import { progressId, readProgress, saveProgress } from './progress'
 import { MediaFailure, useVideoGestures } from './MediaActions'
-import { clockTime } from '../browser/VideoBadge'
-import { Captions, CircleAlert, FilePlus2, Gauge, Music2 } from 'lucide-react'
+import type { PlaybackInfo } from '../sources/fileDetails'
+import type { AudioInfo } from '../sources/audio'
+import { Captions, CircleAlert, FilePlus2, Gauge } from 'lucide-react'
+import { AudioArtwork } from './AudioArtwork'
 import type { Entry } from '../sources'
+import { attachTransportStream } from '../sources/transportStream'
+import { attachPlaylist, isPlaylist } from '../sources/hls'
 import { readSubtitles, subtitleChoices, subtitleExtensions } from '../sources/subtitles'
 
+import { NativePlayer, nativeSource, type PlaybackControl } from './NativePlayer'
+import { EnginePicker, usePlaybackEngine } from './PlaybackEngine'
+import { defaultVideoOrder, type VideoOrder } from '../settings/videoEngines'
 import { captionsOff, playbackSettings, rememberPlayback } from './playback'
 
 const playbackRates = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
@@ -89,7 +96,11 @@ function CaptionMenu({
 
 export function MediaPlayer({
   controlsHost,
+  engineHost,
   entry,
+  videoOrder = defaultVideoOrder,
+  audioEngine = 'mpv',
+  transportStream = entry.transportStream,
   siblings,
   kind,
   autoSubtitles,
@@ -100,28 +111,46 @@ export function MediaPlayer({
   onEnded,
   autoplay,
   onMetadata,
+  onAudioInfo,
   seek = 5,
   quiet,
 }: {
   controlsHost: HTMLDivElement | null
+  engineHost?: HTMLDivElement | null
   entry: Entry
+  videoOrder?: VideoOrder
+  audioEngine?: 'mpv' | 'browser'
+  transportStream?: boolean
   siblings: Entry[]
   kind: 'video' | 'audio'
   autoSubtitles: boolean
   crossOrigin?: 'anonymous'
   suspended?: boolean
-  player?: RefObject<HTMLMediaElement | null>
+  player?: RefObject<PlaybackControl | null>
   feedMuted?: RefObject<boolean>
-  onEnded?: (element: HTMLMediaElement) => void
+  onEnded?: (element: PlaybackControl) => void
   autoplay?: boolean
   seek?: number
-  onMetadata?: (summary: string) => void
+  onMetadata?: (info: PlaybackInfo) => void
+  onAudioInfo?: (info: Omit<AudioInfo, 'image'>) => void
   quiet?: boolean
 }) {
-  const ownPlayer = useRef<HTMLMediaElement>(null)
-  const media = player ?? ownPlayer
+  const media = useRef<HTMLMediaElement>(null)
+  const localPlayer = useRef<PlaybackControl>(null)
+  const control = player ?? localPlayer
+  const local = nativeSource(entry)
+  const switchable = kind === 'video' && local
+  const playback = usePlaybackEngine(switchable ? videoOrder
+    : local && audioEngine === 'mpv' ? ['software', 'browser'] : ['browser'], control)
+  const { id: attempt, error: failed, engine, fail, resume } = playback
+  const native = engine !== 'browser'
+  const pickerHost = engineHost ?? controlsHost
+  useLayoutEffect(() => {
+    if (native) return
+    control.current = media.current
+    return () => { control.current = null }
+  }, [native, control, attempt])
   const picker = useRef<HTMLInputElement>(null)
-  const track = useRef<TextTrack | null>(null)
   const [manual, setManual] = useState<File | null>(null)
   const [choice, setChoice] = useState<string | null>(() => (captionsOff[kind] ? '' : null))
   function choose(value: string) {
@@ -130,8 +159,11 @@ export function MediaPlayer({
   }
   const [caption, setCaption] = useState('')
   const [error, setError] = useState('')
-  const [failed, setFailed] = useState<number | null>(null)
-  const { boosting, badge } = useVideoGestures(media, suspended)
+  const ts = kind === 'video' && transportStream
+  const hls = kind === 'video' && isPlaylist(entry)
+  const mov = kind === 'video' && !ts && /\.mov$/i.test(entry.name)
+  const [playlistReady, setPlaylistReady] = useState(false)
+  const { boosting, badge } = useVideoGestures(media, suspended || native || failed !== undefined)
   const [rate, setRate] = useState(playbackSettings.rate)
   const options = useMemo(() => subtitleChoices(entry.name, siblings), [entry.name, siblings])
   const selected = choice ?? (autoSubtitles && options[0]?.rank < 3 ? options[0].url : '')
@@ -139,16 +171,39 @@ export function MediaPlayer({
   const progress = progressId(entry, 'media')
   const captionLabel = kind === 'audio' ? '歌词' : '字幕'
   const selectId = useId()
+  const restored = useRef(-1)
+
+  useEffect(() => {
+    const element = media.current
+    if (!switchable || native || suspended || !(element instanceof HTMLVideoElement)) return
+    if (failed !== undefined) {
+      element.pause()
+      return
+    }
+    if (element.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && element.videoWidth) return
+    const timer = window.setTimeout(() => fail(3), 12000)
+    const loaded = () => {
+      window.clearTimeout(timer)
+      if (!element.videoWidth) fail(3)
+    }
+    element.addEventListener('loadeddata', loaded, { once: true })
+    return () => {
+      window.clearTimeout(timer)
+      element.removeEventListener('loadeddata', loaded)
+    }
+  }, [switchable, native, suspended, failed, attempt])
 
   // Only the foreground player owns progress when the feed covers a preview.
   useLayoutEffect(() => {
-    if (!progress || suspended) return
+    if (native || (!progress && (!resume || restored.current === attempt)) || suspended) return
     const element = media.current!
     let ready = false,
       last = 0
     function restore() {
       if (ready || !Number.isFinite(element.duration) || !element.duration) return
-      const saved = readProgress(progress)
+      if (switchable && element instanceof HTMLVideoElement && !element.videoWidth) return
+      const saved = restored.current !== attempt && resume ? resume.currentTime : readProgress(progress)
+      restored.current = attempt
       ready = true
       if (saved > 0 && saved < element.duration) element.currentTime = saved
       else if (element.paused && !saved) element.currentTime = 0
@@ -166,6 +221,7 @@ export function MediaPlayer({
     }
     if (element.readyState >= 1) restore()
     element.addEventListener('loadedmetadata', restore)
+    element.addEventListener('loadeddata', restore)
     element.addEventListener('timeupdate', tick)
     element.addEventListener('pause', save)
     element.addEventListener('seeked', save)
@@ -174,37 +230,49 @@ export function MediaPlayer({
     return () => {
       save()
       element.removeEventListener('loadedmetadata', restore)
+      element.removeEventListener('loadeddata', restore)
       element.removeEventListener('timeupdate', tick)
       element.removeEventListener('pause', save)
       element.removeEventListener('seeked', save)
       element.removeEventListener('ended', save)
       window.removeEventListener('pagehide', save)
     }
-  }, [media, progress, suspended])
+  }, [media, progress, suspended, attempt, native])
+
+  useLayoutEffect(() => {
+    if (native) return
+    if (hls) {
+      setPlaylistReady(false)
+      return attachPlaylist(media.current!, entry, () => setPlaylistReady(true), fail)
+    }
+    if (ts) return attachTransportStream(media.current!, entry.url, fail)
+  }, [media, ts, hls, native, entry.url, entry.playlistUrl, entry.playlistSession, attempt])
 
   // Returning from the media feed should respect a manual pause in the preview.
   const resumePlayback = useRef<boolean | null>(null)
   useLayoutEffect(() => {
+    if (native) return
     const element = media.current!
     return () => element.pause()
-  }, [media, kind])
+  }, [media, kind, native, attempt])
 
   useLayoutEffect(() => {
+    if (native || (hls && !playlistReady)) return
     const element = media.current!
     if (suspended) {
       resumePlayback.current ??= !element.paused && !element.ended
       element.pause()
       return
     }
-    element.volume = playbackSettings.volume
+    const transfer = resumePlayback.current === null ? resume : undefined
+    element.volume = transfer?.volume ?? playbackSettings.volume
     element.playbackRate = playbackSettings.rate
     setRate(element.playbackRate)
     if (captionsOff[kind]) setChoice('')
     else setChoice((old) => (old === '' ? null : old))
-    if (feedMuted) {
-      element.muted = feedMuted.current
-    }
-    const shouldPlay = resumePlayback.current ?? (feedMuted || autoplay)
+    if (transfer) element.muted = transfer.muted
+    else if (feedMuted) element.muted = feedMuted.current
+    const shouldPlay = resumePlayback.current ?? (transfer ? !transfer.paused : feedMuted || autoplay)
     resumePlayback.current = null
     if (!shouldPlay) {
       element.pause()
@@ -213,21 +281,25 @@ export function MediaPlayer({
     let active = true
     void element.play().catch((error) => {
       if (!active || error.name !== 'NotAllowedError' || element.muted) return
+      // Keep the play button usable when the browser blocks audible playback.
+      if (kind === 'audio' && !feedMuted) return
       element.muted = true
       void element.play().catch(() => {})
     })
     return () => {
       active = false
     }
-  }, [media, feedMuted, suspended, kind, autoplay])
+  }, [media, feedMuted, suspended, kind, autoplay, attempt, hls, playlistReady, native])
 
   useEffect(() => {
+    if (native) return
     setCaption('')
     setError('')
     if (!source) return
     const controller = new AbortController()
     const element = media.current!
-    const subtitles = (track.current ??= element.addTextTrack('subtitles', '外挂字幕'))
+    const subtitles = Array.from(element.textTracks).find((track) => track.label === '外挂字幕')
+      ?? element.addTextTrack('subtitles', '外挂字幕')
     subtitles.mode = kind === 'video' ? 'showing' : 'hidden'
     const update = () => {
       // Chromium can leave activeCues empty until the first play or seek.
@@ -298,23 +370,34 @@ export function MediaPlayer({
       for (const cue of Array.from(subtitles.cues ?? [])) subtitles.removeCue(cue)
       subtitles.mode = 'disabled'
     }
-  }, [source, kind, media])
+  }, [source, kind, media, native, attempt])
 
+  // Chromium keeps key events inside its native play button after a click.
+  // Return focus to the player without stealing it from the list or toolbar.
+  function focusPlayer(event: React.SyntheticEvent<HTMLMediaElement>) {
+    const element = event.currentTarget
+    if (!suspended && !element.seeking && document.activeElement === element &&
+      element.matches(':hover:not(:focus)')) {
+      element.focus({ preventScroll: true })
+    }
+  }
   const common = {
     controls: !quiet,
     crossOrigin,
-    src: entry.url,
+    src: ts || hls ? undefined : entry.url,
+    onPlay: focusPlayer,
+    onPause: focusPlayer,
     onEnded: () => {
       if (!suspended && media.current) onEnded?.(media.current)
     },
-    onError: () => setFailed(media.current?.error?.code ?? 0),
+    onError: (event: React.SyntheticEvent<HTMLMediaElement>) => {
+      if (event.currentTarget === media.current) fail(event.currentTarget.error?.code ?? 0)
+    },
     onLoadedMetadata: () => {
       const element = media.current!
-      const size =
-        element instanceof HTMLVideoElement && element.videoWidth
-          ? element.videoWidth + ' × ' + element.videoHeight
-          : ''
-      onMetadata?.([size, clockTime(element.duration)].filter(Boolean).join(' · '))
+      const video = element instanceof HTMLVideoElement ? element : undefined
+      if ((mov || switchable) && video && !video.videoWidth && !ts) return fail(9)
+      onMetadata?.({ duration: element.duration, width: video?.videoWidth, height: video?.videoHeight })
     },
     onKeyDown: (event: React.KeyboardEvent<HTMLMediaElement>) => {
       if (
@@ -398,7 +481,7 @@ export function MediaPlayer({
                 value={rate}
                 onChange={(e) => {
                   const nextRate = Number(e.target.value)
-                  media.current!.playbackRate = nextRate
+                  if (media.current) media.current.playbackRate = nextRate
                   setRate(nextRate)
                   rememberPlayback({ rate: nextRate })
                 }}
@@ -414,33 +497,37 @@ export function MediaPlayer({
           </>,
           controlsHost,
         )}
+      {switchable && pickerHost && !quiet && !suspended &&
+        createPortal(<EnginePicker state={playback} order={videoOrder} />, pickerHost)}
       {badge && <span className="speed-hint">{badge} · 松开恢复</span>}
-      {failed !== null && (
+      {playback.message && !badge && !quiet && failed === undefined &&
+        <span className="speed-hint" role="status">{playback.message}</span>}
+      {failed !== undefined && (
         <MediaFailure
           entry={entry}
           code={failed}
-          retry={() => {
-            setFailed(null)
-            if (media.current) {
-              media.current.src = entry.url
-              media.current.load()
-            }
-            if (feedMuted || autoplay) void media.current?.play().catch(() => {})
-          }}
+          retry={() => playback.choose('auto')}
         />
       )}
-      {kind === 'video' ? (
+      {native ? (
+        failed === undefined && <NativePlayer key={attempt} hardware={engine === 'hardware'}
+          {...{ entry, kind, siblings, source, onAudioInfo, onMetadata,
+            onEnded, feedMuted, autoplay, suspended, rate, quiet, seek, resume }}
+          player={control} onDecoder={playback.reportDecoder}
+          onCaptionError={setError} onFailure={() => fail(3)}
+        />
+      ) : kind === 'video' ? (
         <video
+          key={attempt}
           {...common}
-          hidden={failed !== null}
+          hidden={failed !== undefined}
           playsInline
           ref={media as RefObject<HTMLVideoElement | null>}
         />
       ) : (
-        <div className="audio-stage" hidden={failed !== null}>
-          <Music2 size={52} />
-          <p className="audio-lyrics">{caption}</p>
-          <audio {...common} ref={media as RefObject<HTMLAudioElement | null>} />
+        <div className="audio-stage" hidden={failed !== undefined}>
+          <AudioArtwork key={entry.url} entry={entry} siblings={siblings} caption={caption} lyrics={!!source} onInfo={onAudioInfo} />
+          <audio key={attempt} {...common} ref={media as RefObject<HTMLAudioElement | null>} />
         </div>
       )}
     </div>

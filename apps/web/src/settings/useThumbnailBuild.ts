@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ThumbnailBuild, ThumbnailBuildOptions } from '../sources/types'
+import { browsingDefaults } from './browsing'
 
 // The desktop process owns the job. Closing Settings or switching folders
 // does not end it. Only poll while a build is active.
-export function useThumbnailBuild() {
+export function useThumbnailBuild(coverRules: string) {
   const bridge = window.viewDesktop
   const [progress, setProgress] = useState<ThumbnailBuild | null>(null)
   const [busy, setBusy] = useState(false)
@@ -59,7 +60,10 @@ export function useThumbnailBuild() {
     error,
     recursive,
     setRecursive,
-    start: (source: { id?: string; url?: string }) => void change({ ...source, recursive }),
+    start: (source: { id?: string; url?: string }) => void change({
+      ...source, recursive,
+      ...(coverRules === browsingDefaults.coverRules ? {} : { coverRules }),
+    }),
     stop: () => void change(),
   }
 }

@@ -2,10 +2,10 @@ import { boundedFile, MiB } from '../sources/boundedFile'
 import type { Entry } from '../sources'
 import { openZip, type Package } from './packages'
 
-const children = (node: Document | Element, name: string) => [
+export const children = (node: Document | Element, name: string) => [
   ...node.getElementsByTagNameNS('*', name),
 ]
-function xml(source: string) {
+export function xml(source: string) {
   if (/<!ENTITY\b/i.test(source)) throw new Error('不支持自定义 XML 实体。')
   const doc = new DOMParser().parseFromString(
     source.replaceAll('&nbsp;', '\u00a0'),
@@ -16,7 +16,7 @@ function xml(source: string) {
 }
 
 // Bind links to a book-local origin even for unpacked OPF packages.
-function resolve(path: string, ref: string) {
+export function resolve(path: string, ref: string) {
   if (/^(?:[a-z][a-z0-9+.-]*:|[\\/])/i.test(ref) || ref.includes('\\')) return ''
   try {
     const url = new URL(ref, new URL(path, 'https://book.invalid/'))
@@ -35,6 +35,9 @@ function resolve(path: string, ref: string) {
 export type Chapter = { path: string; title: string }
 export type Book = {
   title: string
+  author?: string
+  language?: string
+  publisher?: string
   chapters: Chapter[]
   files: string[]
   chapter: (
@@ -220,7 +223,12 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
       }
     }
     signal.throwIfAborted()
-    return { title, chapters, chapter, files: [...allowed], close }
+    return {
+      title, chapters, chapter, files: [...allowed], close,
+      author: children(opf, 'creator').map((item) => item.textContent?.trim()).filter(Boolean).slice(0, 5).join('、'),
+      language: children(opf, 'language')[0]?.textContent?.trim(),
+      publisher: children(opf, 'publisher')[0]?.textContent?.trim(),
+    }
   } catch (err) {
     close()
     throw err

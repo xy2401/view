@@ -1,12 +1,17 @@
 import { lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUp, ChevronLeft, ChevronRight, File, Folder, FolderOpen } from 'lucide-react'
 import type { Entry } from '../sources'
-import { classifyPrefix } from '../sources/detect'
+import { readRange } from '../sources/boundedFile'
+import type { ArchiveSource } from '../sources/archive'
+import { classifyPrefix, isTransportStream } from '../sources/detect'
+import { compareEntries, initialQuery } from '../sources/fileQuery'
+import { MediaPlayer } from './MediaPlayer'
 import { mediaKind, readableSize } from '../browser/Files'
-import { openZip, type Member, type Package } from './packages'
+import { archiveInfo, type Member, type Package } from './packages'
+import { openIndexedArchive, openRangeZip } from './archivePreview'
 import { RegisteredView, detectFormat, type ViewerProps } from './registry'
 import { DownloadButton } from './DownloadButton'
-import { ImagePreview } from './ImagePreview'
+import { ImagePreview, ImageToolbar, type ImageToolState } from './ImagePreview'
 import { TextPreview } from './Preview'
 import { PreviewError, RecoveryActions } from './PreviewError'
 import { progressId, readProgress, saveProgress } from './progress'
@@ -18,6 +23,7 @@ function MemberView({ item }: { item: Member }) {
   const [data, setData] = useState<{ entry: Entry; bytes: Uint8Array }>()
   const [error, setError] = useState('')
   const [checked, setChecked] = useState(false)
+  const [tools, setTools] = useState<ImageToolState>({ percent: 100, mode: 'fit' })
   const commands = useRef(null)
   useEffect(() => {
     const controller = new AbortController()
@@ -29,7 +35,7 @@ function MemberView({ item }: { item: Member }) {
         if (controller.signal.aborted) return
         url = URL.createObjectURL(blob)
         setData({
-          entry: { name: item.path.split('/').at(-1)!, url, directory: false, size: blob.size },
+          entry: { name: item.path.split('/').at(-1)!, url, directory: false, archiveMember: true, size: blob.size },
           bytes,
         })
       })
@@ -58,22 +64,32 @@ function MemberView({ item }: { item: Member }) {
         <DownloadButton entry={entry} />
       </div>
       {kind === 'image' ? (
-        <ImagePreview
-          entry={entry}
-          fullscreen={false}
-          coverAction={null}
-          onCheckerboard={setChecked}
-          checked={checked}
-          previous={null}
-          commands={commands}
-          ready={() => {}}
-          playing={false}
-          onError={() => setError('无法解码图片')}
-        />
+        <>
+          <ImageToolbar
+            state={tools}
+            coverAction={null}
+            onCheckerboard={setChecked}
+            checked={checked}
+            commands={commands}
+            playing={false}
+          />
+          <ImagePreview
+            entry={entry}
+            fullscreen={false}
+            onToolsChange={setTools}
+            checked={checked}
+            previous={null}
+            commands={commands}
+            ready={() => {}}
+            onError={() => setError('无法解码图片')}
+          />
+        </>
       ) : kind === 'text' ? (
         <TextPreview entry={entry} markdown={/\.(?:md|markdown)$/i.test(entry.name)} />
       ) : kind === 'pdf' ? (
         <Pdf url={entry.url} progressKey="" />
+      ) : kind === 'video' && isTransportStream(bytes) ? (
+        <MediaPlayer controlsHost={null} entry={entry} siblings={[]} kind="video" transportStream autoSubtitles={false} />
       ) : kind === 'video' ? (
         <video controls src={entry.url} playsInline />
       ) : kind === 'audio' ? (
@@ -81,7 +97,7 @@ function MemberView({ item }: { item: Member }) {
       ) : format && format !== 'archive' && format !== 'comic' ? (
         <RegisteredView entry={entry} format={format} />
       ) : (
-        <p className="stage-message">可下载此条目后查看。</p>
+        <p className="stage-message">可提取文件后查看。</p>
       )}
     </>
   )
@@ -108,13 +124,38 @@ function directory(items: Member[], prefix: string, query: string) {
   )
 }
 
-export default function ArchiveView({ file, entry, format }: ViewerProps) {
-  const [items, setItems] = useState<Member[]>()
+function MemberIcon({ item }: { item: Member }) {
+  const [failed, setFailed] = useState(false)
+  if (item.directory) return <Folder />
+  if (!item.thumbnailUrl || failed) return <File />
+  return (
+    <img src={item.thumbnailUrl} loading="lazy" decoding="async" alt="" onError={() => setFailed(true)} />
+  )
+}
+
+type ArchiveProps = Omit<ViewerProps, 'file'> & { archiveSource?: ArchiveSource }
+
+async function openArchive({ entry, archiveSource }: ArchiveProps, signal: AbortSignal) {
+  if (archiveSource === 'index') return openIndexedArchive(entry, signal)
+  // A file detected from its signature may have no archive extension.
+  if (!archiveSource) {
+    const { bytes } = await readRange(entry, 0, 2, signal)
+    archiveSource = bytes[0] === 0x50 && bytes[1] === 0x4b ? 'zip' : 'stream'
+  }
+  if (archiveSource === 'zip') return openRangeZip(entry, signal)
+  return (await import('./streamArchive')).openStreamArchive(entry, signal)
+}
+
+export default function ArchiveView(props: ArchiveProps) {
+  const { entry, format, archiveSource, onArchiveInfo, resumeArchive, onPlayMember } = props
+  const [pack, setPack] = useState<Package | undefined>(resumeArchive?.pack)
+  const items = pack?.items
   const [error, setError] = useState('')
-  const [prefix, setPrefix] = useState('')
-  const [query, setQuery] = useState('')
-  const [limit, setLimit] = useState(100)
-  const [active, setActive] = useState<Member>()
+  const [prefix, setPrefix] = useState(resumeArchive?.prefix ?? '')
+  const [query, setQuery] = useState(resumeArchive?.query ?? '')
+  const [limit, setLimit] = useState(resumeArchive?.limit ?? 100)
+  // Undefined opens the saved comic page. Null explicitly shows the directory.
+  const [selection, setSelection] = useState<Member | null | undefined>(resumeArchive ? null : undefined)
   const root = useRef<HTMLDivElement>(null)
   const id = progressId(entry, 'comic')
   const pages = useMemo(
@@ -133,31 +174,51 @@ export default function ArchiveView({ file, entry, format }: ViewerProps) {
   useEffect(() => {
     const controller = new AbortController()
     const { signal } = controller
-    let pack: Package | undefined
+    let opened: Package | undefined
     async function open() {
-      const signature = await file.slice(0, 2).text()
-      const reader = signature === 'PK' ? openZip : (await import('./nativeArchive')).openNative
-      const next = await reader(file, signal)
+      const next = resumeArchive?.pack ?? await openArchive(props, signal)
       if (signal.aborted) return next.close()
-      pack = next
-      setItems(next.items)
+      opened = next
+      onArchiveInfo?.(archiveInfo(next))
+      setPack(next)
     }
     void open().catch((err) => {
       if (!signal.aborted) setError(err.message || '压缩包无效')
     })
     return () => {
       controller.abort()
-      pack?.close()
+      opened?.close()
     }
-  }, [file])
-  useEffect(() => {
-    if (format === 'comic' && pages.length) setActive(pages[readProgress(id)] ?? pages[0])
-  }, [format, pages, id])
-  const list = useMemo(() => directory(items ?? [], prefix, query), [items, prefix, query])
+  }, [entry.url, archiveSource, onArchiveInfo, resumeArchive])
+  // Resolve the initial page before mounting any list thumbnails.
+  const active = useMemo(() => {
+    if (selection !== undefined || format !== 'comic' || !pages.length) return selection
+    return pages[readProgress(id)] ?? pages[0]
+  }, [selection, format, pages, id])
+  const list = useMemo(
+    () => (active ? [] : directory(items ?? [], prefix, query)),
+    [active, items, prefix, query],
+  )
   const index = active ? pages.indexOf(active) : -1
   function show(item?: Member) {
-    setActive(item)
-    if (item && format === 'comic' && pages.includes(item)) saveProgress(id, pages.indexOf(item))
+    const selected = item?.entry
+    if (selected?.archiveStored && pack && onPlayMember) {
+      const kind = mediaKind(selected)
+      if (kind === 'video' || kind === 'audio' || /\.ts$/i.test(selected.name)) {
+        // Use the selected member's actual folder, even from nested search results.
+        const parent = new URL('.', selected.url).href
+        const siblings = pack.items.flatMap(({ entry }) =>
+          entry && new URL('.', entry.url).href === parent ? [entry] : [],
+        ).sort(compareEntries(initialQuery))
+        onPlayMember(selected, siblings, { pack, prefix, query, limit })
+        return
+      }
+    }
+    setSelection(item ?? null)
+    if (item && format === 'comic') {
+      const page = pages.indexOf(item)
+      if (page >= 0) saveProgress(id, page)
+    }
     root.current?.focus({ preventScroll: true })
   }
   function go(path: string) {
@@ -246,7 +307,7 @@ export default function ArchiveView({ file, entry, format }: ViewerProps) {
                 key={item.path}
                 onClick={() => (item.directory ? go(item.path + '/') : show(item))}
               >
-                {item.directory ? <Folder /> : <File />}
+                <MemberIcon item={item} />
                 <span>{query ? item.path : item.path.slice(prefix.length)}</span>
                 <small>
                   {item.directory ? '' : item.encrypted ? '加密' : readableSize(item.size)}

@@ -1,5 +1,6 @@
-import { useEffect, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useState, type CSSProperties, type ReactNode } from 'react'
 import { defaultSizes, savedSizes } from './ThumbnailZoom'
+import { appIcons, type AppIcon } from '../settings/appIcons'
 import { readViewerPreferences, viewerDefaults } from '../settings/preferences'
 
 const storageKey = 'view.explorer.v1'
@@ -11,6 +12,7 @@ export const defaults = {
   preview: true,
   layout: 'list' as FileLayout,
   theme: 'system' as 'light' | 'dark' | 'system',
+  appIcon: 'A' as AppIcon,
   restore: typeof window !== 'undefined' && !!window.viewDesktop,
   sizes: defaultSizes,
   viewer: viewerDefaults,
@@ -35,6 +37,7 @@ function preferences(): Preferences {
       preview: p.preview !== false,
       layout,
       theme: p.theme === 'light' || p.theme === 'dark' ? p.theme : defaults.theme,
+      appIcon: p.appIcon === 'D' ? 'D' : defaults.appIcon,
       restore: typeof p.restore === 'boolean' ? p.restore : defaults.restore,
       sizes: savedSizes(p.sizes),
       viewer: readViewerPreferences(p.viewer),
@@ -46,6 +49,11 @@ function preferences(): Preferences {
 
 export function usePanes() {
   const [prefs, set] = useState(preferences)
+  useLayoutEffect(() => {
+    const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]')
+    if (favicon) favicon.href = appIcons[prefs.appIcon].src
+    void window.viewDesktop?.setAppIcon?.(prefs.appIcon).catch(() => {})
+  }, [prefs.appIcon])
   useEffect(() => {
     const system = matchMedia('(prefers-color-scheme: dark)')
     function apply() {

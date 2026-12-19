@@ -1,30 +1,23 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { copyFile, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { startSharing } from '../../apps/desktop/src/sharing/server.mjs'
+import { fixturePath, testDirectory } from '../paths.mjs'
 
 const button = (parent, name) => parent.getByRole('button', { name, exact: true })
 
 async function open(t, prepare) {
-  const folder = await mkdtemp(join(tmpdir(), 'view-media-'))
-  t.after(() => rm(folder, { recursive: true, force: true }))
+  const folder = await testDirectory('media', t)
   await mkdir(join(folder, 'album'))
   await prepare?.(folder)
   for (const name of ['first.png', 'second.png']) {
-    await copyFile(
-      new URL('./fixtures/magika/magika_test.png', import.meta.url),
-      join(folder, name),
-    )
+    await copyFile(fixturePath('sample.png'), join(folder, name))
   }
-  await copyFile(
-    new URL('./fixtures/seek.webm', import.meta.url),
-    join(folder, 'album', 'clip.webm'),
-  )
+  await copyFile(fixturePath('video.webm'), join(folder, 'album', 'clip.webm'))
   const srt = '1\n00:00:00,000 --> 00:00:03,000\n'
   await writeFile(join(folder, 'clip.srt'), srt + 'Wrong folder')
   await writeFile(join(folder, 'album', 'clip.zh.srt'), srt + '中文字幕')
@@ -58,35 +51,83 @@ async function open(t, prepare) {
   return page
 }
 
-test('image favorites use the preview and context menu without covering file thumbnails', async (t) => {
-  const page = await open(t)
-  const image = page.locator('[data-entry-url$="/first.png"]')
-  const stars = image.locator('..').locator('.star-button')
-  const preview = page.getByRole('region', { name: '预览 first.png' })
-  const menu = page.getByRole('menu', { name: 'first.png' })
-  await image.click()
-  await button(preview, '收藏文件').waitFor()
+function silentWav() {
+  // Two seconds of silent 8-bit mono PCM at 8 kHz.
+  const wav = Buffer.alloc(16044, 128)
+  wav.write('RIFF', 0)
+  wav.writeUInt32LE(wav.length - 8, 4)
+  wav.write('WAVEfmt ', 8)
+  wav.writeUInt32LE(16, 16)
+  wav.writeUInt16LE(1, 20)
+  wav.writeUInt16LE(1, 22)
+  wav.writeUInt32LE(8000, 24)
+  wav.writeUInt32LE(8000, 28)
+  wav.writeUInt16LE(1, 32)
+  wav.writeUInt16LE(8, 34)
+  wav.write('data', 36)
+  wav.writeUInt32LE(wav.length - 44, 40)
+  return wav
+}
+
+test('file favorites use the context menu and preview without stars in any file layout', async (t) => {
+  const page = await open(t, async (folder) => {
+    await copyFile(fixturePath('video.webm'), join(folder, 'video.webm'))
+    await writeFile(join(folder, 'song.wav'), silentWav())
+    await writeFile(join(folder, 'notes.txt'), 'Notes')
+  })
+  const stars = page.locator('.file-bands .star-button')
   for (const layout of ['列表视图', '网格视图', '瀑布流视图']) {
     await button(page, layout).click()
-    await image.hover()
-    assert.equal(await stars.count(), 0)
-    await image.click({ button: 'right' })
-    await menu.getByRole('menuitem', { name: '收藏', exact: true }).click()
-    await button(preview, '取消收藏').waitFor()
-    assert.equal(await stars.count(), 0)
-    await button(preview, '取消收藏').click()
-    await button(preview, '收藏文件').waitFor()
+    for (const name of ['first.png', 'video.webm', 'song.wav', 'notes.txt']) {
+      const file = page.locator('[data-entry-url$="/' + name + '"]')
+      const preview = page.getByRole('region', { name: '预览 ' + name })
+      const menu = page.getByRole('menu', { name, exact: true })
+      await file.click()
+      await button(preview, '收藏文件').waitFor()
+      await file.hover()
+      assert.equal(await stars.count(), 0, layout + ' ' + name)
+      await file.click({ button: 'right' })
+      await menu.getByRole('menuitem', { name: '收藏', exact: true }).click()
+      await button(preview, '取消收藏').waitFor()
+      assert.equal(await stars.count(), 0, layout + ' ' + name)
+      await file.click({ button: 'right' })
+      await menu.getByRole('menuitem', { name: '取消收藏', exact: true }).click()
+      await button(preview, '收藏文件').waitFor()
+    }
   }
-  await button(preview, '收藏文件').click()
-  await image.click({ button: 'right' })
-  await menu.getByRole('menuitem', { name: '取消收藏', exact: true }).click()
-  await button(preview, '收藏文件').waitFor()
+})
+
+test('MPEG-TS plays and seeks while TypeScript with the same suffix stays in the code viewer', async (t) => {
+  const page = await open(t, async (folder) => {
+    await copyFile(fixturePath('media/sub/片段 1.ts'), join(folder, 'video.ts'))
+    await writeFile(join(folder, 'code.ts'), 'const x: number = 1'.padEnd(188 * 3))
+  })
+  const clip = page.locator('[data-entry-url$="/video.ts"]')
+  const code = page.locator('[data-entry-url$="/code.ts"]')
+  const filter = page.getByLabel('筛选文件类型')
+  await filter.selectOption('video')
+  await clip.waitFor()
+  assert.equal(await code.count(), 0)
+  await filter.selectOption('all')
+  await code.click()
+  await page.locator('.source-code .hljs-keyword').first().waitFor()
+  if (!await page.evaluate(() => MediaSource.isTypeSupported('video/mp2t; codecs="avc1.42E01E, mp4a.40.2"'))) return
+  await clip.click()
+  const video = page.locator('.inspector video')
+  await page.waitForFunction(() => document.querySelector('.inspector video')?.currentTime > 0)
+  const node = await video.elementHandle()
+  assert.deepEqual(await video.evaluate((v) => [v.videoWidth, v.videoHeight, Math.round(v.duration)]), [160, 90, 4])
+  await video.evaluate((v) => { v.currentTime = 2 })
+  await page.waitForFunction((v) => !v.seeking && v.currentTime > 2.1, node)
+  await code.click()
+  await page.locator('.source-code .hljs-keyword').first().waitFor()
+  assert(await node.evaluate((v) => v.paused && !v.hasAttribute('src')))
 })
 
 test('expanded and fullscreen wheel navigation autoplays each video and stops the previous one', async (t) => {
   const page = await open(t, async (folder) => {
     for (const name of ['middle.webm', 'next.webm'])
-      await copyFile(new URL('./fixtures/seek.webm', import.meta.url), join(folder, name))
+      await copyFile(fixturePath('video.webm'), join(folder, name))
   })
   const sort = page.getByLabel('排序依据')
   const file = (name) => page.locator('[data-entry-url$="/' + name + '"]')
@@ -135,27 +176,164 @@ test('expanded and fullscreen wheel navigation autoplays each video and stops th
   })
 })
 
+test('media navigation follows the displayed order across images, audio and video in every preview size', async (t) => {
+  const page = await open(t, async (folder) => {
+    await writeFile(join(folder, 'left.wav'), silentWav())
+    await writeFile(join(folder, 'left.txt'), 'not media')
+    await copyFile(fixturePath('video.webm'), join(folder, 'middle.webm'))
+    await writeFile(join(folder, 'next.wav'), silentWav())
+  })
+  const preview = page.locator('.preview-content')
+  const show = async (name, selector) => {
+    const item = preview.locator(selector)
+    await item.waitFor()
+    assert.equal(await preview.getAttribute('aria-label'), '预览 ' + name)
+    return item
+  }
+  const roll = async (target, delta) => {
+    await target.hover()
+    await page.mouse.wheel(0, delta)
+  }
+  await page.getByLabel('排序依据').selectOption('name')
+  await page.locator('[data-entry-url$="/first.png"]').click()
+  await roll(await show('first.png', '.image-frame img'), 120)
+  await show('left.wav', '.album-sleeve')
+  assert.equal(await preview.locator('.steps span').innerText(), '2 / 5')
+  await page.keyboard.press('ArrowRight')
+  const video = await show('middle.webm', 'video')
+  await video.focus()
+  await page.keyboard.press('ArrowDown')
+  await show('next.wav', 'audio')
+  await button(preview, '放大预览').click()
+  await page.waitForTimeout(250)
+  await roll(preview.locator('.album-sleeve'), 120)
+  await show('second.png', '.image-frame:not(.holding) img')
+  await page.keyboard.press('ArrowLeft')
+  await show('next.wav', '.audio-track')
+  await button(preview, '预览全屏').click()
+  await button(preview, '退出预览全屏').waitFor()
+  await roll(preview.locator('.audio-track'), -120)
+  await show('middle.webm', 'video')
+  await page.keyboard.press('PageUp')
+  await show('left.wav', 'audio')
+  await page.keyboard.press('ArrowUp')
+  await show('first.png', '.image-frame:not(.holding) img')
+  await page.keyboard.press('PageDown')
+  await show('left.wav', 'audio')
+  assert(await page.evaluate(() => document.fullscreenElement?.classList.contains('inspector')))
+})
+
+test('audio autoplays on first open and track changes without stealing the player seek keys', async (t) => {
+  const page = await open(t, async (folder) => {
+    for (const name of ['a.wav', 'b.wav', 'c.wav']) await writeFile(join(folder, name), silentWav())
+  })
+  await page.getByLabel('筛选文件类型').selectOption('audio')
+  await page.locator('[data-entry-url$="/a.wav"]').dblclick()
+  const track = async (name) => {
+    const audio = page.getByRole('dialog', { name: '预览 ' + name }).locator('audio')
+    const node = await audio.elementHandle()
+    await page.waitForFunction((el) => el.readyState >= 2, node)
+    return node
+  }
+  const a = await track('a.wav')
+  await page.waitForFunction((el) => !el.paused && !el.muted && el.currentTime > 0, a)
+  await a.evaluate((el) => el.pause())
+  await a.focus()
+  await a.evaluate((el) => { el.currentTime = 1 })
+  await page.keyboard.press('ArrowLeft')
+  assert.equal(await a.evaluate((el) => el.currentTime), 0)
+  // Click Chromium's internal play button: audio.focus() alone hides this focus trap.
+  await a.click({ position: { x: 28, y: (await a.boundingBox()).height / 2 } })
+  await page.waitForFunction((el) => !el.paused && el.currentTime > 0 && el.matches(':focus'), a)
+  await page.keyboard.press('ArrowDown')
+  const b = await track('b.wav')
+  await page.waitForFunction((el) => !el.paused && el.currentTime > 0, b)
+  assert(await a.evaluate((el) => el.paused))
+  await b.click({ position: { x: 28, y: (await b.boundingBox()).height / 2 } })
+  // The paused flag changes before the native pause event returns focus to the player.
+  await page.waitForFunction((el) => el.paused && el.matches(':focus'), b)
+  await page.keyboard.press('ArrowDown')
+  const c = await track('c.wav')
+  await page.waitForFunction((el) => !el.paused && el.currentTime > 0, c)
+  assert(await button(page, '下一个').isDisabled())
+  await page.locator('.audio-stage').hover()
+  await page.mouse.wheel(0, -120)
+  await page.waitForFunction((el) => !el.paused && el.currentTime > 0, await track('b.wav'))
+  assert(await c.evaluate((el) => el.paused))
+  const rate = page.getByRole('combobox', { name: '播放倍速' })
+  await rate.press('ArrowDown')
+  assert(await page.getByRole('dialog', { name: '预览 b.wav' }).isVisible())
+})
+
+async function checkPlayback(page, name, playing) {
+  const media = page.locator('.inspector audio, .inspector video')
+  await page.waitForFunction((name) => {
+    const el = document.querySelector('.inspector audio, .inspector video')
+    return el?.src.endsWith('/' + name) && el.readyState >= 2
+  }, name)
+  if (playing) await page.waitForFunction((el) => el.currentTime > 0, await media.elementHandle())
+  assert.equal(await media.evaluate((el) => el.paused), !playing)
+}
+
+test('audio autoplay is independent of video and persists across reloads and manual track changes', async (t) => {
+  const page = await open(t, async (folder) => {
+    for (const name of ['a.wav', 'b.wav']) await writeFile(join(folder, name), silentWav())
+    await copyFile(fixturePath('video.webm'), join(folder, 'clip.webm'))
+  })
+  const file = (name) => page.locator('[data-entry-url$="/' + name + '"]')
+  const settings = page.getByRole('dialog', { name: '设置' })
+  const toggle = settings.getByRole('switch', { name: '音频自动播放' })
+  const audio = page.locator('.inspector audio')
+  await file('a.wav').click()
+  await checkPlayback(page, 'a.wav', true)
+  await audio.evaluate((el) => el.pause())
+  await button(page, '放大预览').click()
+  await checkPlayback(page, 'a.wav', false)
+  await button(page, '返回列表').click()
+  await button(page, '设置').click()
+  await button(settings, '视频与音频').click()
+  assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+  await toggle.click()
+  await button(settings, '保存设置').click()
+  await settings.waitFor({ state: 'hidden' })
+  await file('b.wav').click()
+  await checkPlayback(page, 'b.wav', false)
+  await file('clip.webm').click()
+  await checkPlayback(page, 'clip.webm', true)
+  await page.reload()
+  await page.getByRole('main').getByRole('button', { name: /媒体样本/ }).click()
+  await file('a.wav').dblclick()
+  await checkPlayback(page, 'a.wav', false)
+  await audio.evaluate((el) => el.play())
+  await checkPlayback(page, 'a.wav', true)
+  await page.locator('.audio-stage').hover()
+  await page.mouse.wheel(0, 120)
+  await checkPlayback(page, 'b.wav', false)
+  await button(page, '返回列表').click()
+  await button(page, '设置').click()
+  await button(settings, '视频与音频').click()
+  assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+  await button(settings, '恢复本页默认值').click()
+  assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+  await button(settings, '保存设置').click()
+  await file('a.wav').click()
+  await checkPlayback(page, 'a.wav', true)
+})
+
 test('video autoplay covers first open, persists when disabled and respects manual pause', async (t) => {
   const page = await open(t, async (folder) => {
     for (const name of ['a.webm', 'b.webm'])
-      await copyFile(new URL('./fixtures/seek.webm', import.meta.url), join(folder, name))
+      await copyFile(fixturePath('video.webm'), join(folder, name))
   })
   const file = (name) => page.locator('[data-entry-url$="/' + name + '"]')
   const inspector = page.locator('.inspector')
   const video = inspector.locator('video')
-  const check = async (name, playing) => {
-    await page.waitForFunction((name) => {
-      const v = document.querySelector('.inspector video')
-      return v?.src.endsWith('/' + name) && v.readyState >= 2
-    }, name)
-    if (playing) await page.waitForFunction(() => document.querySelector('.inspector video').currentTime > 0)
-    assert.equal(await video.evaluate((v) => v.paused), !playing)
-  }
+  const check = (name, playing) => checkPlayback(page, name, playing)
   const settings = page.getByRole('dialog', { name: '设置' })
   const toggle = settings.getByRole('switch', { name: '视频自动播放' })
   const openSettings = async () => {
     await button(page, '设置').click()
-    await button(settings, '媒体流与字幕').click()
+    await button(settings, '视频与音频').click()
   }
   await file('a.webm').dblclick()
   await button(inspector, '返回列表').waitFor()
@@ -173,10 +351,19 @@ test('video autoplay covers first open, persists when disabled and respects manu
   }
   await visitFeed()
   await check('a.webm', false)
+  await openSettings()
+  await button(settings, '返回浏览').click()
+  await check('a.webm', false)
   await file('b.webm').click()
   await check('b.webm', true)
   await visitFeed()
   await check('b.webm', true)
+  await openSettings()
+  const player = await video.elementHandle()
+  const at = await player.evaluate((node) => node.currentTime)
+  assert(await player.evaluate((node) => node.paused))
+  await button(settings, '返回浏览').click()
+  await page.waitForFunction(({ node, at }) => node.isConnected && !node.paused && node.currentTime > at, { node: player, at })
   await openSettings()
   assert.equal(await toggle.getAttribute('aria-checked'), 'true')
   await toggle.click()
@@ -385,7 +572,7 @@ test('feed scans collapsed folders, filters, steps, stars and restores the close
 test('volume, speed and disabled subtitles follow preview and feed without overriding feed mute', async (t) => {
   const page = await open(t, async (folder) => {
     await copyFile(
-      new URL('./fixtures/seek.webm', import.meta.url),
+      fixturePath('video.webm'),
       join(folder, 'album', 'next.webm'),
     )
   })
@@ -432,7 +619,7 @@ test('volume, speed and disabled subtitles follow preview and feed without overr
 test('media metadata, hold to accelerate, fullscreen, playback modes and retry', async (t) => {
   const page = await open(t, async (folder) => {
     await copyFile(
-      new URL('./fixtures/seek.webm', import.meta.url),
+      fixturePath('video.webm'),
       join(folder, 'album', 'next.webm'),
     )
   })
@@ -654,7 +841,7 @@ test('a narrow feed can jump beyond the mounted slides and navigate back with th
   const page = await open(t, async (folder) => {
     for (let i = 0; i < 15; i++) {
       await copyFile(
-        new URL('./fixtures/magika/magika_test.png', import.meta.url),
+        fixturePath('sample.png'),
         join(folder, i + '.png'),
       )
     }
@@ -679,24 +866,13 @@ test('a narrow feed can jump beyond the mounted slides and navigate back with th
 
 test('audio displays synchronized LRC lyrics and clears them when switched off', async (t) => {
   const page = await open(t, async (folder) => {
-    // Two seconds of silent 8-bit mono PCM at 8 kHz.
-    const wav = Buffer.alloc(16044, 128)
-    wav.write('RIFF', 0)
-    wav.writeUInt32LE(wav.length - 8, 4)
-    wav.write('WAVEfmt ', 8)
-    wav.writeUInt32LE(16, 16)
-    wav.writeUInt16LE(1, 20)
-    wav.writeUInt16LE(1, 22)
-    wav.writeUInt32LE(8000, 24)
-    wav.writeUInt32LE(8000, 28)
-    wav.writeUInt16LE(1, 32)
-    wav.writeUInt16LE(8, 34)
-    wav.write('data', 36)
-    wav.writeUInt32LE(wav.length - 44, 40)
-    await writeFile(join(folder, 'song.wav'), wav)
+    await writeFile(join(folder, 'song.wav'), silentWav())
+    await copyFile(fixturePath('sample.png'), join(folder, 'FoLDer.png'))
     await writeFile(join(folder, 'song.lrc'), '[00:00]第一行\n[00:01]第二行')
   })
   await page.getByRole('button', { name: /song\.wav/ }).click()
+  await page.locator('audio').evaluate((audio) => audio.pause())
+  await page.locator('.album-sleeve img[src$="/FoLDer.png"]').waitFor()
   await page.getByText('第一行').waitFor()
   await page.locator('audio').evaluate((audio) => {
     audio.currentTime = 1.25

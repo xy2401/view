@@ -48,7 +48,7 @@ function containerKind(bytes: Uint8Array, header: string): MediaKind | null {
     }
     if (brands.some((brand) => brand === 'avif' || brand === 'avis')) return 'image'
     if (brands.some((brand) => ['M4A ', 'M4B ', 'F4A '].includes(brand))) return 'audio'
-    if (brands.some((brand) => ['M4V ', 'avc1', 'avc3'].includes(brand))) return 'video'
+    if (brands.some((brand) => ['M4V ', 'avc1', 'avc3', 'qt  '].includes(brand))) return 'video'
   }
   if (header.startsWith('RIFF')) {
     const format = header.slice(8, 12)
@@ -64,9 +64,15 @@ function containerKind(bytes: Uint8Array, header: string): MediaKind | null {
   return null
 }
 
+export function isTransportStream(bytes: Uint8Array) {
+  return bytes.length >= 188 * 3 &&
+    [0, 188, 376].every((i) => bytes[i] === 0x47 && (bytes[i + 3] & 0x30) !== 0)
+}
+
 export function classifyPrefix(input: Uint8Array): MediaKind | null {
   const bytes = input.subarray(0, limit)
   if (!bytes.length) return null
+  if (isTransportStream(bytes)) return 'video'
   // Preserve byte values for four-character tags and signatures; UTF-8 is checked separately below.
   const header = String.fromCharCode(...bytes)
   if (header.startsWith('\x89PNG\r\n\x1a\n') || header.startsWith('\xff\xd8\xff')) return 'image'

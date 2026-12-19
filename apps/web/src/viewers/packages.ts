@@ -1,14 +1,48 @@
-import { BlobReader, ZipReader } from '@zip.js/zip.js'
+import { BlobReader, ZipReader, type Reader } from '@zip.js/zip.js'
+import type { Entry } from '../sources'
 import { MiB } from '../sources/boundedFile'
+import type { DetailFields, ReportDetails } from '../sources/fileDetails'
 
 export type Member = {
   path: string
   size: number
   directory: boolean
   encrypted?: boolean
+  entry?: Entry
+  thumbnailUrl?: string
   read: (signal: AbortSignal, limit?: number) => Promise<Blob>
 }
-export type Package = { items: Member[]; close: () => void }
+export type ArchiveStats = {
+  format: string
+  size?: number
+  unpackedSize?: number
+  methods?: number[]
+}
+export type Package = { items: Member[]; stats: ArchiveStats; close: () => void }
+// Only the View index can be retained across playback. It owns no open reader.
+export type ArchiveLocation = { pack: Package; prefix: string; query: string; limit: number }
+export type ArchiveInfo = ArchiveStats & { files: number; folders: number; encrypted: number }
+
+export function archiveInfo({ items, stats }: Package): ArchiveInfo {
+  const folders = new Set<string>()
+  let files = 0
+  let encrypted = 0
+  for (const item of items) {
+    if (!item.directory) {
+      files++
+      if (item.encrypted) encrypted++
+    }
+    // Some writers only store paths, without a separate record for each parent.
+    let end = item.directory ? item.path.length : item.path.lastIndexOf('/')
+    while (end > 0) {
+      const path = item.path.slice(0, end)
+      if (folders.has(path)) break
+      folders.add(path)
+      end = path.lastIndexOf('/')
+    }
+  }
+  return { ...stats, files, folders: folders.size, encrypted }
+}
 
 export const maxEntries = 10000
 export const maxMember = 64 * MiB
@@ -27,7 +61,38 @@ export function safePath(raw: string) {
   return name
 }
 
-export async function checkOffice(file: File, signal: AbortSignal) {
+async function officeFields(items: Member[], signal: AbortSignal) {
+  const fields: DetailFields = {}
+  const slides = items.filter((item) => /^ppt\/slides\/slide\d+\.xml$/.test(item.path)).length
+  if (slides) fields.幻灯片数 = slides
+  const media = items.filter((item) => !item.directory && /^(word|ppt)\/media\//.test(item.path)).length
+  const fonts = items.filter((item) => !item.directory && /^(word|ppt)\/fonts\//.test(item.path)).length
+  if (media) fields.嵌入媒体 = media
+  if (fonts) fields.嵌入字体 = fonts
+  const properties: Record<string, string> = {
+    title: '标题', creator: '作者', subject: '主题', lastModifiedBy: '最后编辑者',
+    Pages: '页数', Words: '字数', Application: '创建应用',
+  }
+  for (const path of ['docProps/core.xml', 'docProps/app.xml']) {
+    const member = items.find((item) => item.path === path)
+    if (!member) continue
+    try {
+      const xml = await (await member.read(signal, 128 * 1024)).text()
+      if (/<!DOCTYPE|<!ENTITY/i.test(xml)) continue
+      const doc = new DOMParser().parseFromString(xml, 'application/xml')
+      if (doc.getElementsByTagName('parsererror').length) continue
+      for (const [key, label] of Object.entries(properties)) {
+        const value = doc.getElementsByTagNameNS('*', key)[0]?.textContent?.trim()
+        if (value && (key !== 'Pages' || Number(value) > 0)) fields[label] = value
+      }
+    } catch {
+      signal.throwIfAborted()
+    }
+  }
+  return fields
+}
+
+export async function checkOffice(file: File, signal: AbortSignal, onDetails?: ReportDetails) {
   const pack = await openZip(file, signal)
   try {
     let bytes = 0
@@ -36,15 +101,21 @@ export async function checkOffice(file: File, signal: AbortSignal) {
       bytes += item.size
       if (item.size > maxMember || bytes > 192 * MiB) throw new Error('文档解压后过大')
     }
+    if (onDetails) {
+      const fields = await officeFields(pack.items, signal)
+      if (!signal.aborted) onDetails(fields)
+    }
   } finally {
     pack.close()
   }
 }
 
-export async function openZip(file: Blob, signal: AbortSignal): Promise<Package> {
-  const zip = new ZipReader(new BlobReader(file), { useWebWorkers: false })
+export async function openZip(file: Blob | Reader<unknown>, signal: AbortSignal): Promise<Package> {
+  const zip = new ZipReader(file instanceof Blob ? new BlobReader(file) : file, { useWebWorkers: false })
   const items: Member[] = []
   const paths = new Set<string>()
+  const methods = new Set<number>()
+  let unpackedSize = 0
   const close = () => {
     void zip.close().catch(() => {})
   }
@@ -53,6 +124,10 @@ export async function openZip(file: Blob, signal: AbortSignal): Promise<Package>
     for await (const item of zip.getEntriesGenerator()) {
       signal.throwIfAborted()
       if (++count > maxEntries) throw new Error(tooMany)
+      if (!item.directory) {
+        unpackedSize += item.uncompressedSize
+        methods.add(item.compressionMethod)
+      }
       const path = safePath(item.filename)
       if (!path || paths.has(path)) continue
       paths.add(path)
@@ -64,7 +139,7 @@ export async function openZip(file: Blob, signal: AbortSignal): Promise<Package>
         async read(signal, limit = maxMember) {
           if (item.directory) throw new Error('请选择文件')
           if (item.encrypted) throw new Error(encrypted)
-          if (item.uncompressedSize > limit) throw new Error(tooLarge)
+          if (item.uncompressedSize > limit || item.compressedSize > maxMember + MiB) throw new Error(tooLarge)
           const parts: BlobPart[] = []
           let bytes = 0
           await item.getData(
@@ -83,7 +158,8 @@ export async function openZip(file: Blob, signal: AbortSignal): Promise<Package>
       })
     }
     signal.throwIfAborted()
-    return { items, close }
+    const stats = { format: 'ZIP', size: file.size, unpackedSize, methods: [...methods] }
+    return { items, stats, close }
   } catch (error) {
     close()
     if (error instanceof Error && /unsafe filename/i.test(error.message))

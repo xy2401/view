@@ -2,6 +2,8 @@ import { read, utils, type WorkBook } from 'xlsx'
 
 export type SheetData = {
   sheets: string[]
+  author?: string
+  title?: string
   columns: string[]
   rows: string[][]
   height: number
@@ -30,6 +32,8 @@ self.onmessage = ({ data }) => {
     )
     self.postMessage({
       sheets: book.SheetNames,
+      author: book.Props?.Author,
+      title: book.Props?.Title,
       columns,
       rows,
       height,

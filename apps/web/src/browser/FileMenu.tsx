@@ -1,18 +1,31 @@
-import { useLayoutEffect, useRef } from 'react'
+import { useLayoutEffect, useRef, type MouseEvent, type ReactNode } from 'react'
 import {
   CloudDownload,
   Copy,
   Download,
   ExternalLink,
   FolderOpen,
+  FolderSearch,
   Play,
+  RefreshCw,
   Star,
   TextCursorInput,
 } from 'lucide-react'
-import { saveOriginal } from '../viewers/DownloadButton'
+import type { Entry, LocationRef } from '../sources'
+import { downloadLabel, saveOriginal } from '../viewers/DownloadButton'
 import type { TreeRow } from './useTree'
 
-export type FileMenuTarget = { row: TreeRow; x: number; y: number }
+export type MenuPosition = { x: number; y: number }
+export type FileMenuTarget = MenuPosition & { row: TreeRow }
+export type FolderMenuTarget = MenuPosition & { folder: LocationRef }
+
+export function menuPosition(event: MouseEvent<HTMLElement>): MenuPosition {
+  event.preventDefault()
+  const trigger = (event.target as Element).closest('button') ?? event.currentTarget
+  trigger.focus({ preventScroll: true })
+  const box = trigger.getBoundingClientRect()
+  return { x: event.clientX || box.left, y: event.clientY || box.bottom }
+}
 
 async function copyText(text: string) {
   if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text)
@@ -30,26 +43,17 @@ async function copyText(text: string) {
   }
 }
 
-export function FileMenu({
+export function ContextMenu({
   target,
+  name,
   close,
-  open,
-  star,
-  starred,
-  offline,
-  error,
+  children,
 }: {
-  target: FileMenuTarget
+  target: MenuPosition
+  name: string
   close: () => void
-  open: () => void
-  star?: () => void
-  starred: boolean
-  offline?: () => void
-  error: (text: string) => void
+  children: ReactNode
 }) {
-  const { entry } = target.row
-  const { url, name, directory } = entry
-  const desktop = url.startsWith('view-file:') ? window.viewDesktop : undefined
   const menu = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const node = menu.current!
@@ -77,16 +81,6 @@ export function FileMenu({
         previous.focus({ preventScroll: true })
     }
   }, [target])
-  function act(action: () => void | Promise<void>) {
-    close()
-    try {
-      void Promise.resolve(action()).catch((err) => {
-        if (err?.name !== 'AbortError') error(err?.message || '操作失败')
-      })
-    } catch {
-      error('当前环境无法完成此操作。')
-    }
-  }
   return (
     <div
       className="file-menu"
@@ -116,26 +110,83 @@ export function FileMenu({
       <div className="menu-name" aria-hidden title={name}>
         {name}
       </div>
+      {children}
+    </div>
+  )
+}
+
+type MenuProps = {
+  target: MenuPosition
+  close: () => void
+  refresh: () => void
+  error: (text: string) => void
+}
+type EntryActions = {
+  entry: Entry
+  open: () => void
+  archive: boolean
+  star?: () => void
+  starred: boolean
+  offline?: () => void
+}
+
+export function FileMenu(props: MenuProps & (EntryActions | { folder: LocationRef })) {
+  const { target, close, refresh, error } = props
+  const background = 'folder' in props
+  const item = background ? props.folder : props.entry
+  const { url, name } = item
+  const inArchive = item.archiveRoot || item.archiveMember
+  const local = url.startsWith('view-file:') ? window.viewDesktop : undefined
+  function act(action: () => void | Promise<void>) {
+    close()
+    try {
+      void Promise.resolve(action()).catch((err) => {
+        if (err?.name !== 'AbortError')
+          error(err?.message?.replace(/^Error invoking remote method 'view:reveal': Error: /, '') || '操作失败')
+      })
+    } catch {
+      error('当前环境无法完成此操作。')
+    }
+  }
+  const reveal = local?.reveal && (
+    <button role="menuitem" onClick={() => act(() => local.reveal!(url, background ? 'openFolder' : 'select'))}>
+      {background && !inArchive ? <FolderOpen /> : <FolderSearch />}
+      {inArchive ? '定位所在压缩包' : background ? '在文件管理器中打开' : '在文件管理器中显示'}
+    </button>
+  )
+  const reload = (
+    <button role="menuitem" onClick={() => act(refresh)}>
+      <RefreshCw />
+      刷新
+    </button>
+  )
+  if (background)
+    return (
+      <ContextMenu target={target} name={name} close={close}>
+        {reveal}
+        {reload}
+      </ContextMenu>
+    )
+  const { entry, open, archive, star, starred, offline } = props
+  const { directory } = entry
+  const download = downloadLabel(entry)
+  const desktop = inArchive ? undefined : local
+  return (
+    <ContextMenu target={target} name={name} close={close}>
       <button role="menuitem" onClick={() => act(open)}>
-        {directory || entry.bookRoot ? <FolderOpen /> : <Play />}
-        {entry.bookRoot ? '浏览书内资源' : directory ? '进入文件夹' : '打开预览'}
+        {directory || entry.bookRoot || archive ? <FolderOpen /> : <Play />}
+        {entry.bookRoot ? '浏览书内资源' : archive ? '进入压缩包' : directory ? '进入文件夹' : '打开预览'}
       </button>
       {desktop?.openInSystem &&
         !directory &&
-        /\.(mp4|mov|mkv|webm|ogv|m4v|avi|mp3|wav|m4a|aac|flac|opus|ogg|oga|weba|jpg|jpeg|png|avif|tiff?|bmp|gif|webp|pdf|txt|md|docx|xlsx|pptx|epub|psd)$/i.test(
-          name,
-        ) && (
+        (entry.transportStream ||
+          /\.(mp4|mov|mkv|webm|ogv|m4v|avi|mp3|wav|m4a|aac|flac|opus|ogg|oga|weba|jpg|jpeg|png|avif|tiff?|bmp|gif|webp|pdf|txt|md|docx|xlsx|pptx|epub|psd)$/i.test(name)) && (
           <button role="menuitem" onClick={() => act(() => desktop.openInSystem!(url))}>
             <ExternalLink />
             使用系统应用打开
           </button>
         )}
-      {desktop?.reveal && (
-        <button role="menuitem" onClick={() => act(() => desktop.reveal!(url))}>
-          <FolderOpen />
-          打开所在目录
-        </button>
-      )}
+      {reveal}
       {offline && (
         <button role="menuitem" onClick={() => act(offline)}>
           <CloudDownload />
@@ -165,15 +216,16 @@ export function FileMenu({
           {desktop ? '复制路径' : '复制链接'}
         </button>
       )}
-      {!directory && (
+      {download && (
         <button
           role="menuitem"
           onClick={() => act(() => saveOriginal(entry, new AbortController().signal))}
         >
           <Download />
-          {entry.bookRoot ? '下载 EPUB' : '下载原文件'}
+          {download}
         </button>
       )}
-    </div>
+      {reload}
+    </ContextMenu>
   )
 }

@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" role="img">
+  <title>View · 播放之眼</title>
+  <defs>
+    <linearGradient id="back" x1=".35" x2=".32" y2=".55">
+      <stop stop-color="#1ac4ff"/><stop offset=".49" stop-color="#006fff"/><stop offset="1" stop-color="#0e27af"/>
+    </linearGradient>
+    <linearGradient id="mint" x1=".2" x2=".26" y2=".64">
+      <stop stop-color="#5affda"/><stop offset=".6" stop-color="#04cfbe"/><stop offset="1" stop-color="#009dcb"/>
+    </linearGradient>
+    <linearGradient id="amber" x1=".2" x2=".45" y2=".65">
+      <stop stop-color="#ffe340"/><stop offset=".7" stop-color="#ffa20b"/><stop offset="1" stop-color="#ff7600"/>
+    </linearGradient>
+    <linearGradient id="coral" x1=".4" x2=".55" y2=".74">
+      <stop stop-color="#ff9356"/><stop offset=".5" stop-color="#ff5327"/><stop offset="1" stop-color="#dc221a"/>
+    </linearGradient>
+    <linearGradient id="flap" x1=".22" x2=".56" y2="1">
+      <stop stop-color="#0fb5ff"/><stop offset=".38" stop-color="#0081ff"/><stop offset=".72" stop-color="#0847f7"/><stop offset="1" stop-color="#121ec5"/>
+    </linearGradient>
+    <linearGradient id="iris" x1=".36" x2=".55" y2="1">
+      <stop stop-color="#1722a6"/><stop offset="1" stop-color="#075aff"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#back)" d="M8 83V23a12 12 0 0 1 12-12h18c11 0 12 12 23 12h47a12 12 0 0 1 12 12v48Z"/>
+  <rect x="14" y="29.5" width="49" height="32" rx="7.5" fill="url(#mint)"/>
+  <rect x="45" y="29.5" width="45" height="32" rx="7.5" fill="url(#amber)"/>
+  <rect x="76" y="29.5" width="38" height="32" rx="7.5" fill="url(#coral)"/>
+  <path fill="url(#flap)" d="M15 40h98c8 0 12.8 4.9 12 13l-5.5 50c-1 8.8-6.1 14-15.2 14H23.7c-9.1 0-14.2-5.2-15.2-14L3 53c-.8-8.1 4-13 12-13Z"/>
+  <path fill="#83faff" opacity=".58" d="M3 50c.7-6.8 5-10 12-10h98c7 0 11.3 3.2 12 10-1.8-5.4-5.1-8.5-12-8.5H15C8.1 41.5 4.8 44.6 3 50Z"/>
+  <path fill="white" d="M18 78c11-15 27-27 46-27s35 12 46 27c-11 15-27 27-46 27S29 93 18 78Z"/>
+  <circle cx="64" cy="78" r="20" fill="url(#iris)"/>
+  <path fill="#fff" d="M56.2 67.9c0-2.5 2-3.8 4.4-2.3l16 10c2 1.25 2 3.55 0 4.8l-16 10c-2.4 1.5-4.4.2-4.4-2.3Z"/>
+</svg>

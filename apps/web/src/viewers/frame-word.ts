@@ -9,4 +9,8 @@ render(async (root, file) => {
     ignoreLastRenderedPageBreak: false,
     breakPages: true,
   })
+  parent.postMessage({
+    paragraphs: root.querySelectorAll('article p').length,
+    tables: root.querySelectorAll('article table').length,
+  }, '*')
 })

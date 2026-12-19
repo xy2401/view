@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { classifyPrefix, detectKind, readPrefix } from './detect.ts'
+import { videoTimes } from './transportStream.ts'
+import { readFile } from 'node:fs/promises'
+import { fixturePath } from '../../../../tests/paths.mjs'
+
+test('recognizes transport packets, distinguishes TypeScript and reads video timestamps', async () => {
+  const clip = await readFile(fixturePath('media/sub/片段 1.ts'))
+  assert.equal(classifyPrefix(clip), 'video')
+  const { first, end } = videoTimes(clip)
+  assert.equal((end - first) / 90000, 4)
+  assert.equal(classifyPrefix(clip.subarray(0, 188)), null)
+  assert.equal(classifyPrefix(Buffer.from('const x: number = 1'.padEnd(564))), 'text')
+  clip[188] = 0
+  assert.notEqual(classifyPrefix(clip), 'video')
+})
 
 test('recognizes signatures independently of a filename', () => {
   const cases = [
@@ -15,6 +29,7 @@ test('recognizes signatures independently of a filename', () => {
     ['PK\x03\x04', 'other'],
     ['\x00\x00\x00\x18ftypmif1\x00\x00\x00\x00avifmif1', 'image'],
     ['\x00\x00\x00\x10ftypM4A \x00\x00\x00\x00', 'audio'],
+    ['\x00\x00\x00\x10ftypqt  \x00\x00\x00\x00', 'video'],
     ['\x00\x00\x00\x10ftypisom\x00\x00\x00\x00', null],
   ]
   for (const [header, expected] of cases) {

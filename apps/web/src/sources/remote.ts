@@ -90,6 +90,7 @@ export function parseAutoindex(html: string, base: URL, hosted = false): Entry[]
   template.innerHTML = html
   const page = template.content
   const isViewListing = !!page.querySelector('meta[name="view-directory-index"][content="1"]')
+  const inArchive = hosted && !!page.querySelector('meta[name="view-archive"][content="1"]')
   const hasDimensionsApi =
     hosted && !!page.querySelector('meta[name="view-image-dimensions"][content="1"]')
   const hasIndexTitle = Array.from(page.querySelectorAll('title, h1')).some((heading) =>
@@ -107,7 +108,10 @@ export function parseAutoindex(html: string, base: URL, hosted = false): Entry[]
       name: isViewListing ? anchor.dataset.name || filename(url) : filename(url),
     }
     if (isViewListing) {
+      if (inArchive) entry.archiveMember = true
+      if (inArchive && anchor.dataset.stored === '1') entry.archiveStored = true
       setMetadata(entry, anchor.dataset.size, anchor.dataset.modified)
+      if (anchor.dataset.transportStream === '1' && /\.ts$/i.test(entry.name)) entry.transportStream = true
       if (hosted) entry.thumbnailUrl = hostedThumbnail(anchor.dataset.thumbnail, url, base)
       if (entry.thumbnailUrl && hasDimensionsApi) entry.hasDimensionsApi = true
     }

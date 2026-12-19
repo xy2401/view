@@ -1,5 +1,6 @@
 import type { MediaKind } from '../browser/Files'
 import { browsingDefaults, readBrowsing, type Browsing } from './browsing'
+import { defaultVideoOrder, readVideoOrder, type VideoOrder } from './videoEngines'
 
 export type OpenMode = 'preview' | 'source' | 'hex'
 export type BarPosition = 'left' | 'right' | 'top' | 'bottom' | 'hidden'
@@ -26,7 +27,10 @@ export interface ViewerPreferences {
   recursive: boolean
   muted: boolean
   seek: number
+  videoOrder: VideoOrder
+  audioEngine: 'mpv' | 'browser'
   autoplayVideo: boolean
+  autoplayAudio: boolean
   hoverVideo: boolean
   interval: number
   openAs: Partial<Record<FileType, OpenMode>>
@@ -41,7 +45,10 @@ export const viewerDefaults: ViewerPreferences = {
   recursive: true,
   muted: true,
   seek: 5,
+  videoOrder: defaultVideoOrder,
+  audioEngine: 'mpv',
   autoplayVideo: true,
+  autoplayAudio: true,
   hoverVideo: true,
   interval: 0,
   openAs: {},
@@ -53,7 +60,7 @@ function readPosition(value?: BarPosition): BarPosition {
     : 'bottom'
 }
 
-export function readViewerPreferences(raw?: Partial<ViewerPreferences>): ViewerPreferences {
+export function readViewerPreferences(raw?: Partial<ViewerPreferences> & { mediaEngine?: string }): ViewerPreferences {
   const openAs: ViewerPreferences['openAs'] = {}
   for (const type of fileTypes) {
     const mode = raw?.openAs?.[type]
@@ -72,7 +79,10 @@ export function readViewerPreferences(raw?: Partial<ViewerPreferences>): ViewerP
     recursive: raw?.recursive !== false,
     muted: raw?.muted !== false,
     seek: raw?.seek === 10 || raw?.seek === 30 ? raw.seek : 5,
+    videoOrder: readVideoOrder(raw?.videoOrder ?? (raw?.mediaEngine === 'software' ? ['software'] : undefined)),
+    audioEngine: (raw?.audioEngine ?? raw?.mediaEngine) === 'browser' ? 'browser' : 'mpv',
     autoplayVideo: raw?.autoplayVideo !== false,
+    autoplayAudio: raw?.autoplayAudio !== false,
     hoverVideo: raw?.hoverVideo !== false,
     interval: raw?.interval && slideshowIntervals.includes(raw.interval) ? raw.interval : 0,
     openAs,

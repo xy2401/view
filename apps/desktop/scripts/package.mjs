@@ -1,4 +1,4 @@
-import { chmod, cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -10,9 +10,20 @@ const require = createRequire(import.meta.url)
 const { version: electronVersion } = require('electron/package.json')
 const desktopDir = fileURLToPath(new URL('../', import.meta.url))
 const webDist = fileURLToPath(new URL('../../web/dist/', import.meta.url))
+const windowsIcons = join(desktopDir, 'resources', 'icons')
 // A preview build can coexist with a running copy of the normal Windows package.
 const target = process.argv.includes('--preview') ? 'preview' : 'desktop'
 const outputDir = fileURLToPath(new URL('../../../dist/' + target + '/', import.meta.url))
+const nativeMedia = fileURLToPath(new URL(
+  '../../../dist/native/' + process.platform + '-' + process.arch + '/media/', import.meta.url,
+))
+const manifest = JSON.parse(await readFile(join(nativeMedia, 'manifest.json'), 'utf8').catch(() => {
+  throw new Error('请先运行 pnpm build:media 构建当前平台的原生媒体组件。')
+}))
+if (manifest.platform !== process.platform || manifest.arch !== process.arch ||
+    !manifest.files['view-media.node'] ||
+    (process.platform === 'win32' && !manifest.files['view-media-init.node']) ||
+    (process.platform === 'linux' && !manifest.files['view-helper'])) throw new Error('原生媒体组件与目标平台不匹配。')
 const stage = await mkdtemp(join(tmpdir(), 'view-package-'))
 
 try {
@@ -41,6 +52,9 @@ try {
     dir: stage,
     out: outputDir,
     name: 'View',
+    icon: process.platform === 'win32'
+      ? join(windowsIcons, 'view-a.ico')
+      : join(desktopDir, 'resources', 'View.icns'),
     electronVersion,
     appBundleId: 'io.github.xy2401.view',
     extendInfo: {
@@ -61,7 +75,7 @@ try {
       ],
     },
     // The HTTP server streams the same web assets through ordinary file descriptors.
-    extraResource: webDist,
+    extraResource: [webDist, nativeMedia, ...(process.platform === 'win32' ? [windowsIcons] : [])],
     // Native addons and their adjacent dynamic libraries must be real files.
     asar: false,
     ignore: [/^\/pnpm-(lock|workspace)\.yaml$/, /^\/node_modules\/\./],
@@ -71,6 +85,10 @@ try {
     prune: false,
   })
   for (const path of paths) {
+    if (process.platform === 'win32') {
+      // Electron locates the WER crash helper by the packaged executable name.
+      await rename(join(path, 'electron_wer.dll'), join(path, 'View_wer.dll'))
+    }
     if (process.platform === 'linux') {
       const installer = join(path, 'install-open-with.sh')
       await cp(join(desktopDir, 'scripts', 'install-open-with.sh'), installer)

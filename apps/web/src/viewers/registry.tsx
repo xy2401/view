@@ -8,16 +8,25 @@ import {
   type ReactNode,
 } from 'react'
 import { boundedFile, MiB } from '../sources/boundedFile'
+import type { ArchiveSource } from '../sources/archive'
 import { formatOf, formats, type Format } from '../sources/fileQuery'
 import type { Entry } from '../sources'
+import type { ReportDetails } from '../sources/fileDetails'
+import type { ArchiveInfo, ArchiveLocation } from './packages'
 import { PreviewError } from './PreviewError'
 
-export type ViewerProps = { entry: Entry; file: File; format: Format }
-const archive = lazy(() => import('./ArchiveView'))
+export type ViewerProps = {
+  entry: Entry
+  file: File
+  format: Format
+  onDetails?: ReportDetails
+  onArchiveInfo?: (info: ArchiveInfo) => void
+  resumeArchive?: ArchiveLocation
+  onPlayMember?: (entry: Entry, siblings: Entry[], location: ArchiveLocation) => void
+}
+const Archive = lazy(() => import('./ArchiveView'))
 const office = lazy(() => import('./OfficeView'))
-const viewers: Record<Format, ComponentType<ViewerProps>> = {
-  archive,
-  comic: archive,
+const viewers: Record<Exclude<Format, 'archive' | 'comic'>, ComponentType<ViewerProps>> = {
   word: office,
   slides: office,
   epub: lazy(() => import('./EpubView')),
@@ -48,18 +57,22 @@ class ViewerBoundary extends Component<{ children: ReactNode }> {
   }
   render() {
     return this.state.failed ? (
-      <PreviewError>无法加载预览，请尝试下载原文件。</PreviewError>
+      <PreviewError>无法加载预览，请检查文件格式或使用其他应用打开。</PreviewError>
     ) : (
       this.props.children
     )
   }
 }
 
-export function RegisteredView({ entry, format }: { entry: Entry; format: Format }) {
+export function RegisteredView({
+  entry, format, archiveSource, onArchiveInfo, onDetails, resumeArchive, onPlayMember,
+}: Omit<ViewerProps, 'file'> & { archiveSource?: ArchiveSource }) {
   const [file, setFile] = useState<File>()
   const [error, setError] = useState('')
-  const View = viewers[format]
+  const isArchive = format === 'archive' || format === 'comic'
+  const View = isArchive ? null : viewers[format]
   useEffect(() => {
+    if (isArchive) return
     const controller = new AbortController()
     void boundedFile(entry, controller.signal, formats[format].mb * MiB)
       .then((data) => {
@@ -69,20 +82,25 @@ export function RegisteredView({ entry, format }: { entry: Entry; format: Format
         if (!controller.signal.aborted) setError(err.message)
       })
     return () => controller.abort()
-  }, [entry.url, format])
+  }, [entry.url, format, isArchive])
   if (error) return <PreviewError>{error}</PreviewError>
   const loading = (
     <p className="stage-message" role="status">
       正在读取{formats[format].label}…
     </p>
   )
-  return file ? (
+  return (
     <ViewerBoundary>
       <Suspense fallback={loading}>
-        <View entry={entry} file={file} format={format} />
+        {isArchive ? (
+          <Archive
+            entry={entry} format={format} archiveSource={archiveSource} onArchiveInfo={onArchiveInfo}
+            resumeArchive={resumeArchive} onPlayMember={onPlayMember}
+          />
+        ) : file && View ? (
+          <View entry={entry} file={file} format={format} onArchiveInfo={onArchiveInfo} onDetails={onDetails} />
+        ) : loading}
       </Suspense>
     </ViewerBoundary>
-  ) : (
-    loading
   )
 }

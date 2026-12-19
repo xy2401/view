@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import test from 'node:test'
-import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { filesFromArgv } from './open-files.mjs'
+import { testRoot } from '../../../../tests/paths.mjs'
 
-const cwd = path.join(tmpdir(), 'view-launch-test')
+const cwd = path.join(testRoot, 'view-launch-test')
 
 test('packaged launches resolve user files against the calling process directory', () => {
   assert.deepEqual(

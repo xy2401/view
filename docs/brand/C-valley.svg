@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" role="img">
+  <title>View · 山谷与 V</title>
+  <defs>
+    <linearGradient id="tile" x1=".3" x2=".6" y2="1">
+      <stop stop-color="#211769"/><stop offset=".6" stop-color="#11084d"/><stop offset="1" stop-color="#0b053c"/>
+    </linearGradient>
+    <linearGradient id="violet" x1=".15" x2=".75" y2=".85">
+      <stop stop-color="#dca6ff"/><stop offset=".47" stop-color="#a75aff"/>
+      <stop offset=".8" stop-color="#782dff"/><stop offset="1" stop-color="#4d10de"/>
+    </linearGradient>
+    <linearGradient id="aqua" x1=".84" x2=".16" y2="1">
+      <stop stop-color="#39bdff"/><stop offset=".46" stop-color="#00c4f1"/><stop offset="1" stop-color="#00f3ce"/>
+    </linearGradient>
+    <linearGradient id="sun" x1=".4" x2=".6" y2="1">
+      <stop stop-color="#ffcf09"/><stop offset=".6" stop-color="#ff8800"/><stop offset="1" stop-color="#ff5010"/>
+    </linearGradient>
+  </defs>
+  <rect x="5" y="5" width="118" height="118" rx="29" fill="url(#tile)"/>
+  <rect x="5.6" y="5.6" width="116.8" height="116.8" rx="28.4" stroke="#848aff" stroke-opacity=".32" fill="none"/>
+  <path fill="url(#violet)" d="M12 40c-3.5-6 .1-12 6.7-12H30c5.4 0 8.5 2.7 11.6 8L76 93l-27.6 7Z"/>
+  <path fill="url(#aqua)" d="M48.4 100 86 36c3.1-5.3 6.4-8 11.8-8h11.5c6.6 0 10.2 6 6.7 12L79.6 100a14.7 14.7 0 0 1-13.1 7.4h-5c-5.8 0-10-2.8-13.1-7.4Z"/>
+  <circle cx="64" cy="44.25" r="13.7" fill="url(#sun)"/>
+</svg>

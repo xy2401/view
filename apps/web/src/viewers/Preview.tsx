@@ -16,6 +16,7 @@ import {
   ChevronLeft,
   ChevronRight,
   FileText,
+  FolderOpen,
   Info,
   Maximize2,
   Minimize2,
@@ -24,26 +25,37 @@ import {
 import type { Entry } from '../sources'
 import type { ObservedKinds } from '../sources/fileQuery'
 import { FileIcon, mediaKind, readableSize, type MediaKind } from '../browser/Files'
-import { formats, type Format } from '../sources/fileQuery'
+import { clockTime } from '../browser/VideoBadge'
+import type { AudioInfo } from '../sources/audio'
+import {
+  dimensions, imageFields, mediaFields, readVideoInfo,
+  type DetailFields, type PlaybackInfo, type ReportDetails,
+} from '../sources/fileDetails'
+import { formats, isMediaKind, type Format } from '../sources/fileQuery'
+import type { ArchiveSource } from '../sources/archive'
+import type { ArchiveInfo, ArchiveLocation } from './packages'
+import { FileDetails } from './FileDetails'
 import { detectFormat, RegisteredView } from './registry'
-import { classifyPrefix, readPrefix } from '../sources/detect'
-import { IdentifyFormat } from './IdentifyFormat'
+import { classifyPrefix, isTransportStream, readPrefix } from '../sources/detect'
+import { isPlaylist } from '../sources/hls'
+import { formatHint, IdentifyFormat } from './IdentifyFormat'
 import { PreviewError, RecoveryActions } from './PreviewError'
 import {
   ImagePreview,
+  ImageToolbar,
   ImageTools,
   PhotoPlaceholder,
   type PhotoFrame,
   type ImageCommand,
   type ImageToolState,
 } from './ImagePreview'
-import { cachedPhoto, focusPhoto, photoKey, prefetchPhotos } from './photoCache'
+import { cachedPhoto, focusPhoto, photoKey, prefetchPhotos, rememberPhotoPrefix } from './photoCache'
 import { commandNames, type Command } from '../settings/browsing'
 import { FullscreenButton, FullscreenControls, useFullscreen } from './FullscreenButton'
-import { DownloadButton } from './DownloadButton'
 import { PlaybackMode, nextIndex } from './PlaybackMode'
 import { playbackSettings } from './playback'
 import { MediaPlayer } from './MediaPlayer'
+import { mediaStep, useMediaWheel } from './mediaNavigation'
 import { progressId, readProgress, saveProgress } from './progress'
 import type { ChangeBar, OpenMode, ViewerPreferences } from '../settings/preferences'
 
@@ -51,7 +63,7 @@ const Code = lazy(() => import('./Code'))
 const Pdf = lazy(() => import('./Pdf'))
 const Markdown = lazy(() => import('./Markdown'))
 const textLimit = 256 * 1024
-export function TextPreview({ entry, markdown }: { entry: Entry; markdown: boolean }) {
+export function TextPreview({ entry, markdown, onDetails }: { entry: Entry; markdown: boolean; onDetails?: ReportDetails }) {
   const url = entry.url
   const id = progressId(entry, markdown ? 'markdown' : 'text')
   const container = useRef<HTMLDivElement>(null)
@@ -65,6 +77,7 @@ export function TextPreview({ entry, markdown }: { entry: Entry; markdown: boole
       if (!res.ok || !res.body) throw new Error('无法读取文本')
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
+      let partial = false
       let result = '',
         size = 0
       while (true) {
@@ -74,18 +87,29 @@ export function TextPreview({ entry, markdown }: { entry: Entry; markdown: boole
         size += chunk.length
         result += decoder.decode(chunk, { stream: true })
         if (chunk.length < value.length) {
+          partial = true
           if (!controller.signal.aborted) setTruncated(true)
           await reader.cancel()
           break
         }
       }
-      if (!controller.signal.aborted) setText(result + decoder.decode())
+      if (controller.signal.aborted) return
+      const content = result + decoder.decode()
+      setText(content)
+      const breaks = content.match(/\r\n?|\n/g) ?? []
+      const endings: Record<string, string> = { '\r\n': 'CRLF', '\n': 'LF', '\r': 'CR' }
+      onDetails?.({
+        解码方式: 'UTF-8',
+        换行符: new Set(breaks).size > 1 ? '混合' : endings[breaks[0] ?? ''],
+        [partial ? '预览行数' : '行数']: breaks.length + Number(!!content && !/[\r\n]$/.test(content)),
+        [partial ? '预览字符数' : '字符数']: Array.from(content).length.toLocaleString(),
+      })
     }
     void load().catch(() => {
       if (!controller.signal.aborted) setError('无法读取文本')
     })
     return () => controller.abort()
-  }, [url])
+  }, [url, onDetails])
   useLayoutEffect(() => {
     const node = container.current
     if (text == null || !node) return
@@ -184,6 +208,7 @@ function HexPreview({ url }: { url: string }) {
 
 interface Props {
   remote: boolean
+  archiveSource?: ArchiveSource
   observed: ObservedKinds
   preferences: ViewerPreferences
   onBarChange: ChangeBar
@@ -207,8 +232,14 @@ interface FileState {
   kind: MediaKind | null
   registered?: Format
   mediaCrossOrigin?: 'anonymous'
+  transportStream?: boolean
   override?: OpenMode
-  metadata?: string
+  playback?: PlaybackInfo
+  audio?: Omit<AudioInfo, 'image'>
+  fields?: DetailFields
+  extra?: DetailFields
+  prefix?: Uint8Array
+  archive?: ArchiveInfo
   error?: string
   displayed: boolean
   playOnLoad: boolean
@@ -217,11 +248,12 @@ interface FileState {
 function useFileState(entry: Entry, autoplay: string | null) {
   const key = photoKey(entry)
   function initial(): FileState {
-    const hit = !!cachedPhoto(entry)
+    const photo = cachedPhoto(entry)
     return {
       key,
-      hit,
-      kind: hit ? 'image' : null,
+      hit: !!photo,
+      prefix: photo?.prefix,
+      kind: photo ? 'image' : null,
       displayed: false,
       playOnLoad: autoplay === entry.url,
     }
@@ -244,27 +276,37 @@ const labels = {
   text: '文本',
   other: '文件',
 }
-export function Preview({
-  remote,
-  preferences,
-  onBarChange,
-  onCheckerboard,
-  entry,
-  entries,
-  directoryEntries,
-  star,
-  coverAction,
-  suspended,
-  onSelect,
-  onClose,
-  expanded,
-  onExpand,
-  observed,
-}: Props) {
+export function Preview(props: Props) {
+  // Playing a member in quick preview must not change the explorer selection.
+  // Keep the index and search position so returning doesn't fetch the archive again.
+  const [inside, setInside] = useState<{
+    root: string
+    location: ArchiveLocation
+    siblings: Entry[]
+    current?: Entry
+  }>()
+  const root = photoKey(props.entry)
+  if (inside && inside.root !== root) setInside(undefined)
+  const {
+    remote, preferences, onBarChange, onCheckerboard, suspended, onClose, expanded, onExpand, observed,
+  } = props
+  const entry = inside?.current ?? props.entry
+  const archiveSource = inside?.current ? undefined : props.archiveSource
+  const entries = inside?.current ? inside.siblings : props.entries
+  const directoryEntries = inside?.current ? inside.siblings : props.directoryEntries
+  const star = inside?.current ? null : props.star
+  const coverAction = inside?.current ? null : props.coverAction
+  function onSelect(next: Entry) {
+    if (inside?.current) setInside({ ...inside, current: next })
+    else props.onSelect(next)
+  }
   const [details, setDetails] = useState(false)
   const stepping = useRef(false)
   const autoplay = useRef<string | null>(null)
   const { file, update } = useFileState(entry, autoplay.current)
+  const onArchiveInfo = useCallback((archive: ArchiveInfo) => update({ archive }), [update])
+  const onDetails = useCallback((fields: DetailFields) => update({ fields }), [update])
+  const onAudioInfo = useCallback((audio: Omit<AudioInfo, 'image'>) => update({ audio }), [update])
   const {
     key,
     hit,
@@ -272,11 +314,19 @@ export function Preview({
     registered,
     mediaCrossOrigin,
     override,
-    metadata,
+    playback,
+    audio,
+    archive,
     error,
     displayed,
     playOnLoad,
   } = file
+  const duration = playback?.duration || audio?.duration
+  const time = duration ? clockTime(duration, kind === 'audio' ? 'audio' : 'video') : ''
+  const metadata = [
+    playback?.width && playback.height ? playback.width + ' × ' + playback.height : '',
+    time,
+  ].filter(Boolean).join(' · ')
   useLayoutEffect(() => {
     autoplay.current = null
   }, [entry.url])
@@ -287,12 +337,7 @@ export function Preview({
   const direction = useRef(1)
   useLayoutEffect(() => () => focusPhoto(), [])
   const neighbors = useMemo(
-    () =>
-      entries.filter((e) => {
-        if (e.directory) return false
-        const kind = observed.get(e) ?? mediaKind(e.name)
-        return kind === 'image' || kind === 'video'
-      }),
+    () => entries.filter((e) => !e.directory && isMediaKind(observed.get(e) ?? mediaKind(e))),
     [entries, observed],
   )
   const position = useMemo(
@@ -306,16 +351,17 @@ export function Preview({
     lastIndex.current = position
   }, [position])
   const [playMode, setPlayMode] = useState(playbackSettings.previewMode)
-  const [imageTools, setImageTools] = useState<ImageToolState>({ percent: 100, fitted: true })
+  const [imageTools, setImageTools] = useState<ImageToolState>({ percent: 100, mode: 'fit' })
   const [playbackSlot, setPlaybackSlot] = useState<HTMLDivElement | null>(null)
+  const [engineSlot, setEngineSlot] = useState<HTMLDivElement | null>(null)
   const close = useRef<HTMLButtonElement>(null)
   const frame = useRef<HTMLDivElement>(null)
   const fullscreen = useFullscreen('preview')
   useLayoutEffect(() => {
     // The header that held focus is hidden on entering fullscreen.
     if (fullscreen) frame.current?.focus({ preventScroll: true })
-    else setCover(null)
-  }, [fullscreen])
+    else if (!entry.archiveMember) setCover(null)
+  }, [fullscreen, entry.archiveMember])
   useLayoutEffect(() => {
     // Keep focus on the current control when an automatic advance replaces the picture.
     if (stepping.current) {
@@ -334,6 +380,16 @@ export function Preview({
     }
     const controller = new AbortController()
     async function identify() {
+      // HLS manifests are text. Let the player open them and signed media links directly.
+      if (entry.directMedia || isPlaylist(entry)) {
+        observed.set(entry, 'video')
+        update({ kind: 'video' })
+        return
+      }
+      if (archiveSource) {
+        update({ registered: detectFormat(entry.name), kind: 'other' })
+        return
+      }
       if (entry.bookRoot) {
         update({ registered: 'epub', kind: 'other' })
         return
@@ -341,8 +397,12 @@ export function Preview({
       let detected: MediaKind | null = null
       let registered: Format | undefined
       let mediaCrossOrigin: 'anonymous' | undefined
+      let transportStream = entry.transportStream
+      let prefix: Uint8Array | undefined
       try {
         const bytes = await readPrefix(entry.url, controller.signal)
+        prefix = bytes
+        transportStream = isTransportStream(bytes)
         detected = classifyPrefix(bytes)
         registered = detectFormat(entry.name, bytes)
         if (controller.signal.aborted) return
@@ -365,35 +425,35 @@ export function Preview({
         // The name still gives us a viewer to try in that case.
       }
       if (controller.signal.aborted) return
-      const resolved = detected ?? observed.get(entry) ?? mediaKind(entry.name)
+      const resolved = detected ?? observed.get(entry) ?? mediaKind(entry)
       if (detected) observed.set(entry, resolved)
-      update({ kind: resolved, registered, mediaCrossOrigin })
+      update({ kind: resolved, registered, mediaCrossOrigin, transportStream, prefix })
     }
     void identify()
     return () => controller.abort()
-  }, [entry, observed, hit, update])
+  }, [entry, observed, hit, update, archiveSource])
 
   // Keep navigation available while the next file's signature is still loading.
-  const navigationKind = kind ?? observed.get(entry) ?? mediaKind(entry.name)
-  const visual = navigationKind === 'image' || navigationKind === 'video'
+  const navigationKind = kind ?? observed.get(entry) ?? mediaKind(entry)
+  const media = isMediaKind(navigationKind)
   const candidates =
-    visual && position >= 0
+    media && position >= 0
       ? neighbors
       : entries.filter((e) => {
           if (e.directory) return false
           if (e.url === entry.url) return true
-          const other = observed.get(e) ?? mediaKind(e.name)
-          return visual ? other === 'image' || other === 'video' : other === navigationKind
+          const other = observed.get(e) ?? mediaKind(e)
+          return media ? isMediaKind(other) : other === navigationKind
         })
   const extraPhoto = position < 0 && navigationKind === 'image' ? entry.url : null
   const pictures = useMemo(
     () =>
-      fullscreen && navigationKind === 'image'
+      (fullscreen || entry.archiveMember) && navigationKind === 'image'
         ? candidates.filter(
-            (e) => e.url === extraPhoto || (observed.get(e) ?? mediaKind(e.name)) === 'image',
+            (e) => e.url === extraPhoto || (observed.get(e) ?? mediaKind(e)) === 'image',
           )
         : [],
-    [fullscreen, navigationKind, candidates, observed, extraPhoto],
+    [fullscreen, entry.archiveMember, navigationKind, candidates, observed, extraPhoto],
   )
   const dual = cover !== null && pictures.length > 1
   let siblings = dual ? pictures : candidates
@@ -408,12 +468,15 @@ export function Preview({
   useLayoutEffect(() => {
     focusPhoto(entry, companion)
   }, [entry, companion])
+  function selectNext(next: Entry, play = false) {
+    if (next.url === entry.url) return
+    stepping.current = true
+    autoplay.current = play ? next.url : null
+    onSelect(next)
+  }
   function choose(n: number) {
     const next = siblings[n]
-    if (next) {
-      stepping.current = true
-      onSelect(next)
-    }
+    if (next) selectNext(next)
   }
 
   function turn(delta: number) {
@@ -438,6 +501,9 @@ export function Preview({
   }
 
   const format = kind === 'other' ? registered : undefined
+  const typeLabel = format ? formats[format].label : kind ? labels[kind] : '文件'
+  const sizeLabel = entry.size !== undefined ? readableSize(entry.size) : ''
+  const summary = [typeLabel, sizeLabel, metadata].filter(Boolean).join(' · ')
   const isMarkdown = /\.(md|markdown)$/i.test(entry.name)
   const type = kind === 'text' && isMarkdown ? 'markdown' : kind
   const switchable = format !== 'psd' && type !== null && type !== 'image' && type !== 'video'
@@ -446,45 +512,116 @@ export function Preview({
     : 'preview'
   const failed = () => update({ error: '当前设备无法预览此文件。' })
   const expandTitle = expanded ? '返回列表' : '放大预览'
+  // The album layout keeps its own lyrics and playback controls in fullscreen.
+  const visual = navigationKind === 'image' || navigationKind === 'video'
   const immersive = fullscreen && mode === 'preview' && (visual || kind === 'pdf')
   const pdfFullscreen = immersive && kind === 'pdf'
   const photoMode = mode === 'preview' && navigationKind === 'image' && !error
   const unsupported = kind === 'other' && !format
   const showInfo = details && !pdfFullscreen
+  useEffect(() => {
+    if (!showInfo || file.extra || (kind !== 'image' && kind !== 'video')) return
+    const controller = new AbortController()
+    const signal = controller.signal
+    const probe = kind === 'image' ? imageFields(entry, signal, file.prefix)
+      : isPlaylist(entry) ? Promise.resolve({ 容器格式: 'HLS' })
+      : file.transportStream ? Promise.resolve({ 容器格式: 'MPEG-TS' })
+      : readVideoInfo(entry, signal, file.prefix).then((info) => info?.fields ?? {})
+    void probe.catch(() => ({})).then((extra) => {
+      if (!signal.aborted) update({ extra })
+    })
+    return () => controller.abort()
+  }, [showInfo, kind, file.extra, file.prefix, file.transportStream, entry, update])
   const showPlayback = mode === 'preview' && (kind === 'video' || kind === 'audio')
   const showMarkdownSwitch = type === 'markdown' && mode !== 'hex'
   const canStep = siblings.length > 1
+  const showImageToolbar = photoMode && !fullscreen
+  const spreadButton = photoMode && pictures.length > 1 && (
+    <button
+      className="icon-btn"
+      aria-label="双页阅读"
+      aria-pressed={dual}
+      title={dual ? '切换为单页阅读' : '双页阅读'}
+      onClick={toggleSpread}
+    >
+      <BookOpen />
+    </button>
+  )
+  const pageNumber = companion ? (index + 1) + '–' + (index + 2) : String(index + 1)
+  const positionLabel = (kind === 'pdf' ? '文件 ' : '') + pageNumber + ' / ' + siblings.length
+  const steps = canStep && !immersive && (
+    <div className="steps">
+      {spreadButton}
+      <button
+        disabled={index <= 0}
+        className="icon-btn"
+        aria-label="上一个"
+        onClick={() => turn(-1)}
+      >
+        <ChevronLeft />
+      </button>
+      <span title={positionLabel}>{positionLabel}</span>
+      <button
+        disabled={after >= siblings.length}
+        className="icon-btn"
+        aria-label="下一个"
+        onClick={() => turn(1)}
+      >
+        <ChevronRight />
+      </button>
+    </div>
+  )
   function inspectAs(next: OpenMode) {
     setDetails(false)
     update({ override: next })
     frame.current?.focus({ preventScroll: true })
   }
-  const checks = kind !== null && !entry.bookRoot && (
-    <div className="file-checks">
-      <IdentifyFormat
-        url={entry.url}
-        currentKind={kind}
-        onOpenAs={(next) => {
-          if (next === 'other') return
-          observed.set(entry, next)
-          setDetails(false)
-          update({ error: '', override: 'preview', kind: next })
-        }}
-      />
-      {unsupported && mode !== 'source' && (
-        <button onClick={() => inspectAs('source')}>
-          <FileText />
-          按文本查看
-        </button>
-      )}
-      {switchable && mode !== 'hex' && (
-        <button onClick={() => inspectAs('hex')}>
-          <Binary />
-          十六进制
-        </button>
-      )}
-    </div>
+  const audioFormat = audio?.container === 'MPEG' && /Layer 3$/i.test(audio.codec ?? '')
+    ? 'MP3'
+    : audio?.container
+  const detectedFormat = kind === 'audio' ? audioFormat : file.extra?.图片格式
+  const hint = showInfo && kind && !entry.bookRoot
+    ? formatHint(entry, kind, format, typeof detectedFormat === 'string' ? detectedFormat : undefined)
+    : undefined
+  const needsCheck = !!(hint || unsupported || error)
+  const identify = kind !== null && !entry.bookRoot && (
+    <IdentifyFormat
+      entry={entry}
+      currentKind={kind}
+      onOpenAs={(next) => {
+        if (next === 'other') return
+        observed.set(entry, next)
+        setDetails(false)
+        update({ error: '', override: 'preview', kind: next })
+      }}
+    />
   )
+  function checks(recovery: boolean) {
+    if (!identify) return null
+    const showIdentify = recovery || needsCheck
+    const showText = unsupported && mode !== 'source'
+    const showHex = switchable && mode !== 'hex' && (kind !== 'audio' || showIdentify)
+    if (!showIdentify && !showText && !showHex) return null
+    return (
+      <div className="file-checks">
+        {showIdentify && identify}
+        {showText && (
+          <button onClick={() => inspectAs('source')}>
+            <FileText />
+            按文本查看
+          </button>
+        )}
+        {showHex && (
+          <button onClick={() => inspectAs('hex')}>
+            <Binary />
+            十六进制
+          </button>
+        )}
+      </div>
+    )
+  }
+  // A decoder may fail inside the viewer even when the extension and signature agree.
+  const recoveryActions = showInfo ? !needsCheck && identify : checks(true)
   const togglePlay = () => setPlaying(!playing)
   const toolProps = {
     commands,
@@ -495,43 +632,8 @@ export function Preview({
     coverAction,
   }
   const jump = useEffectEvent(turn)
-  const wheelNavigation = (expanded || fullscreen) && mode === 'preview' && visual && !suspended
-  useEffect(() => {
-    const node = frame.current
-    if (!wheelNavigation || !node) return
-    let last = -Infinity
-    let direction = 0
-    function wheel(event: WheelEvent) {
-      if (
-        event.defaultPrevented ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.altKey ||
-        event.shiftKey ||
-        !event.deltaY ||
-        Math.abs(event.deltaX) > Math.abs(event.deltaY)
-      )
-        return
-      const target = event.target as Element
-      const image = target.closest<HTMLElement>('.image-frame:not(.holding)')
-      if (!image && !target.closest('.media-player.video')) return
-      if (image && image.scrollHeight > image.clientHeight + 1) return
-      event.preventDefault()
-      if (image && image.scrollWidth > image.clientWidth + 1) {
-        const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? image.clientWidth : 1
-        image.scrollLeft += event.deltaY * unit
-        return
-      }
-      const sign = Math.sign(event.deltaY)
-      // One trackpad gesture should not skip across an image/video transition.
-      if (sign === direction && event.timeStamp - last < 220) return
-      last = event.timeStamp
-      direction = sign
-      jump(sign)
-    }
-    node.addEventListener('wheel', wheel, { passive: false })
-    return () => node.removeEventListener('wheel', wheel)
-  }, [wheelNavigation])
+  const mediaPreview = media && mode === 'preview' && !suspended
+  useMediaWheel(frame, mediaPreview ? turn : undefined)
   const run = useEffectEvent((cmd: Command) => {
     if (cmd === 'expand') {
       if (fullscreen) void document.exitFullscreen()
@@ -566,21 +668,24 @@ export function Preview({
       e.preventDefault()
       if (!e.repeat) run(cmd)
     }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [photoMode, suspended, browsing, expanded])
+  useEffect(() => {
+    if (!mediaPreview) return
     function side(e: MouseEvent) {
       if ((e.button !== 3 && e.button !== 4) || document.querySelector('dialog[open]')) return
       if (!expanded && !fullscreen && !frame.current?.contains(e.target as Node)) return
       e.preventDefault()
       if (e.type === 'mousedown') jump(e.button === 3 ? -1 : 1)
     }
-    window.addEventListener('keydown', key)
     window.addEventListener('mousedown', side, true)
     window.addEventListener('mouseup', side, true)
     return () => {
-      window.removeEventListener('keydown', key)
       window.removeEventListener('mousedown', side, true)
       window.removeEventListener('mouseup', side, true)
     }
-  }, [photoMode, suspended, browsing, expanded, fullscreen])
+  }, [mediaPreview, expanded, fullscreen])
   useEffect(() => {
     if (!photoMode) {
       previous.current = null
@@ -592,7 +697,7 @@ export function Preview({
     for (let distance = 1; distance <= browsing.ahead; distance++) {
       for (const sign of [direction.current, -direction.current]) {
         const other = siblings[sign === 1 ? after + distance - 1 : index - distance]
-        if (other && (observed.get(other) ?? mediaKind(other.name)) === 'image') targets.push(other)
+        if (other && (observed.get(other) ?? mediaKind(other)) === 'image') targets.push(other)
       }
     }
     return prefetchPhotos(targets)
@@ -608,7 +713,7 @@ export function Preview({
     for (let offset = 1; offset < siblings.length; offset++) {
       const next = (index + offset) % siblings.length
       const item = siblings[next]
-      if ((observed.get(item) ?? mediaKind(item.name)) === 'image') {
+      if ((observed.get(item) ?? mediaKind(item)) === 'image') {
         choose(next)
         return
       }
@@ -629,28 +734,38 @@ export function Preview({
       tabIndex={-1}
       aria-label={'预览 ' + entry.name}
       onKeyDown={(e) => {
-        if (pdfFullscreen || e.altKey || e.metaKey || e.ctrlKey) return
-        const target = e.target as HTMLElement
-        if (target.closest('dialog, video, audio, input, select, textarea')) return
         if (
-          e.key === 'ArrowRight' ||
-          e.key === 'ArrowLeft' ||
-          (fullscreen && photoMode && (e.key === 'PageDown' || e.key === 'PageUp'))
-        ) {
-          e.preventDefault()
-          turn(e.key === 'ArrowRight' || e.key === 'PageDown' ? 1 : -1)
-        }
+          e.defaultPrevented || suspended || pdfFullscreen || e.altKey || e.metaKey ||
+          e.ctrlKey || e.shiftKey || e.nativeEvent.isComposing
+        ) return
+        const step = mediaStep(e.key)
+        if (!step || !canStep) return
+        const target = e.target as HTMLElement
+        if (target.isContentEditable || target.closest('dialog, input, select, textarea')) return
+        const horizontal = e.key === 'ArrowLeft' || e.key === 'ArrowRight'
+        if (horizontal ? target.closest('audio, video, .native-player') : !mediaPreview) return
+        e.preventDefault()
+        turn(step)
       }}
     >
       <Fragment key={key}>
         <header className="pane-heading preview-heading">
-          <FileIcon entry={entry} />
+          {inside?.current ? (
+            <button
+              className="icon-btn"
+              title="返回压缩包目录"
+              aria-label="返回目录"
+              onClick={() => setInside({ ...inside, current: undefined })}
+            >
+              <FolderOpen />
+            </button>
+          ) : <FileIcon entry={entry} />}
           <div className="heading-text">
             <h2 title={entry.name}>{entry.name}</h2>
-            <small title={metadata}>
-              {format ? formats[format].label : kind ? labels[kind] : '文件'}
-              {entry.size !== undefined && ' · ' + readableSize(entry.size)}
-              {metadata && ' · ' + metadata}
+            <small title={summary}>
+              {sizeLabel ? <span className="preview-type">{typeLabel} · </span> : typeLabel}
+              {sizeLabel}
+              {metadata && <span className="preview-extra"> · {metadata}</span>}
             </small>
           </div>
           {showPlayback && <PlaybackMode value={playMode} change={setPlayMode} />}
@@ -684,39 +799,27 @@ export function Preview({
           </button>
         </header>
         {showInfo && (
-          <dl className="file-details">
-            {metadata && (
-              <div>
-                <dt>媒体信息</dt>
-                <dd>{metadata}</dd>
-              </div>
-            )}
-            <div>
-              <dt>大小</dt>
-              <dd>{readableSize(entry.size)}</dd>
-            </div>
-            <div>
-              <dt>修改时间</dt>
-              <dd>{entry.modified ? new Date(entry.modified).toLocaleString() : '—'}</dd>
-            </div>
-            <div>
-              <dt>扩展名</dt>
-              <dd>{entry.name.match(/\.([^.]+)$/)?.[1] ?? '无'}</dd>
-            </div>
-            <div>
-              <dt>当前查看器</dt>
-              <dd>{format ? formats[format].label : kind ? labels[kind] : '—'}</dd>
-            </div>
-            <div className="original-file">
-              <dt>原文件</dt>
-              <dd>
-                <DownloadButton entry={entry} showLabel />
-                {checks}
-              </dd>
-            </div>
-          </dl>
+          <FileDetails
+            entry={entry}
+            viewer={format ? formats[format].label : kind ? labels[kind] : '—'}
+            archive={archive}
+            fields={{
+              格式提示: hint,
+              时长: time,
+              ...(playback?.width && playback.height && dimensions(playback.width, playback.height)),
+              ...(kind === 'audio' && mediaFields(audio ?? {}, false)),
+              ...file.fields,
+              ...file.extra,
+            }}
+            duration={(kind === 'audio' || kind === 'video') && !isPlaylist(entry) ? duration : undefined}
+          >
+            {checks(false)}
+          </FileDetails>
         )}
-        <RecoveryActions value={showInfo || mode !== 'preview' ? null : checks}>
+        {showImageToolbar && (
+          <ImageToolbar {...toolProps} state={imageTools}>{steps}</ImageToolbar>
+        )}
+        <RecoveryActions value={mode === 'preview' ? recoveryActions : null}>
           <div
             className="preview-stage"
             onDoubleClick={(e) => {
@@ -728,7 +831,7 @@ export function Preview({
             {mode === 'hex' ? (
               <HexPreview url={entry.url} />
             ) : mode === 'source' ? (
-              <TextPreview key="source" entry={entry} markdown={false} />
+              <TextPreview key="source" entry={entry} markdown={false} onDetails={onDetails} />
             ) : error ? (
               <PreviewError>{error}</PreviewError>
             ) : kind === null && photoMode && (previous.current || entry.thumbnailUrl) ? (
@@ -738,33 +841,55 @@ export function Preview({
                 正在打开文件…
               </p>
             ) : format ? (
-              <RegisteredView key={format} entry={entry} format={format} />
+              <RegisteredView
+                key={format}
+                entry={entry}
+                format={format}
+                archiveSource={archiveSource}
+                resumeArchive={inside?.location}
+                onPlayMember={(current, siblings, location) => {
+                  stepping.current = true
+                  setInside({ root, current, siblings, location })
+                }}
+                onArchiveInfo={onArchiveInfo}
+                onDetails={onDetails}
+              />
             ) : kind === 'image' ? (
               <ImagePreview
-                {...toolProps}
+                commands={commands}
+                checked={preferences.checkerboard}
                 fullscreen={fullscreen}
                 onToolsChange={setImageTools}
                 entry={entry}
                 companion={companion}
                 previous={previous.current}
-                ready={(photo) => {
+                ready={(photo, size) => {
                   previous.current = photo
-                  update({ displayed: true })
+                  rememberPhotoPrefix(entry, file.prefix)
+                  update({ displayed: true, fields: {
+                    ...dimensions(size.width, size.height),
+                    总像素: (size.width * size.height).toLocaleString(),
+                  } })
                 }}
                 crossOrigin={mediaCrossOrigin}
                 onError={failed}
               />
             ) : kind === 'video' || kind === 'audio' ? (
               <MediaPlayer
+                transportStream={file.transportStream}
                 controlsHost={playbackSlot}
-                autoplay={playOnLoad || (kind === 'video' && preferences.autoplayVideo)}
-                onMetadata={(metadata) => update({ metadata })}
+                autoplay={
+                  playOnLoad ||
+                  (kind === 'video' ? preferences.autoplayVideo : preferences.autoplayAudio)
+                }
+                onMetadata={(playback) => update({ playback })}
+                onAudioInfo={onAudioInfo}
                 seek={preferences.seek}
                 onEnded={(element) => {
                   const playlist = siblings.filter(
                     (item) =>
                       item.url === entry.url ||
-                      (observed.get(item) ?? mediaKind(item.name)) === kind,
+                      (observed.get(item) ?? mediaKind(item)) === kind,
                   )
                   const pos = playlist.findIndex((item) => item.url === entry.url)
                   const next = playlist[nextIndex(playMode, pos, playlist.length)]
@@ -772,11 +897,11 @@ export function Preview({
                   if (next.url === entry.url) {
                     element.currentTime = 0
                     void element.play().catch(() => {})
-                  } else {
-                    autoplay.current = next.url
-                    onSelect(next)
-                  }
+                  } else selectNext(next, true)
                 }}
+                engineHost={engineSlot}
+                videoOrder={preferences.videoOrder}
+                audioEngine={preferences.audioEngine}
                 autoSubtitles={preferences.subtitles}
                 entry={entry}
                 siblings={directoryEntries}
@@ -788,22 +913,23 @@ export function Preview({
               <Suspense fallback={<p role="status">正在读取 PDF…</p>}>
                 <Pdf
                   url={entry.url}
+                  onDetails={onDetails}
                   progressKey={progressId(entry, 'pdf')}
                   fullscreen={pdfFullscreen ? { preferences, onBarChange } : undefined}
                 />
               </Suspense>
             ) : kind === 'text' ? (
-              <TextPreview key="preview" entry={entry} markdown={isMarkdown} />
+              <TextPreview key="preview" entry={entry} markdown={isMarkdown} onDetails={onDetails} />
             ) : (
               <div className="stage-message">
                 <FileIcon entry={entry} />
                 <p>暂未支持此文件的预览</p>
-                {!showInfo && checks}
+                {!showInfo && recoveryActions}
               </div>
             )}
           </div>
         </RecoveryActions>
-        {(showPlayback || showMarkdownSwitch || mode !== 'preview' || canStep) && (
+        {(showPlayback || showMarkdownSwitch || mode !== 'preview' || (steps && !showImageToolbar)) && (
           <footer className="preview-footer">
             {showPlayback && <div className="playback-slot" ref={setPlaybackSlot} />}
             {showMarkdownSwitch ? (
@@ -829,30 +955,7 @@ export function Preview({
                 </button>
               )
             )}
-            {canStep && (
-              <div className="steps">
-                <button
-                  disabled={index <= 0}
-                  className="icon-btn"
-                  aria-label="上一个"
-                  onClick={() => turn(-1)}
-                >
-                  <ChevronLeft />
-                </button>
-                <span>
-                  {kind === 'pdf' && '文件 '}
-                  {index + 1} / {siblings.length}
-                </span>
-                <button
-                  disabled={index >= siblings.length - 1}
-                  className="icon-btn"
-                  aria-label="下一个"
-                  onClick={() => turn(1)}
-                >
-                  <ChevronRight />
-                </button>
-              </div>
-            )}
+            {steps}
           </footer>
         )}
       </Fragment>
@@ -869,17 +972,8 @@ export function Preview({
           }}
           video={navigationKind === 'video'}
         >
-          {photoMode && pictures.length > 1 && (
-            <button
-              className="icon-btn"
-              aria-label="双页阅读"
-              aria-pressed={dual}
-              title={dual ? '切换为单页阅读' : '双页阅读'}
-              onClick={toggleSpread}
-            >
-              <BookOpen />
-            </button>
-          )}
+          {spreadButton}
+          {kind === 'video' && <div className="engine-slot" ref={setEngineSlot} />}
           {photoMode && <ImageTools {...toolProps} state={imageTools} />}
         </FullscreenControls>
       )}

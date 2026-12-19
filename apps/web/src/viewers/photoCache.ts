@@ -1,10 +1,11 @@
 import type { Entry } from '../sources'
-import { detectKind } from '../sources/detect'
+import { classifyPrefix, readPrefix } from '../sources/detect'
 import { imageSizes, loadRatios } from '../sources/imageDimensions'
 
 const MB = 1024 * 1024
 export type Photo = {
   node: HTMLImageElement
+  prefix?: Uint8Array
   width: number
   height: number
   reduced: boolean
@@ -84,6 +85,15 @@ export function clearPhotos() {
 export function cachedPhoto(entry: Entry) {
   return ready.get(photoKey(entry))
 }
+// Keep the original signature probe only as long as the decoded photo lives.
+export function rememberPhotoPrefix(entry: Entry, prefix?: Uint8Array) {
+  if (!prefix) return
+  const photo = cachedPhoto(entry)
+  if (photo && !photo.prefix) photo.prefix = prefix
+}
+export function hasThumbnail(key: string) {
+  return ready.has('thumb:' + key)
+}
 export function takeThumbnail(url: string) {
   const photo = ready.get('thumb:' + url)
   if (!photo || photo.node.isConnected) return
@@ -129,10 +139,11 @@ async function load(
   cors?: 'anonymous',
   original = false,
 ): Promise<Photo> {
+  let prefix: Uint8Array | undefined
   if (background) {
     // Keep the same signature and CORS checks used by the foreground viewer.
-    const detected = await detectKind(entry.url, signal)
-    if (detected !== 'image') throw new Error('非图片')
+    prefix = await readPrefix(entry.url, signal)
+    if (classifyPrefix(prefix) !== 'image') throw new Error('非图片')
     const url = new URL(entry.url)
     if (/^https?:$/.test(url.protocol) && url.origin !== location.origin) cors = 'anonymous'
   }
@@ -170,7 +181,7 @@ async function load(
   const { naturalWidth: w, naturalHeight: h } = node
   const size = reduced && source ? source : { width: w, height: h }
   imageSizes.set(entry, size)
-  return { node, ...size, reduced, bytes: w * h * 4, key: photoKey(entry) }
+  return { node, ...size, reduced, bytes: w * h * 4, key: photoKey(entry), prefix }
 }
 
 export function requestPhoto(

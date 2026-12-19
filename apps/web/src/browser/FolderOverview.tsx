@@ -1,17 +1,49 @@
-import { formatOf, formats } from '../sources/fileQuery'
-import { useEffect, useState } from 'react'
-import { Clapperboard, FolderOpen } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { Clapperboard, FolderOpen, Image, Music } from 'lucide-react'
 import { listEntries, type Entry, type Place } from '../sources'
+import { entryKind, formatOf, formats, isMediaKind, type ObservedKinds } from '../sources/fileQuery'
 import { mediaKind, readableSize, Thumbnail } from './Files'
+import { documentType } from '../../../desktop/src/sharing/document-types.mjs'
+
+const mediaLabels = [
+  ['video', Clapperboard, '个视频'],
+  ['image', Image, '张图片'],
+  ['audio', Music, '个音频'],
+] as const
+
+export function FolderStatus({ entries, observed }: { entries: Entry[]; observed: ObservedKinds }) {
+  const counts = useMemo(() => {
+    const totals = { video: 0, image: 0, audio: 0 }
+    for (const entry of entries) {
+      const kind = entryKind(entry, observed)
+      if (isMediaKind(kind)) totals[kind]++
+    }
+    return totals
+  }, [entries, observed])
+
+  return (
+    <>
+      <span>{entries.length} 个项目</span>
+      {mediaLabels.map(([kind, Icon, label]) => counts[kind] > 0 && (
+        <span key={kind} className="status-media" title={counts[kind] + ' ' + label}>
+          <Icon size={14} aria-hidden="true" />
+          <span>{counts[kind]}<span className="status-unit"> {label}</span></span>
+        </span>
+      ))}
+    </>
+  )
+}
 
 export function FolderOverview({
   folder,
+  coverRules,
   place,
   open,
   feed,
   enter,
 }: {
   folder: Entry
+  coverRules: string
   place: Place
   open: (file: Entry) => void
   feed: (items: Entry[]) => void
@@ -52,8 +84,9 @@ export function FolderOverview({
       counts.子文件夹++
       continue
     }
-    const kind = mediaKind(file.name)
-    if ((kind === 'image' || kind === 'video') && samples.length < 12) samples.push(file)
+    const type = documentType(file.name)
+    const kind = type === 'raw' || type === 'heif' ? 'image' : mediaKind(file)
+    if ((isMediaKind(kind) || type === 'archiveCover') && samples.length < 12) samples.push(file)
     const format = file.bookRoot ? 'epub' : kind === 'other' ? formatOf(file.name) : undefined
     if (format)
       counts[{ archive: '压缩包', document: '文档', image: '图片' }[formats[format].group]]++
@@ -95,7 +128,7 @@ export function FolderOverview({
               aria-label={'预览 ' + item.name}
               onClick={() => open(item)}
             >
-              <Thumbnail entry={item} nearby="visible" allowOriginal />
+              <Thumbnail entry={item} siblings={items} nearby="visible" coverRules={coverRules} allowOriginal />
             </button>
           ))}
         </div>
@@ -109,7 +142,7 @@ export function FolderOverview({
           <FolderOpen />
           进入文件夹
         </button>
-        {items && !!(samples.length || counts.音频 || counts.子文件夹) && (
+        {items && !!(items.some((item) => !item.directory && isMediaKind(mediaKind(item))) || counts.子文件夹) && (
           <button className="btn" onClick={() => feed(items)}>
             <Clapperboard />
             播放此文件夹

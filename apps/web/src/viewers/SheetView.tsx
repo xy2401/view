@@ -5,7 +5,7 @@ import type { ViewerProps } from './registry'
 import { PreviewError } from './PreviewError'
 import type { SheetData } from './sheet.worker'
 
-export default function SheetView({ file }: ViewerProps) {
+export default function SheetView({ file, onDetails }: ViewerProps) {
   const worker = useRef<Worker | null>(null)
   const [data, setData] = useState<SheetData>()
   const [error, setError] = useState('')
@@ -14,7 +14,14 @@ export default function SheetView({ file }: ViewerProps) {
     const w = new Worker(new URL('./sheet.worker.ts', import.meta.url), { type: 'module' })
     worker.current = w
     w.onerror = () => setError('表格预览加载失败。')
-    w.onmessage = ({ data }) => (data.error ? setError(data.error) : setData(data))
+    w.onmessage = ({ data }) => {
+      if (data.error) return setError(data.error)
+      setData(data)
+      onDetails?.({
+        工作表数: data.sheets.length, 当前工作表: data.sheets[data.index],
+        表格范围: data.height + ' 行 × ' + data.width + ' 列', 作者: data.author, 标题: data.title,
+      })
+    }
     async function open() {
       if ((await file.slice(0, 2).text()) === 'PK') await checkOffice(file, controller.signal)
       const bytes = await file.arrayBuffer()
@@ -28,7 +35,7 @@ export default function SheetView({ file }: ViewerProps) {
       controller.abort()
       w.terminate()
     }
-  }, [file])
+  }, [file, onDetails])
   if (error) return <PreviewError>{error}</PreviewError>
   if (!data)
     return (

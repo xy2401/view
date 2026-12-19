@@ -32,12 +32,14 @@ import { useOffline } from './browser/Offline'
 import {
   droppedFiles,
   mountFiles,
+  mountMediaLink,
   forgetBrowser,
   isVirtual,
   type Input,
 } from './sources/browserFiles'
 import { siteAddress, sitePlace, packageFolder, forgetSite } from './sources/sites'
 import { ExplorerTools, FolderPreview } from './browser/ExplorerTools'
+import { FolderStatus } from './browser/FolderOverview'
 import { Panes, usePanes } from './browser/Panes'
 import { useThumbnailZoom } from './browser/ThumbnailZoom'
 import { usePreparation } from './browser/usePreparation'
@@ -52,9 +54,10 @@ import { useBrowseHistory, clearViews, type Visit, type Section } from './browse
 import { useRecent, Recent, type RecentItem } from './browser/Recent'
 import { clearProgress } from './viewers/progress'
 import { clearImageRatios } from './sources/imageDimensions'
-import { readFolder, savedFolder, forgetFolder, saveFolder, clearFolders } from './sources/folder'
+import { readFolder, savedFolder, forgetFolder, saveFolder, clearFolders, folderError } from './sources/folder'
+import { archiveFolder, isArchive, parentSelection, archiveSource } from './sources/archive'
 import { setPhotoLimit, clearPhotos } from './viewers/photoCache'
-import { entryKind, initialQuery, ObservedKinds, type FileQuery } from './sources/fileQuery'
+import { initialQuery, ObservedKinds, type FileQuery } from './sources/fileQuery'
 import {
   listEntries,
   networkPlace,
@@ -63,9 +66,17 @@ import {
   type Entry,
   type Place,
 } from './sources'
-import { FileMenu, type FileMenuTarget } from './browser/FileMenu'
+import { FileMenu, menuPosition, type FileMenuTarget, type FolderMenuTarget } from './browser/FileMenu'
 import { Files, groupForMasonry } from './browser/Files'
-import { Favorites, StarButton, useRemoteFavorites, type FavoriteRow } from './browser/Favorites'
+import {
+  FavoriteMenu,
+  Favorites,
+  StarButton,
+  useRemoteFavorites,
+  type FavoriteMenuHandler,
+  type FavoriteMenuTarget,
+  type FavoriteRow,
+} from './browser/Favorites'
 import { MediaFeed } from './viewers/MediaFeed'
 import { fullscreenShortcut, useFullscreen } from './viewers/FullscreenButton'
 import { asMedia, type FeedItem } from './viewers/useMediaFeed'
@@ -190,11 +201,13 @@ function Home({
   mode,
   onOpen,
   onRemove,
+  onMenu,
 }: {
   places: Place[]
   mode: Mode
   onOpen: (p: Place) => void
   onRemove: (p: Place) => void
+  onMenu?: FavoriteMenuHandler
 }) {
   if (!places.length)
     return (
@@ -219,7 +232,11 @@ function Home({
   return (
     <div className="location-grid">
       {places.map((p) => (
-        <div className="location-card" key={p.kind + p.url}>
+        <div
+          className="location-card"
+          key={p.kind + p.url}
+          onContextMenu={(event) => onMenu?.(event, p.url)}
+        >
           <button className="location-open" onClick={() => onOpen(p)}>
             <span className="location-icon">
               {mode === 'hosted' || p.kind === 'local' ? <Folder /> : <Globe2 />}
@@ -270,10 +287,11 @@ export default function App() {
   const [key, setKey] = useState('')
   const [version, setVersion] = useState(0)
   const [dirVersion, setDirVersion] = useState(0)
+  const [listedVersion, setListedVersion] = useState(0)
   const [busy, setBusy] = useState(false)
   const running = useRef(false)
   const [addAddress, setAddAddress] = useState<string | null>(null)
-  const [menu, setMenu] = useState<FileMenuTarget | null>(null)
+  const [menu, setMenu] = useState<FileMenuTarget | FolderMenuTarget | FavoriteMenuTarget | null>(null)
   const [selected, setSelected] = useState<Entry | null>(null)
   const [feed, setFeed] = useState<{
     start: FeedItem | null
@@ -320,7 +338,7 @@ export default function App() {
   const showDavLogin = !!directory && davChallenge?.directory === directory
   const ready = !!directory && !loading && !locked && !dirError && !showDavLogin
   const profile = thumbnails && [thumbnails.format, thumbnails.size, thumbnails.quality].join('-')
-  const cacheBuild = useThumbnailBuild()
+  const cacheBuild = useThumbnailBuild(browsing.coverRules)
   const build = cacheBuild.progress
   const preparation = usePreparation(
     directory?.place,
@@ -367,6 +385,7 @@ export default function App() {
     directory?.place,
     current?.url,
     entries,
+    listedVersion,
     tree.rows,
     query,
     observed,
@@ -375,12 +394,13 @@ export default function App() {
   const rows = search.rows
   const remoteFolder = !!bridge && directory?.place.kind === 'autoindex'
   const virtual = isVirtual(directory?.place) || remoteFolder
+  const inArchive = !!(current?.archiveRoot || current?.archiveMember || entries[0]?.archiveMember)
   const galleries = useMemo(
     () =>
       panes.prefs.layout === 'masonry'
-        ? groupForMasonry(rows, mode === 'static' || virtual)
+        ? groupForMasonry(rows, mode === 'static' || virtual || inArchive, directory?.place)
         : null,
-    [panes.prefs.layout, rows, mode, virtual],
+    [panes.prefs.layout, rows, mode, virtual, inArchive, directory?.place],
   )
   const thumbnailZoom = useThumbnailZoom(
     directory && !showDavLogin ? panes.prefs.layout : 'list',
@@ -490,7 +510,8 @@ export default function App() {
         (window.viewDesktop && (p.kind === 'site' || p.kind === 'autoindex'))
       )
         setOpened((prev) => [p, ...prev.filter((x) => x.url !== p.url)])
-      navigate({ place: p, trail }, file)
+      if (file && isArchive(p, file)) navigate({ place: p, trail: [...trail, archiveFolder(file)] })
+      else navigate({ place: p, trail }, file)
     },
     [clear, navigate],
   )
@@ -588,10 +609,11 @@ export default function App() {
   function crumb(index: number) {
     if (!directory || index === directory.trail.length - 1) return
     if (index < 0) return home()
-    navigate({ ...directory, trail: directory.trail.slice(0, index + 1) }, undefined, {
-      ...directory.trail[index + 1],
-      directory: true,
-    })
+    navigate(
+      { ...directory, trail: directory.trail.slice(0, index + 1) },
+      undefined,
+      parentSelection(directory.trail[index + 1]),
+    )
   }
 
   useEffect(() => {
@@ -668,6 +690,8 @@ export default function App() {
         if (controller.signal.aborted) return
         remember(current.url, result)
         setEntries(result)
+        // An unchanged root can still have changed descendants. Rescan once the new listing is ready.
+        setListedVersion(dirVersion)
         if (old && result !== old)
           setSelected((entry) => {
             if (!entry || !old.some((e) => e.url === entry.url)) return entry
@@ -709,7 +733,7 @@ export default function App() {
             directory,
             notice: expired ? '登录已失效，请重新登录。' : err.status === 403 ? message(err) : '',
           })
-        } else setDirError(message(err))
+        } else setDirError(folderError(err))
       })
       .finally(() => {
         if (!controller.signal.aborted) {
@@ -816,6 +840,19 @@ export default function App() {
   async function submitAddress(raw: string) {
     try {
       const address = raw.replace(/^"(.+)"$/, '$1')
+      const link = mode !== 'hosted' && mountMediaLink(address)
+      if (link) {
+        if (bridge?.openPlaylistAddress && /\.m3u8$/i.test(link.target.name)) {
+          try {
+            link.target.playlistSession = await bridge.openPlaylistAddress(raw)
+          } catch (error) {
+            forgetBrowser(link.root)
+            throw error
+          }
+        }
+        open(link.root, link.target)
+        return true
+      }
       const source = mode !== 'hosted' && siteAddress(address)
       if (source) {
         return run(async () => {
@@ -838,10 +875,10 @@ export default function App() {
         if (directory && address === addressOf(directory)) return true
         // Validate even children of known roots before changing the current view.
         return run(async () => {
-          const folder = await bridge.openFolderAddress(raw)
+          const { file, ...folder } = await bridge.openFolderAddress(raw)
           const existing = findDirectory(folder.localPath, roots)
-          if (existing) visit(existing)
-          else open(localPlace(folder))
+          if (existing && !file) visit(existing)
+          else open(existing?.place ?? localPlace(folder), file, existing?.trail)
         })
       }
       const next = findDirectory(address, roots)
@@ -863,6 +900,10 @@ export default function App() {
   function enter(row: TreeRow) {
     if (!directory) return
     returnFocus.current = null
+    if (isArchive(directory.place, row.entry)) {
+      navigate({ ...directory, trail: [...directory.trail, ...row.parents, archiveFolder(row.entry)] })
+      return
+    }
     if (row.entry.bookRoot && directory.place.kind === 'site') {
       void run(async () => {
         const book = await packageFolder(directory.place, row.entry)
@@ -907,7 +948,7 @@ export default function App() {
     })
   }
   function select(row: TreeRow) {
-    if (panes.phone && row.entry.directory) return enter(row)
+    if (panes.phone && (row.entry.directory || isArchive(directory?.place, row.entry))) return enter(row)
     returnFocus.current = null
     setSelected(row.entry)
     if (panes.phone) setMobilePreview(true)
@@ -995,19 +1036,35 @@ export default function App() {
       ),
     [desktop],
   )
+  const showFavoriteMenu = useCallback<FavoriteMenuHandler>((event, id) => {
+    // A tree can also contain temporary locations and unpinned subfolders.
+    if (desktop && !desktop.favorites.some((p) => p.url === id) &&
+        !desktop.fileFavorites?.some((item) => item.id === id)) return
+    setMenu({ favoriteId: id, ...menuPosition(event) })
+  }, [desktop])
+  async function removeFolderFavorite(url: string) {
+    if (!bridge || !(await run(() => bridge.setFavorite(url, false)))) return
+    const failed = dirError && current?.url === url && !file
+    if (failed || directory?.place.url !== url) {
+      setOpened((all) => all.filter((p) => p.url !== url))
+      setTreeSelection((previous) => previous?.place.url === url ? null : previous)
+    }
+    if (failed) home()
+  }
   function toggleStar(entry: Entry) {
     if (!directory) return
     if (!bridge) return remoteFavorites.toggle(directory.place, entry)
     if (entry.directory) {
       const pinned = desktop?.favorites.some((p) => p.url === entry.url)
-      void run(() => bridge.setFavorite(entry.url, !pinned))
+      if (pinned) void removeFolderFavorite(entry.url)
+      else void run(() => bridge.setFavorite(entry.url, true))
     } else {
       const id = localStars.get(entry.url)
       void run(() => (id ? bridge.removeFileFavorite(id) : bridge.addFileFavorite(entry.url)))
     }
   }
   function renderStar(entry: Entry) {
-    if (!directory || virtual) return null
+    if (!directory || virtual || (bridge && entry.archiveMember)) return null
     const id = localStars.get(entry.url)
     return (
       <StarButton
@@ -1024,7 +1081,7 @@ export default function App() {
           path: p.localPath ?? p.name,
           directory: true,
           open: () => open(localPlace(p)),
-          remove: () => void run(() => bridge.setFavorite(p.url, false)),
+          remove: () => void removeFolderFavorite(p.url),
         })),
         ...(desktop?.fileFavorites ?? []).map((item) => ({
           id: item.id,
@@ -1115,6 +1172,7 @@ export default function App() {
         error={active ? dirError : undefined}
         branches={active ? tree.branches : undefined}
         onOpen={openBranch}
+        onMenu={bridge ? showFavoriteMenu : undefined}
         onUnauthorized={sessionLost}
       />
     )
@@ -1246,6 +1304,7 @@ export default function App() {
   const inspector = !canPreview ? null : file ? (
     <Preview
       observed={observed}
+      archiveSource={archiveSource(directory?.place, file)}
       preferences={panes.prefs.viewer}
       onBarChange={changeBar}
       remote={networkPlace(directory?.place)}
@@ -1266,7 +1325,7 @@ export default function App() {
       coverAction={
         directory && !virtual ? <ChooseCover place={directory.place} entry={file} /> : null
       }
-      suspended={!!feed}
+      suspended={!!feed || settingsOpen}
       expanded={expanded}
       onExpand={() => (expanded ? exitExpanded() : setExpanded(true))}
       onSelect={setSelected}
@@ -1274,6 +1333,7 @@ export default function App() {
     />
   ) : (
     <FolderPreview
+      coverRules={browsing.coverRules}
       place={directory?.place}
       openChild={(entry) => {
         if (directory && selectedRow)
@@ -1330,7 +1390,7 @@ export default function App() {
             key={current?.url ?? section}
             directory={directory}
             folderStar={
-              folderEntry && !virtual && !locked && !showDavLogin && (
+              folderEntry && !virtual && !inArchive && !locked && !showDavLogin && (
                 <StarButton
                   active={!!isFavorite}
                   label={isFavorite ? '取消收藏当前文件夹' : '收藏当前文件夹'}
@@ -1437,7 +1497,7 @@ export default function App() {
                   <Clapperboard />
                   <span>媒体流</span>
                 </button>
-                {bridge && !virtual && (
+                {bridge && !virtual && !inArchive && (
                   <button
                     aria-label={isShared ? '已共享' : 'HTTP 共享'}
                     title={isShared ? '取消共享当前文件夹' : 'HTTP 共享当前文件夹'}
@@ -1502,7 +1562,17 @@ export default function App() {
               </div>
             </div>
           )}
-          <div className="file-scroll" ref={thumbnailZoom.setScroll} key={current?.url ?? section}>
+          <div
+            className="file-scroll"
+            ref={thumbnailZoom.setScroll}
+            key={current?.url ?? section}
+            tabIndex={current ? -1 : undefined}
+            onContextMenu={(event) => {
+              if (!current || !canPreview || expanded || event.defaultPrevented) return
+              if ((event.target as Element).closest('button, a, input, select, textarea, .entry-header')) return
+              setMenu({ folder: current, ...menuPosition(event) })
+            }}
+          >
             {locked && (
               <form
                 className="login-panel"
@@ -1540,7 +1610,9 @@ export default function App() {
             {!locked && mode && section === 'sharing' && desktop && (
               <Sharing state={desktop} busy={busy} run={run} />
             )}
-            {!locked && mode && section === 'favorites' && <Favorites items={favorites} />}
+            {!locked && mode && section === 'favorites' && (
+              <Favorites items={favorites} onMenu={showFavoriteMenu} />
+            )}
             {!locked && mode && section === 'history' && (
               <Recent
                 items={recent.items}
@@ -1571,7 +1643,13 @@ export default function App() {
                   </button>
                 </Empty>
               ) : (
-                <Home mode={mode} places={places} onOpen={open} onRemove={removePlace} />
+                <Home
+                  mode={mode}
+                  places={places}
+                  onOpen={open}
+                  onRemove={removePlace}
+                  onMenu={bridge ? showFavoriteMenu : undefined}
+                />
               ))}
             {directory && current && showDavLogin && davChallenge && (
               <DavLogin
@@ -1596,9 +1674,16 @@ export default function App() {
                 <p className="status">正在读取目录…</p>
               ) : dirError ? (
                 <Empty icon={<CircleAlert />} title="无法读取目录" description={dirError}>
-                  <button className="btn" onClick={refresh}>
-                    重试
-                  </button>
+                  <div className="folder-actions">
+                    <button className="btn" onClick={refresh}>
+                      重试
+                    </button>
+                    {isFavorite && folderEntry && (
+                      <button className="text-btn" disabled={busy} onClick={() => toggleStar(folderEntry)}>
+                        取消收藏
+                      </button>
+                    )}
+                  </div>
                 </Empty>
               ) : rows.length ? (
                 <Files
@@ -1614,9 +1699,6 @@ export default function App() {
                   }
                   thumbnailVersion={profile}
                   rows={rows}
-                  renderStar={(entry) =>
-                    entryKind(entry, observed) === 'image' ? null : renderStar(entry)
-                  }
                   layout={panes.prefs.layout}
                   galleries={galleries}
                   gridZoom={panes.prefs.sizes.grid}
@@ -1626,7 +1708,7 @@ export default function App() {
                   onSelect={select}
                   onOpen={enter}
                   onMenu={setMenu}
-                  allowOriginalThumbnails={mode === 'static' || virtual}
+                  allowOriginalThumbnails={mode === 'static' || virtual || inArchive}
                   onToggle={(row) => {
                     if (
                       row.branch?.open &&
@@ -1647,21 +1729,25 @@ export default function App() {
           </div>
         </Panes>
         <footer className="statusbar" inert={expanded}>
-          <span>
-            {section === 'favorites'
-              ? favorites.length + ' 项收藏'
-              : section === 'history'
-                ? recent.items.length + ' 条记录'
-                : section === 'sharing'
-                  ? '共享管理'
-                  : directory
-                    ? entries.length + ' 个项目'
-                    : places.length + ' 个位置'}
-          </span>
-          {!search.active && tree.rows.length > entries.length && (
-            <span>展开后 {tree.rows.length} 项</span>
-          )}
-          {selected && <span className="selection">已选择 {selected.name}</span>}
+          <div className="status-summary">
+            {directory ? (
+              <FolderStatus entries={entries} observed={observed} />
+            ) : (
+              <span>
+                {section === 'favorites'
+                  ? favorites.length + ' 项收藏'
+                  : section === 'history'
+                    ? recent.items.length + ' 条记录'
+                    : section === 'sharing'
+                      ? '共享管理'
+                      : places.length + ' 个位置'}
+              </span>
+            )}
+            {!search.active && tree.rows.length > entries.length && (
+              <span>展开后 {tree.rows.length} 项</span>
+            )}
+            {selected && <span className="selection" title={selected.name}>已选择 {selected.name}</span>}
+          </div>
           {directory && reading !== null && (
             <span>
               读取文件信息 {reading} / {entries.length}
@@ -1696,13 +1782,28 @@ export default function App() {
           <span className="readonly">只读</span>
         </footer>
       </div>
-      {menu && directory && (
+      {menu && 'favoriteId' in menu && (
+        <FavoriteMenu target={menu} items={bookmarks} close={() => setMenu(null)} />
+      )}
+      {menu && 'folder' in menu && menu.folder === current && (
         <FileMenu
           target={menu}
+          folder={menu.folder}
           close={() => setMenu(null)}
-          open={() => enter(menu.row)}
+          refresh={refresh}
           error={setError}
-          star={virtual ? undefined : () => toggleStar(menu.row.entry)}
+        />
+      )}
+      {menu && 'row' in menu && directory && (
+        <FileMenu
+          target={menu}
+          entry={menu.row.entry}
+          close={() => setMenu(null)}
+          refresh={refresh}
+          open={() => enter(menu.row)}
+          archive={isArchive(directory.place, menu.row.entry)}
+          error={setError}
+          star={virtual || (bridge && menu.row.entry.archiveMember) ? undefined : () => toggleStar(menu.row.entry)}
           offline={
             menu.row.entry.directory ||
             directory.place.kind === 'offline' ||

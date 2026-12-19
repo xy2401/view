@@ -12,8 +12,9 @@ import {
 } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { supportsThumbnail } from '../sharing/thumbnail-types.mjs'
+import { isTsVideo, supportsThumbnail } from '../sharing/thumbnail-types.mjs'
 import { directoryIndex, directoryDetails } from '../sharing/directory.mjs'
+import { archiveEntries, resolveArchiveLocation } from '../sharing/archive-folder.mjs'
 
 function within(root, target) {
   const relative = path.relative(root, target)
@@ -133,14 +134,16 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     })
   }
 
-  function entry(target, info) {
+  async function entry(target, info) {
     const url = urlFor(target, info.isDirectory())
+    const ts = info.isFile() && /\.ts$/i.test(target) ? await isTsVideo(target, info) : undefined
     return {
       name: nameOf(target),
       directory: info.isDirectory(),
       url,
       ...(info.isFile() ? { fileId: hash('sha256', target) } : {}),
-      ...(info.isFile() && supportsThumbnail(target) ? { thumbnailUrl: url + '?thumbnail=1' } : {}),
+      ...(ts === undefined ? {} : { transportStream: ts }),
+      ...(info.isFile() && ts !== false && supportsThumbnail(target) ? { thumbnailUrl: url + '?thumbnail=1' } : {}),
       size: info.isFile() ? info.size : undefined,
       modified: info.mtime.toISOString(),
     }
@@ -170,6 +173,16 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     return target
   }
 
+  async function archiveLocation(input) {
+    const url = new URL(input)
+    if (!/\.(zip|cbz|rar|cbr|7z)\//i.test(url.pathname)) return null
+    const parts = url.pathname.split('/').filter(Boolean).map(decodeURIComponent)
+    return resolveArchiveLocation(parts, url.pathname.endsWith('/'), (prefix) => {
+      url.pathname = '/' + prefix.map(encodeURIComponent).join('/')
+      return resolveUrl(url.href)
+    })
+  }
+
   async function setFlag(url, field, value) {
     if (!['favorite', 'shared'].includes(field) || typeof value !== 'boolean')
       throw new Error('无效的设置')
@@ -194,7 +207,7 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     const info = await stat(target)
     if (!info.isFile()) throw new Error('请选择普通文件')
     const folder = await grantDirectory(path.dirname(target))
-    return { folder, file: entry(target, info) }
+    return { folder, file: await entry(target, info) }
   }
 
   async function select(directory) {
@@ -223,6 +236,10 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
     )
       throw new Error('请输入完整的文件夹路径。')
     try {
+      if (/\.(?:m3u8|mov)$/i.test(directory) && (await stat(directory)).isFile()) {
+        const { folder, file } = await openFile(directory)
+        return { ...folder, file }
+      }
       return await select(directory)
     } catch (error) {
       if (error.code === 'ENOENT' || error.code === 'ENOTDIR')
@@ -237,6 +254,7 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
   return {
     setFlag,
     resolveUrl,
+    archiveLocation,
     rememberWorkspace(url) {
       return serialize(async () => {
         const filename = configPath + '.workspace'
@@ -305,6 +323,8 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
       throw new Error('无法打开收藏的文件，请检查文件位置或磁盘连接。')
     },
     async index(url) {
+      const archive = await archiveLocation(url)
+      if (archive) return { members: await archiveEntries(archive, url) }
       const dir = await resolveUrl(url)
       const names = await directoryIndex(dir)
       if ((await resolveUrl(url)) !== dir) throw new Error('目录已变化，请刷新。')
@@ -314,6 +334,8 @@ export async function openLibrary(configPath, { onThumbnailRootRemoved } = {}) {
       return directoryDetails(await resolveUrl(url), names, { local: true })
     },
     async list(url) {
+      const archive = await archiveLocation(url)
+      if (archive) return archiveEntries(archive, url)
       const dir = await resolveUrl(url)
       const files = (await readdir(dir, { withFileTypes: true })).filter(
         (file) => file.isDirectory() || file.isFile(),

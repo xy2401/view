@@ -5,8 +5,10 @@ import { createServer } from 'node:http'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { byteRange } from './byte-range.mjs'
-import { supportsThumbnail, thumbnailOptions } from './thumbnail-types.mjs'
+import { isTsVideo, mediaHeaders, supportsThumbnail, thumbnailOptions } from './thumbnail-types.mjs'
 import { childName, directoryDetails, directoryIndex } from './directory.mjs'
+import { archiveCover, archiveEntries, archiveImage, resolveArchiveLocation, archiveResponse } from './archive-folder.mjs'
+import { documentType } from './document-types.mjs'
 
 const SESSION_SECONDS = 12 * 60 * 60
 const contentTypes = {
@@ -32,6 +34,8 @@ const contentTypes = {
   mp4: 'video/mp4',
   m4v: 'video/mp4',
   mov: 'video/quicktime',
+  m3u8: 'application/vnd.apple.mpegurl',
+  m4s: 'video/iso.segment',
   webm: 'video/webm',
   ogv: 'video/ogg',
   mkv: 'video/x-matroska',
@@ -125,6 +129,16 @@ async function readJson(request, limit = 4096) {
   }
 }
 
+function requestedCoverRules(request) {
+  const encoded = request.headers['x-view-cover-rules']
+  if (encoded === undefined) return
+  try {
+    return decodeURIComponent(encoded)
+  } catch {
+    throw new HttpError(400, 'Invalid cover rules')
+  }
+}
+
 function decodePath(url) {
   const pathname = url.split('?')[0]
   if (!pathname.startsWith('/') || pathname.includes('//')) throw new HttpError(400, 'Invalid path')
@@ -206,9 +220,11 @@ function escapeHTML(value) {
   return value.replace(/[&"<>]/g, (ch) => entities[ch])
 }
 
-function sendIndex(response, name, entries, dimensions = false) {
-  const links = entries.map(({ name, href, thumbnail, size, modified }) => {
+function sendIndex(response, name, entries, dimensions = false, archive = false) {
+  const links = entries.map(({ name, href, thumbnail, size, modified, transportStream, archiveStored }) => {
     const preview =
+      (archiveStored ? ' data-stored="1"' : '') +
+      (transportStream ? ' data-transport-stream="1"' : '') +
       (thumbnail ? ` data-thumbnail="${escapeHTML(thumbnail)}"` : '') +
       (size !== undefined ? ` data-size="${size}"` : '') +
       (modified ? ` data-modified="${modified}"` : '')
@@ -217,6 +233,7 @@ function sendIndex(response, name, entries, dimensions = false) {
   const title = 'Index of ' + escapeHTML(name)
   const body =
     '<!doctype html><html><head><meta charset="utf-8"><meta name="view-directory-index" content="1">' +
+    (archive ? '<meta name="view-archive" content="1">' : '') +
     (dimensions ? '<meta name="view-image-dimensions" content="1">' : '') +
     '<title>' +
     title +
@@ -253,7 +270,9 @@ async function readEntry(item, target, root, withThumbnails, privateRoots) {
   const href = encodeURIComponent(item.name) + (info.isDirectory() ? '/' : '')
   const entry = { name: item.name, href, modified: info.mtime.toISOString() }
   if (info.isFile()) entry.size = info.size
-  if (info.isFile() && eligible && supportsThumbnail(itemPath)) {
+  if (info.isFile() && /\.ts$/i.test(item.name))
+    entry.transportStream = await isTsVideo(itemPath, info)
+  if (info.isFile() && eligible && entry.transportStream !== false && supportsThumbnail(itemPath)) {
     entry.thumbnail = href + '?thumbnail=1'
   }
   return entry
@@ -334,6 +353,7 @@ async function sendDimensions(
   privateRoots,
   getShares,
   getDimensions,
+  archive,
 ) {
   const names = await readJson(request, 128 * 1024)
   if (!Array.isArray(names) || names.length > 48) throw new HttpError(400, 'Invalid batch')
@@ -343,6 +363,11 @@ async function sendDimensions(
     return [...relative, decodePath('/' + name).segments[0]]
   })
   async function resolve(parts) {
+    if (archive) {
+      const name = parts.at(-1)
+      if (!childName(name) || !(archiveImage(name) || documentType(name))) return null
+      return { file: archive.file, path: archive.path ? archive.path + '/' + name : name }
+    }
     if (!supportsThumbnail(parts.at(-1))) return null
     try {
       const { target } = await resolveInside(share.path, parts, privateRoots)
@@ -360,11 +385,12 @@ async function sendDimensions(
     const sizes = await getDimensions(files, controller.signal)
     const result = await Promise.all(
       paths.map(async (parts, i) => {
-        if (!files[i] || !sizes[i] || (await resolve(parts)) !== files[i]) return null
+        if (!files[i] || !sizes[i] || (!archive && (await resolve(parts)) !== files[i])) return null
         return { width: sizes[i].width, height: sizes[i].height }
       }),
     )
-    if (!(await getShares()).some((item) => item.id === share.id && item.path === share.path))
+    if (archive) await archive.checkGrant()
+    else if (!(await getShares()).some((item) => item.id === share.id && item.path === share.path))
       throw new HttpError(404, 'Not found')
     send(response, 200, JSON.stringify(result), 'application/json')
   } finally {
@@ -454,6 +480,57 @@ export async function startSharing({
     if (!share) throw new HttpError(404, 'Not found')
     const sharePath = share.path
     const relative = segments.slice(2)
+    const archive = await resolveArchiveLocation(relative, pathname.endsWith('/'), async (prefix) =>
+      (await resolveInside(sharePath, prefix, privateRoots)).target,
+    )
+    if (archive) {
+      if (details) throw new HttpError(404, 'Not found')
+      const prefix = relative.slice(0, relative.length - (archive.path ? archive.path.split('/').length : 0))
+      const checkGrant = async () => {
+        if (
+          !(await getShares()).some((item) => item.id === share.id && item.path === sharePath) ||
+          (await resolveInside(sharePath, prefix, privateRoots)).target !== archive.file
+        ) throw new HttpError(404, 'Not found')
+      }
+      if (dimensions) {
+        return sendDimensions(request, response, share, relative, privateRoots, getShares,
+          getDimensions, { ...archive, checkGrant })
+      }
+      const previewIndex = !archive.path && request.url === pathname + '?archive-index=1'
+      if (pathname.endsWith('/') && !previewIndex) {
+        if (request.url === pathname + '?cover=1') {
+          const value = await archiveCover(archive, requestedCoverRules(request))
+          await checkGrant()
+          return send(response, 200, JSON.stringify({ ...value, original: !getThumbnail }), 'application/json')
+        }
+        const entries = await archiveEntries(archive, '', !!getThumbnail)
+        await checkGrant()
+        return sendIndex(response, [share.name, ...relative].join('/'), entries.map((entry) => ({
+          ...entry, href: entry.url, thumbnail: entry.thumbnailUrl,
+        })), !!getDimensions, true)
+      }
+      const controller = new AbortController()
+      response.once('close', () => controller.abort())
+      const source = new Request(new URL(request.url, 'http://localhost'), {
+        method: request.method, signal: controller.signal,
+        headers: request.headers.range ? { Range: request.headers.range } : {},
+      })
+      const thumbnailForMember = getThumbnail
+        ? (file, signal, options) => getThumbnail(file, sharePath, signal, options)
+        : undefined
+      const result = await archiveResponse(archive, source, contentTypes, thumbnailForMember)
+      await checkGrant()
+      result.headers.delete('Access-Control-Allow-Origin')
+      const type = result.headers.get('Content-Type')
+      if (!previewIndex && !/^(image\/(?!svg)|audio\/|video\/|text\/plain|application\/pdf)/.test(type)) {
+        result.headers.set('Content-Disposition', 'attachment')
+        result.headers.set('Content-Type', 'application/octet-stream')
+      }
+      response.writeHead(result.status, Object.fromEntries(result.headers))
+      if (result.body) await pipeline(result.body, response)
+      else response.end()
+      return
+    }
     const { canonicalRoot, target } = await resolveInside(sharePath, relative, privateRoots)
     const info = await stat(target)
     const exclude = privateRoots.length ? (file) => isPrivate(privateRoots, file) : undefined
@@ -499,7 +576,7 @@ export async function startSharing({
       if (getCover && request.url === pathname + '?cover=1') {
         const controller = new AbortController()
         response.once('close', () => controller.abort())
-        const value = await getCover(target, controller.signal)
+        const value = await getCover(target, controller.signal, requestedCoverRules(request))
         if (!value) throw new HttpError(404, 'Folder unavailable')
         return sendDirectoryData(value)
       }
@@ -546,8 +623,10 @@ export async function startSharing({
           throw new HttpError(404, 'Not found')
         }
         response.setHeader('Content-Security-Policy', "sandbox; default-src 'none'")
-        if (image.duration) response.setHeader('X-Video-Duration', String(image.duration))
-        send(response, 200, image.data, image.mime)
+        for (const [key, value] of Object.entries(mediaHeaders(target, image)))
+          response.setHeader(key, value)
+        if (image.data.length) send(response, 200, image.data, image.mime)
+        else response.writeHead(204).end()
       } finally {
         response.off('close', abort)
       }

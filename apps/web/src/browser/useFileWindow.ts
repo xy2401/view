@@ -14,6 +14,7 @@ type Band = {
   type: 'row' | 'grid' | 'section' | 'photos' | 'other'
   items: TreeRow[]
   height: number
+  maxHeight?: number
   parent?: TreeRow
 }
 
@@ -24,6 +25,7 @@ function makeBands(
   galleries: ReturnType<typeof groupForMasonry> | null,
   layout: FileLayout,
   width: number,
+  viewportHeight: number,
   zoom: number,
   columns: number,
   coarse: boolean,
@@ -96,7 +98,13 @@ function makeBands(
         const height = known
           ? width / packPhotos(known, count).width
           : (width * items.length) / (count * count)
-        add({ type: 'photos', items, height, parent })
+        // A single row can fit entirely in the pane. Keep the same limit for
+        // placeholders, restored layouts and later thumbnail corrections.
+        const maxHeight = count === items.length && viewportHeight > 0 ? viewportHeight : undefined
+        add({
+          type: 'photos', items, parent, maxHeight,
+          height: Math.min(height, maxHeight ?? Infinity),
+        })
       }
       for (let i = 0; i < other.length; i += icons)
         add({ type: 'other', items: other.slice(i, i + icons), height: 52, parent })
@@ -137,9 +145,10 @@ export function useFileWindow(
   const focusAfterMove = useRef(false)
   const coarse = matchMedia('(pointer: coarse)').matches
   const { width, height, top } = viewport
+  const photoHeight = galleries ? height : 0
   const plan = useMemo(
-    () => makeBands(rows, galleries, layout, width, zoom, columns, coarse, layouts),
-    [rows, galleries, layout, width, zoom, columns, coarse, layouts],
+    () => makeBands(rows, galleries, layout, width, photoHeight, zoom, columns, coarse, layouts),
+    [rows, galleries, layout, width, photoHeight, zoom, columns, coarse, layouts],
   )
   const measured = useMemo(() => new Map<number, number>(), [plan])
   const offsets = useMemo(() => {
@@ -161,12 +170,12 @@ export function useFileWindow(
     return below === viewport.forward ? 1 : 2
   }
   function commitLayout(i: number, ratios: number[]) {
-    const items = plan.bands[i].items
+    const { items, maxHeight } = plan.bands[i]
     const previous = layouts.get(items)
     if (previous && !ratios.some((value, n) => value && !previous[n])) return
     layouts.set(items, ratios)
     savedBlocks.set(items[0].entry, { entries: items.map((r) => r.entry), ratios })
-    const size = width / packPhotos(ratios, columns).width
+    const size = Math.min(width / packPhotos(ratios, columns).width, maxHeight ?? Infinity)
     measured.set(i, size)
     const scroller = container.current?.closest<HTMLDivElement>('.file-scroll')
     if (scroller && offsets[i + 1] <= scroller.scrollTop) {

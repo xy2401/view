@@ -16,6 +16,7 @@ function records(): Record[] {
 }
 
 export function progressId(entry: Entry, kind: Kind) {
+  if (entry.directMedia) return ''
   const url = new URL(entry.sourceUrl ?? entry.url)
   // Local IDs survive a fresh grant. Never persist a signed URL or DAV playback handle.
   if (!entry.fileId && (url.search || url.protocol === 'view-file:' || url.protocol === 'blob:')) return ''

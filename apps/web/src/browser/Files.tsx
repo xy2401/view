@@ -1,3 +1,4 @@
+import { menuPosition, type FileMenuTarget } from './FileMenu'
 import {
   BookOpen,
   Presentation,
@@ -7,13 +8,14 @@ import {
   ChevronRight,
   CornerDownRight,
   Folder,
+  Music2,
 } from 'lucide-react'
-import { VideoBadge } from './VideoBadge'
+import { clockTime, VideoBadge } from './VideoBadge'
+import { audioCovers } from '../sources/audio'
 import { captureVideoFrame } from './captureVideoFrame'
 import SetiIcon from './SetiIcon'
 import {
   useEffect,
-  useLayoutEffect,
   useEffectEvent,
   useRef,
   useState,
@@ -26,7 +28,11 @@ import { useThumbnailWindow, type Proximity } from './useThumbnailWindow'
 import type { Browsing } from '../settings/browsing'
 import { markThumbnail } from './usePreparation'
 import { FolderCover } from './FolderCover'
-import { rememberThumbnail, takeThumbnail } from '../viewers/photoCache'
+import { isArchive } from '../sources/archive'
+import { isPlaylist } from '../sources/hls'
+import { CachedThumbnail } from './CachedThumbnail'
+import { documentType } from '../../../desktop/src/sharing/document-types.mjs'
+import { photoKey } from '../viewers/photoCache'
 import type { ZoomAnchor } from './ThumbnailZoom'
 import type { FileLayout } from './Panes'
 import { MasonryBlock, masonryNeighbor } from './Masonry'
@@ -45,7 +51,7 @@ export function readableSize(size?: number) {
 }
 
 export function FileIcon({ entry }: { entry: Entry }) {
-  const kind = entry.directory ? 'folder' : mediaKind(entry.name)
+  const kind = entry.directory ? 'folder' : mediaKind(entry)
   const format = entry.bookRoot ? 'epub' : formatOf(entry.name)
   const Icon =
     format === 'epub'
@@ -65,7 +71,7 @@ export function FileIcon({ entry }: { entry: Entry }) {
     )
   return (
     <span className={'file-icon ' + kind}>
-      {entry.directory ? <Folder size={22} /> : <SetiIcon name={entry.name} />}
+      {entry.directory ? <Folder size={22} /> : <SetiIcon name={entry.name} video={entry.transportStream} />}
     </span>
   )
 }
@@ -92,7 +98,7 @@ function RemoteFrame({ entry, onRatio }: { entry: Entry; onRatio?: (ratio: numbe
   useEffect(() => {
     const controller = new AbortController()
     const start = () => {
-      void captureVideoFrame(entry.url, 320, 'image/webp', controller.signal)
+      void captureVideoFrame(entry.url, 320, 'image/webp', controller.signal, entry.transportStream)
         .then((data) => {
           if (controller.signal.aborted) return
           if (data) setFrame(data)
@@ -109,7 +115,7 @@ function RemoteFrame({ entry, onRatio }: { entry: Entry; onRatio?: (ratio: numbe
       frameQueue.delete(start)
       controller.abort()
     }
-  }, [entry.url])
+  }, [entry.url, entry.transportStream])
   if (!frame) return <FileIcon entry={entry} />
   return (
     <>
@@ -119,117 +125,132 @@ function RemoteFrame({ entry, onRatio }: { entry: Entry; onRatio?: (ratio: numbe
         onLoad={({ currentTarget }) => imageReady(currentTarget, onRatio)}
         onError={() => onRatio?.(0)}
       />
-      <VideoBadge url={entry.url} duration={frame.duration} />
+      <VideoBadge entry={entry} duration={frame.duration} />
     </>
   )
 }
 
-function LocalThumbnail({
-  source,
-  video,
-  priority,
-  loaded,
-  failed,
-}: {
-  source: string
-  video: boolean
-  priority: Proximity
-  loaded: (img: HTMLImageElement) => void
-  failed: () => void
+function browserDocument(entry: Entry) {
+  return !entry.archiveMember && !entry.bookRoot && !!documentType(entry.name)
+}
+
+function thumbnailSource(entry: Entry, profile?: string, rules?: string) {
+  if (!entry.thumbnailUrl) return entry.url
+  const thumbnail = new URL(entry.thumbnailUrl)
+  if (profile) thumbnail.searchParams.set('profile', profile)
+  if (rules !== undefined) thumbnail.searchParams.set('rules', rules)
+  if (entry.scan !== undefined) thumbnail.searchParams.set('v', String(entry.scan))
+  else if (entry.size !== undefined || entry.modified !== undefined) {
+    thumbnail.searchParams.set('v', (entry.size ?? '') + ':' + (entry.modified ?? ''))
+  }
+  return thumbnail.href
+}
+
+// Remember a confirmed absence, not failed network requests. A refreshed
+// listing replaces changed entries and automatically retires their results.
+const withoutArtwork = new WeakMap<Entry, number | undefined>()
+
+function AudioThumbnail({ entry, siblings, nearby, thumbnailVersion, onRatio }: {
+  entry: Entry
+  siblings?: Entry[]
+  nearby: Proximity
+  thumbnailVersion?: string
+  onRatio?: (ratio: number) => void
 }) {
-  const host = useRef<HTMLSpanElement>(null)
-  const success = useEffectEvent(loaded)
-  const error = useEffectEvent(failed)
-  const initialPriority = useEffectEvent(() => priority)
-  useLayoutEffect(() => {
-    const cached = takeThumbnail(source)
-    const image = cached ?? new Image()
-    image.alt = ''
-    image.decoding = 'async'
-    image.fetchPriority = initialPriority() === 'visible' ? 'high' : 'low'
-    const done = () => {
-      rememberThumbnail(source, image)
-      success(image)
-    }
-    host.current!.replaceChildren(image)
-    let objectUrl: string | undefined
-    const controller = new AbortController()
-    if (cached) done()
-    else {
-      image.onload = done
-      image.onerror = () => error()
-      const url = new URL(source)
-      if (initialPriority() !== 'visible' && url.searchParams.has('thumbnail'))
-        url.searchParams.set('priority', initialPriority() === 'near' ? 'near' : 'idle')
-      if (video) {
-        // Read the cached duration from the same response as the frame.
-        void fetch(url, { signal: controller.signal })
-          .then(async (response) => {
-            if (!response.ok) throw new Error('无法加载视频封面')
-            const blob = await response.blob()
-            if (controller.signal.aborted) return
-            image.dataset.duration = response.headers.get('X-Video-Duration') ?? ''
-            objectUrl = URL.createObjectURL(blob)
-            image.src = objectUrl
-          })
-          .catch(() => {
-            if (!controller.signal.aborted) error()
-          })
-      } else image.src = url.href
-    }
-    return () => {
-      controller.abort()
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
-      image.onload = null
-      image.onerror = null
-      if (!image.complete) image.removeAttribute('src')
-      image.remove()
-    }
-  }, [source, video])
-  return <span ref={host} style={{ display: 'contents' }} />
+  const [duration, setDuration] = useState(() => withoutArtwork.get(entry))
+  const [attempt, setAttempt] = useState(() => withoutArtwork.has(entry) ? 1 : 0)
+  const item = attempt === 0 ? entry : siblings && audioCovers(entry.name, siblings)[attempt - 1]
+  const noImage = useEffectEvent(() => onRatio?.(0))
+  useEffect(() => {
+    if (!item) noImage()
+  }, [item])
+  return (
+    <>
+      {item ? (
+        <CachedThumbnail
+          source={thumbnailSource(item, thumbnailVersion)}
+          audio={item === entry ? entry : undefined}
+          priority={nearby}
+          loaded={(img) => {
+            if (item === entry) setDuration(Number(img.dataset.duration))
+            markThumbnail(item, thumbnailVersion)
+            imageReady(img, onRatio)
+          }}
+          failed={(time, missing) => {
+            if (missing && item === entry) {
+              withoutArtwork.set(entry, time)
+              markThumbnail(entry, thumbnailVersion)
+            }
+            if (time) setDuration(time)
+            setAttempt((i) => i + 1)
+          }}
+        />
+      ) : <FileIcon entry={entry} />}
+      {(item || !!duration) && (
+        <span className="video-badge audio-badge" aria-hidden="true">
+          <Music2 />{clockTime(duration ?? 0, 'audio')}
+        </span>
+      )}
+    </>
+  )
 }
 
 export function Thumbnail({
   entry,
+  siblings,
   nearby,
   allowOriginal,
   thumbnailVersion,
+  coverRules,
   onRatio,
 }: {
   entry: Entry
+  siblings?: Entry[]
   nearby?: Proximity
   allowOriginal: boolean
+  coverRules?: string
   thumbnailVersion?: string
   onRatio?: (ratio: number) => void
 }) {
   const [duration, setDuration] = useState<number>()
-  const video = mediaKind(entry.name) === 'video'
+  const video = mediaKind(entry) === 'video'
   const [failedSource, setFailedSource] = useState<string>()
   if (!nearby && onRatio) return null
   if (!nearby || entry.directory) return <FileIcon entry={entry} />
+  if (mediaKind(entry) === 'audio' && (entry.thumbnailUrl || allowOriginal))
+    return (
+      <AudioThumbnail
+        key={thumbnailSource(entry, thumbnailVersion)}
+        entry={entry}
+        siblings={siblings}
+        nearby={nearby}
+        thumbnailVersion={thumbnailVersion}
+        onRatio={onRatio}
+      />
+    )
 
+  const documentEntry = !entry.thumbnailUrl && allowOriginal && browserDocument(entry) ? entry : undefined
+  const rules = documentType(entry.name) === 'archiveCover' ? coverRules : undefined
   let source: string
   if (entry.thumbnailUrl) {
-    const thumbnail = new URL(entry.thumbnailUrl)
-    if (thumbnailVersion) thumbnail.searchParams.set('profile', thumbnailVersion)
-    if (entry.scan !== undefined) thumbnail.searchParams.set('v', String(entry.scan))
-    else if (entry.size !== undefined || entry.modified !== undefined) {
-      thumbnail.searchParams.set('v', (entry.size ?? '') + ':' + (entry.modified ?? ''))
-    }
-    source = thumbnail.href
-  } else if (allowOriginal && mediaKind(entry.name) === 'video') {
+    source = thumbnailSource(entry, thumbnailVersion, rules)
+  } else if (allowOriginal && video && !entry.directMedia && !isPlaylist(entry)) {
     return <RemoteFrame key={entry.url + entry.modified} entry={entry} onRatio={onRatio} />
-  } else if (allowOriginal && mediaKind(entry.name) === 'image') {
+  } else if (documentEntry || (allowOriginal && mediaKind(entry) === 'image')) {
     source = entry.url
   } else {
     return <FileIcon entry={entry} />
   }
-  if (failedSource === source) return <FileIcon entry={entry} />
+  const key = documentEntry ? JSON.stringify(['document', photoKey(documentEntry), rules]) : source
+  if (failedSource === key) return <FileIcon entry={entry} />
   return (
     <>
-      {entry.thumbnailUrl ? (
-        <LocalThumbnail
+      {entry.thumbnailUrl || documentEntry ? (
+        <CachedThumbnail
           source={source}
+          documentEntry={documentEntry}
+          rules={rules}
+          cacheKey={key}
           video={video}
           priority={nearby}
           loaded={(img) => {
@@ -238,7 +259,7 @@ export function Thumbnail({
             imageReady(img, onRatio)
           }}
           failed={() => {
-            setFailedSource(source)
+            setFailedSource(key)
             onRatio?.(0)
           }}
         />
@@ -259,7 +280,7 @@ export function Thumbnail({
           }}
         />
       )}
-      {video && <VideoBadge url={entry.url} duration={duration} />}
+      {video && <VideoBadge entry={entry} duration={duration} />}
     </>
   )
 }
@@ -282,7 +303,7 @@ function typeName(entry: Entry) {
 }
 
 // Keep each folder's files together, including when several branches are expanded.
-export function groupForMasonry(rows: TreeRow[], allowOriginal: boolean) {
+export function groupForMasonry(rows: TreeRow[], allowOriginal: boolean, place?: Place) {
   const folders: TreeRow[] = []
   const albums = new Map<string | undefined, { blocks: TreeRow[][]; other: TreeRow[] }[]>()
   let photos: TreeRow[] = []
@@ -311,12 +332,13 @@ export function groupForMasonry(rows: TreeRow[], allowOriginal: boolean) {
     // source directory even when displaying the matches at the same level.
     const previous = photos[0] ?? other[0]
     if (previous && previous.siblings !== row.siblings) finishAlbum()
-    if (row.entry.directory) {
+    if (row.entry.directory || isArchive(place, row.entry)) {
       folders.push(row)
       continue
     }
-    const kind = allowOriginal && mediaKind(row.entry.name)
-    if (row.entry.thumbnailUrl || kind === 'image' || kind === 'video') {
+    const kind = allowOriginal && !row.entry.directMedia && !isPlaylist(row.entry) && mediaKind(row.entry)
+    if (row.entry.thumbnailUrl || kind === 'image' || kind === 'video' || kind === 'audio' ||
+        (allowOriginal && browserDocument(row.entry))) {
       photos.push(row)
     } else other.push(row)
   }
@@ -343,7 +365,6 @@ export function Files({
   onOpen,
   onMenu,
   onToggle,
-  renderStar,
 }: {
   order: FileOrder
   place: Place
@@ -360,9 +381,8 @@ export function Files({
   selected: string | null
   onSelect: (row: TreeRow) => void
   onOpen: (row: TreeRow) => void
-  onMenu: (target: { row: TreeRow; x: number; y: number }) => void
+  onMenu: (target: FileMenuTarget) => void
   onToggle: (row: TreeRow) => void
-  renderStar: (entry: Entry) => React.ReactNode
 }) {
   const cards = layout !== 'list'
   const masonry = layout === 'masonry'
@@ -383,6 +403,7 @@ export function Files({
     screens,
   )
   const nearby = useThumbnailWindow(container, view.visible, layout, screens)
+  const preloadCovers = screens > 0 && (!networkPlace(place) || browsing.network)
   function move(current: HTMLButtonElement, key: string) {
     const buttons = Array.from(
       container.current!.querySelectorAll<HTMLButtonElement>('[data-entry-url]'),
@@ -427,10 +448,7 @@ export function Files({
           ? [...row.parents, entry].map((p) => p.name).join(' / ')
           : entry.name,
       onContextMenu: (event: MouseEvent<HTMLButtonElement>) => {
-        event.preventDefault()
-        event.currentTarget.focus({ preventScroll: true })
-        const box = event.currentTarget.getBoundingClientRect()
-        onMenu({ row, x: event.clientX || box.left, y: event.clientY || box.bottom })
+        onMenu({ row, ...menuPosition(event) })
       },
       onClick: (event: MouseEvent<HTMLButtonElement>) =>
         event.detail > 1 ? onOpen(row) : onSelect(row),
@@ -483,6 +501,7 @@ export function Files({
         <MasonryBlock
           rows={band.items}
           columns={columns}
+          maxHeight={band.maxHeight}
           ratios={view.layouts.get(band.items)}
           nearby={nearby}
           waitForPrevious={firstPending >= 0 && i > view.start + firstPending}
@@ -502,13 +521,14 @@ export function Files({
               >
                 <Thumbnail
                   entry={row.entry}
+                  siblings={row.siblings}
                   thumbnailVersion={thumbnailVersion}
+                  coverRules={browsing.coverRules}
                   nearby={nearby.get(row.entry.url)}
                   allowOriginal={allowOriginalThumbnails}
                   onRatio={onRatio}
                 />
               </button>
-              {renderStar(row.entry)}
             </div>
           )}
         />
@@ -517,16 +537,14 @@ export function Files({
       return (
         <div className="masonry-other">
           {band.items.map((row) => (
-            <div key={row.entry.url} className="other-wrap">
-              <button
-                {...buttonProps(row)}
-                aria-label={row.entry.name}
-                className={selected === row.entry.url ? 'selected' : undefined}
-              >
-                <FileIcon entry={row.entry} />
-              </button>
-              {renderStar(row.entry)}
-            </div>
+            <button
+              key={row.entry.url}
+              {...buttonProps(row)}
+              aria-label={row.entry.name}
+              className={selected === row.entry.url ? 'selected' : undefined}
+            >
+              <FileIcon entry={row.entry} />
+            </button>
           ))}
         </div>
       )
@@ -540,15 +558,19 @@ export function Files({
           {branchStatus(band.parent)}
         </div>
       )
-    if (band.type === 'grid')
+    if (band.type === 'grid') {
+      // The virtual window is known before the intersection observer runs.
+      // Warm covers can be restored even while fast scrolling defers new reads.
+      const inWindow = view.priority(i) >= 0
       return (
         <div
           className="grid-band"
           style={{ gridTemplateColumns: 'repeat(' + view.gridColumns + ', minmax(0,1fr))' }}
         >
-          {band.items.map(renderRow)}
+          {band.items.map((row) => renderRow(row, inWindow))}
         </div>
       )
+    }
     return renderRow(band.items[0])
   }
   function branchStatus(row: TreeRow) {
@@ -571,18 +593,22 @@ export function Files({
       </div>
     )
   }
-  function renderRow(row: TreeRow) {
+  function renderRow(row: TreeRow, inWindow = false) {
     const { entry, parents, branch } = row
     const expanded = !!branch?.open
     const active = selected === entry.url
-    const cover = entry.directory && cards ? browsing.cover : 'off'
+    const archive = isArchive(place, entry)
+    const cover = cards && (entry.directory || archive) ? browsing.cover : 'off'
+    const proximity = nearby.get(entry.url)
+    const load = preloadCovers || proximity === 'visible' ? proximity : undefined
     const art = cover !== 'off' && (
       <FolderCover
         key={entry.url + (entry.scan ?? entry.modified)}
         entry={entry}
         place={place}
-        visible={nearby.get(entry.url) === 'visible'}
+        priority={load ?? (inWindow ? 'cached' : undefined)}
         mode={cover}
+        rules={browsing.coverRules}
         profile={thumbnailVersion}
       />
     )
@@ -612,8 +638,10 @@ export function Files({
                   <span className="thumbnail">
                     <Thumbnail
                       entry={entry}
+                      siblings={row.siblings}
                       thumbnailVersion={thumbnailVersion}
-                      nearby={nearby.get(entry.url)}
+                      coverRules={browsing.coverRules}
+                      nearby={archive ? undefined : nearby.get(entry.url)}
                       allowOriginal={allowOriginalThumbnails}
                     />
                   </span>
@@ -642,7 +670,6 @@ export function Files({
                 </>
               ))}
           </button>
-          {!entry.directory && renderStar(entry)}
         </div>
         {!cards && branchStatus(row)}
       </div>

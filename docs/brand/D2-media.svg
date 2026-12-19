@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" role="img">
+  <title>View · D2 双色媒体</title>
+  <defs>
+    <linearGradient id="blue" x1=".4" x2=".56" y2="1">
+      <stop stop-color="#079eff"/><stop offset="1" stop-color="#103ae3"/>
+    </linearGradient>
+    <linearGradient id="red" x1=".4" x2=".62" y2="1">
+      <stop stop-color="#ff7642"/><stop offset="1" stop-color="#f32f20"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#blue)" d="M4 30q0-16 16-16h21c7 0 9 1.5 14 7.5l4 5Q62 30 68.5 30l-10 84H20q-16 0-16-16Z"/>
+  <path fill="url(#red)" d="M75.5 30h33q16 0 16 16v52q0 16-16 16H65.5Z"/>
+  <g transform="translate(1.5,7)">
+    <circle fill="#fff" cx="43" cy="44" r="7.8"/>
+    <path fill="#fff" d="M11.5 74 24 55q3.3-4.8 6.6 0l8 12 3.5-5q3-4.3 6 0l7.4 12q2.7 4.5-3 4.5H14.4q-5.8 0-2.9-4.5Z"/>
+  </g>
+  <g transform="translate(1.6,5)">
+    <path fill="#fff" d="M82 54c0-3.8 3-5.7 6.35-3.7l22 13.5c3 1.8 3 5.6 0 7.4l-22 13.5C85 86.7 82 84.8 82 81Z"/>
+  </g>
+</svg>

@@ -7,6 +7,7 @@ import type { Entry, Place } from '../sources'
 import type { FavoriteRow } from './Favorites'
 import { readableSize } from './Files'
 import { prepareWorker } from '../sources/davSession'
+import { appIcons } from '../settings/appIcons'
 
 type Saved = { id: string; name: string; size: number; time: number; fileId?: string }
 
@@ -27,7 +28,8 @@ async function cacheApplication() {
   const model = ['config.min.json', 'model.json', 'group1-shard1of1.bin'].map(
     (name) => 'models/standard_v3_3/' + name,
   )
-  const urls = [...assets, ...model, 'index.html', 'view-runtime.json'].map(
+  const icons = Object.values(appIcons).map(({ src }) => src)
+  const urls = [...assets, ...model, ...icons, 'index.html', 'view-runtime.json'].map(
     (name) => new URL(name, root).href,
   )
   const previous = new Set((await cache.keys()).map((request) => request.url))
@@ -35,8 +37,7 @@ async function cacheApplication() {
     (url) =>
       !previous.has(url) ||
       url === root.href + 'index.html' ||
-      url === root.href + 'view-runtime.json' ||
-      url === root.href + 'assets/libarchive.wasm',
+      url === root.href + 'view-runtime.json',
   )
   await cache.addAll(missing.map((url) => new Request(url, { cache: 'reload' })))
   for (const old of await cache.keys()) if (!urls.includes(old.url)) await cache.delete(old)

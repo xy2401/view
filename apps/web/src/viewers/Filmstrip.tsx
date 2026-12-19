@@ -78,8 +78,9 @@ export function Filmstrip({
           >
             <Thumbnail
               entry={entry}
+              siblings={entries}
               nearby="visible"
-              allowOriginal={mediaKind(entry.name) === 'image' || entry.url.startsWith('blob:')}
+              allowOriginal={mediaKind(entry) === 'image' || entry.url.startsWith('blob:')}
             />
           </button>
         ))}

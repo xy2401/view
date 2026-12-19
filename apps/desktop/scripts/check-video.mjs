@@ -4,12 +4,12 @@ import { copyFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app, net, protocol } from 'electron'
-import sharp from 'sharp'
-import { createVideoDecoder } from '../src/main/video-decoder.mjs'
+import { createMediaService, runtimePath } from '../src/main/native-media.mjs'
 import { createAssetHandler, fileResponse } from '../src/main/protocols.mjs'
 import { openLibrary } from '../src/main/library.mjs'
-import { encodeThumbnail } from '../src/main/render-thumbnail.mjs'
+import { encodeVideoFrame, readImageDimensions } from '../src/main/render-thumbnail.mjs'
 import { createThumbnailCache } from '../src/main/thumbnail-cache.mjs'
+import { fixturePath } from '../../../tests/paths.mjs'
 
 const dir = process.argv[2]
 assert.ok(dir && path.isAbsolute(dir), 'Invoke via pnpm test:video')
@@ -27,7 +27,7 @@ protocol.registerSchemesAsPrivileged(
   })),
 )
 const web = fileURLToPath(new URL('../../web/dist/', import.meta.url))
-const decoder = createVideoDecoder()
+const decoder = createMediaService(runtimePath(false))
 let renders = 0
 let cache
 app
@@ -35,15 +35,14 @@ app
   .then(async () => {
     const library = await openLibrary(path.join(dir, 'locations.json'))
     const clip = path.join(dir, '示例 #1.webm')
-    await copyFile(new URL('../../../tests/browser/fixtures/seek.webm', import.meta.url), clip)
+    await copyFile(fixturePath('video.webm'), clip)
     const { file } = await library.openFile(clip)
     assert.equal(file.thumbnailUrl, file.url + '?thumbnail=1')
     cache = createThumbnailCache({
       directory: path.join(dir, 'thumbs'),
       generate: async (filename, settings) => {
         renders++
-        const buffer = await decoder.capture(library.fileUrl(filename), settings.size)
-        return buffer && { ...(await encodeThumbnail(buffer.bytes, settings)), duration: buffer.duration }
+        return encodeVideoFrame(await decoder.capture(filename, undefined, settings.size), settings)
       },
     })
     protocol.handle('view-app', createAssetHandler(web, net))
@@ -58,7 +57,7 @@ app
     const duration = Number(response.headers.get('X-Video-Duration'))
     assert(duration > 2 && duration < 4)
     const data = Buffer.from(await response.arrayBuffer())
-    const { width, height } = await sharp(data).metadata()
+    const { width, height } = await readImageDimensions(data)
     assert.deepEqual([width, height], [48, 32])
     const source = await library.resolveUrl(file.url)
     assert.deepEqual(await cache.dimensions(library.thumbnailRoot(source), [source]), [{ width, height }])
@@ -77,7 +76,7 @@ app
   )
 
 function finish(code) {
-  decoder.close()
+  void decoder.dispose()
   cache?.close()
   app.exit(code)
 }

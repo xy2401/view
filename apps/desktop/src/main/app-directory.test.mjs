@@ -1,13 +1,12 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { test } from 'node:test'
 import { createAppDirectory, defaultAppDirectory } from './app-directory.mjs'
+import { testDirectory, testRoot } from '../../../../tests/paths.mjs'
 
 async function fixture(t) {
-  const base = await mkdtemp(path.join(tmpdir(), 'view2401-directory-'))
-  t.after(() => rm(base, { recursive: true, force: true }))
+  const base = await testDirectory('directory', t)
   const home = path.join(base, 'view2401')
   const parent = path.join(base, '测试 资料库')
   await mkdir(parent)
@@ -17,11 +16,11 @@ async function fixture(t) {
 test('desktop data uses view2401 by default and respects explicit Electron profiles', () => {
   const app = {
     commandLine: { getSwitchValue: () => '' },
-    getPath: () => tmpdir(),
+    getPath: () => testRoot,
   }
   assert.equal(path.basename(defaultAppDirectory(app)), 'view2401')
-  app.commandLine.getSwitchValue = () => tmpdir()
-  assert.equal(defaultAppDirectory(app), path.resolve(tmpdir()))
+  app.commandLine.getSwitchValue = () => testRoot
+  assert.equal(defaultAppDirectory(app), path.resolve(testRoot))
 })
 
 test('selecting a parent only creates its view2401 child on save and switches on restart', async (t) => {

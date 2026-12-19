@@ -3,7 +3,10 @@ import { open, realpath, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { thumbnailPolicy } from './thumbnail-settings.mjs'
-import { isVideo, supportsThumbnail } from '../sharing/thumbnail-types.mjs'
+import { coverCandidates, coverRules } from '../sharing/cover-rules.mjs'
+import { isAudio, isRaster, isTsVideo, isVideo, supportsThumbnail } from '../sharing/thumbnail-types.mjs'
+import { documentType, isDocument } from '../sharing/document-types.mjs'
+import { archiveImageHeader } from '../sharing/archive-folder.mjs'
 import {
   cacheFiles,
   initializeDatabase,
@@ -15,6 +18,11 @@ import {
 
 function profileFor({ format, size, quality }) {
   return [format, size, quality].join('-')
+}
+
+function pageKey(relative, member) {
+  // A relative path on disk can never start with a slash.
+  return member ? '/' + JSON.stringify([relative, member]) : relative
 }
 
 const maxOpenDatabases = 8
@@ -38,6 +46,12 @@ function validImage(value) {
     value.data.length > 0 &&
     ['image/jpeg', 'image/png', 'image/webp', 'image/avif'].includes(value.mime)
   )
+}
+
+function validThumbnail(value, filename) {
+  return validImage(value) ||
+    (value?.mime === 'application/octet-stream' && value.data?.length === 0 &&
+      (isAudio(filename) || !!documentType(filename)))
 }
 
 async function stampOf(filename) {
@@ -91,6 +105,7 @@ export function createThumbnailCache({
       if (job.root !== root) continue
       waiting.delete(job)
       pending.delete(job.key)
+      job.controller?.abort()
       // An active decoder may still finish. render() drops results without consumers.
       for (const finish of job.clients) finish(null)
     }
@@ -160,23 +175,29 @@ export function createThumbnailCache({
   // don't have to wait behind the much slower thumbnail encoder queue.
   const readers = []
   let reading = 0
-  async function readSize(root, filename, fresh, writes) {
+  async function readSize(root, target, fresh, writes, archives, signal) {
     if (reading >= 6) await new Promise((resolve) => readers.push(resolve))
     else reading++
     try {
-      if (!fresh() || !filename || !supportsThumbnail(filename)) return null
-      const source = await checkedSource(root, filename)
+      const filename = target?.file ?? target
+      const member = target?.path
+      if (!fresh() || !filename || !supportsThumbnail(member ?? filename)) return null
+      if (member && !archives.has(filename)) archives.set(filename, checkedSource(root, filename, signal))
+      const source = await (member ? archives.get(filename) : checkedSource(root, filename, signal))
       if (!source || !fresh()) return null
-      const { relative, sourceStamp: stamp } = source
+      const { sourceStamp: stamp } = source
+      const relative = pageKey(source.relative, member)
       const cached = withDatabase(root, (db) =>
         db
           .prepare('SELECT width, height FROM dimensions WHERE path = ? AND stamp = ?')
           .get(relative, stamp),
       )
       if (validSize(cached)) return { width: cached.width, height: cached.height }
-      if (isVideo(filename)) return null
-      const size = await probe(filename)
-      if (!validSize(size) || !fresh() || (await stampOf(filename)) !== stamp) return null
+      if (!isRaster(member ?? filename)) return null
+      const input = member ? await archiveImageHeader(target, signal) : filename
+      if (!input || !fresh()) return null
+      const size = await probe(input)
+      if (!validSize(size) || !fresh() || (!member && (await stampOf(filename)) !== stamp)) return null
       writes.push({ relative, stamp, ...size })
       return size
     } catch {
@@ -188,8 +209,8 @@ export function createThumbnailCache({
   }
 
   async function render(job) {
-    const thumb = await generate(job.filename, job.settings)
-    if (closed || !job.clients.size || !validImage(thumb)) return null
+    const thumb = await generate(job.filename, job.settings, job.member, job.controller?.signal)
+    if (closed || !job.clients.size || !validThumbnail(thumb, job.member ?? job.filename)) return null
     if ((await stampOf(job.filename)) !== job.sourceStamp || closed || !job.clients.size)
       return null
     // A slow request from before a settings change must not overwrite the new image.
@@ -275,8 +296,8 @@ export function createThumbnailCache({
       for (const file of files) rmSync(file.filename, { force: true })
     },
     // A cover references existing thumbnail rows. Only the ordered choices
-    // and counts need their own row, invalidated by a directory change.
-    async cover(root, dir, signal, readDirectory = () => readdir(dir, { withFileTypes: true })) {
+    // and counts change when the directory or the filename preferences change.
+    async cover(root, dir, signal, { rules, readDirectory = () => readdir(dir, { withFileTypes: true }) } = {}) {
       if (closed || retired.has(root) || signal?.aborted) return null
       const relative = path.relative(root, dir)
       if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
@@ -284,11 +305,12 @@ export function createThumbnailCache({
       if (!versions.has(root)) versions.set(root, 0)
       const version = versions.get(root)
       const fresh = () => !closed && !signal?.aborted && version === versions.get(root)
+      const preferences = coverRules(rules)
       async function stamp() {
         if ((await realpath(dir)) !== dir) return null
         const info = await stat(dir, { bigint: true })
         if (!info.isDirectory()) return null
-        return [info.dev, info.ino, info.mtimeNs, info.ctimeNs].join(':')
+        return ['cover-3', info.dev, info.ino, info.mtimeNs, info.ctimeNs, preferences].join(':')
       }
       const before = await stamp()
       if (!before || !fresh()) return null
@@ -312,19 +334,28 @@ export function createThumbnailCache({
       }
       const files = await readDirectory()
       if (!fresh()) return null
-      const photos = [],
-        clips = []
+      const photos = [], clips = [], tracks = [], documents = [], archives = []
       for (const file of files) {
         if (!file.isFile() || !supportsThumbnail(file.name)) continue
-        if (isVideo(file.name)) clips.push(file.name)
+        if (/\.ts$/i.test(file.name) && !(await isTsVideo(path.join(dir, file.name)))) continue
+        if (isAudio(file.name)) tracks.push(file.name)
+        else if (isVideo(file.name)) clips.push(file.name)
+        else if (documentType(file.name) === 'archiveCover') archives.push(file.name)
+        else if (isDocument(file.name)) documents.push(file.name)
         else photos.push(file.name)
       }
-      const names = photos.length ? photos : clips
       const order = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+      const album = tracks.length && !clips.length
+      const candidates = !photos.length && !clips.length && !tracks.length ? [...documents, ...archives] : photos
+      const fallback = album ? tracks.sort(order.compare).slice(0, 3)
+        : photos.length ? [] : clips.sort(order.compare)
       const value = {
         images: photos.length,
         videos: clips.length,
-        names: names.sort(order.compare).slice(0, 4),
+        ...(tracks.length ? { audio: tracks.length } : {}),
+        ...(documents.length ? { documents: documents.length } : {}),
+        ...(archives.length ? { archives: archives.length } : {}),
+        names: coverCandidates(candidates.sort(order.compare), preferences, fallback),
       }
       if ((await stamp()) !== before || !fresh()) return null
       if (
@@ -343,9 +374,16 @@ export function createThumbnailCache({
       const fresh = () =>
         !closed && !retired.has(root) && !signal?.aborted && versions.get(root) === version
       const writes = []
+      // A batch of comic pages shares the same archive version checks.
+      const archives = new Map()
       const result = await Promise.all(
-        filenames.map((filename) => readSize(root, filename, fresh, writes)),
+        filenames.map((filename) => readSize(root, filename, fresh, writes, archives, signal)),
       )
+      for (const [file, pending] of archives) {
+        const source = await pending
+        if (source && (!fresh() || (await stampOf(file).catch(() => null)) !== source.sourceStamp))
+          return filenames.map(() => null)
+      }
       if (!fresh()) return filenames.map(() => null)
       // A single commit per group, independent of size, quality and encoder.
       if (
@@ -356,13 +394,19 @@ export function createThumbnailCache({
       }
       return result
     },
-    async get(root, filename, signal, { preview = 0, priority = 1, warm = false } = {}) {
+    async get(root, filename, signal, { preview = 0, priority = 1, warm = false, member, cachedOnly = false, rules } = {}) {
       const source = await checkedSource(root, filename, signal)
       if (!source) return null
-      const { relative, sourceStamp } = source
+      const { sourceStamp } = source
+      // The page has its own cache key but the stamp belongs to the archive on disk.
+      const relative = pageKey(source.relative, member)
       const settings = preview ? { size: preview, format: 'webp', quality: 87 } : getSettings()
-      const kind = preview ? 'preview' : isVideo(filename) ? 'video' : 'image'
-      const stamp = [kind, profileFor(settings), sourceStamp].join(':')
+      const name = member ?? filename
+      const kind = preview ? 'preview' : isVideo(name) ? 'video-native' : isAudio(name) ? 'audio'
+        : documentType(name) ? 'document' : 'image'
+      const preferences = documentType(name) === 'archiveCover' ? coverRules(rules) : undefined
+      const stamp = [kind, profileFor(settings), sourceStamp].join(':') +
+        (preferences === undefined ? '' : ':' + preferences)
       const key = JSON.stringify([root, relative, stamp])
       let job = pending.get(key)
       if (job) job.priority = Math.min(priority, job.priority)
@@ -373,8 +417,8 @@ export function createThumbnailCache({
             // A folder build only checks validity. Skip the blob read and preserve LRU order.
             if (warm)
               return db.prepare(
-                'SELECT 1 FROM thumbnails WHERE path = ? AND stamp = ? AND length(data) > 0',
-              ).get(relative, stamp)
+                "SELECT 1 FROM thumbnails WHERE path = ? AND stamp = ? AND (length(data) > 0 OR (? = 1 AND mime = 'application/octet-stream'))",
+              ).get(relative, stamp, Number(kind === 'audio' || kind === 'document'))
             const row = db
               .prepare('SELECT mime, data, used, duration FROM thumbnails WHERE path = ? AND stamp = ?')
               .get(relative, stamp)
@@ -384,19 +428,23 @@ export function createThumbnailCache({
             return row
           })
         if (warm && hit) return 'skipped'
-        if (validImage(hit)) {
+        if (validThumbnail(hit, name)) {
           stats.hits++
           return thumbnailData(hit)
         }
+        // A quick-preview list must never start inflating all the pages of a cold archive.
+        if (cachedOnly) return null
         if (!preview && !warm) stats.misses++
         job = {
           key,
           root,
           filename,
+          member,
+          controller: kind === 'document' || member ? new AbortController() : undefined,
           relative,
           stamp,
           sourceStamp,
-          settings,
+          settings: preferences === undefined ? settings : { ...settings, coverRules: preferences },
           preview,
           priority,
           clients: new Set(),
@@ -409,11 +457,16 @@ export function createThumbnailCache({
           signal?.removeEventListener('abort', cancel)
           job.clients.delete(finish)
           // A foreground viewer can still display an image after a failed disk write.
-          resolve(warm ? (value && job.stored ? 'generated' : null) : value)
+          if (!warm) resolve(value)
+          else if (!value || !job.stored) resolve(null)
+          else resolve(value.data.length ? 'generated' : 'skipped')
         }
         const cancel = () => {
           finish(null)
-          if (!job.clients.size && waiting.delete(job)) pending.delete(key)
+          if (!job.clients.size && (waiting.delete(job) || job.controller)) {
+            job.controller?.abort()
+            if (pending.get(key) === job) pending.delete(key)
+          }
         }
         job.clients.add(finish)
         signal?.addEventListener('abort', cancel, { once: true })
@@ -434,6 +487,7 @@ export function createThumbnailCache({
     close() {
       closed = true
       for (const job of pending.values()) {
+        job.controller?.abort()
         for (const finish of job.clients) finish(null)
       }
       waiting.clear()

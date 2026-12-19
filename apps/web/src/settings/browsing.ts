@@ -1,3 +1,5 @@
+import { coverRules, defaultCoverRules } from '../../../desktop/src/sharing/cover-rules.mjs'
+
 export const commands = {
   expand: ['放大预览或返回', 'Space'],
   actual: ['原始尺寸', '1'],
@@ -23,6 +25,7 @@ export type Browsing = {
   network: boolean
   children: boolean
   cover: 'off' | 'first' | 'four'
+  coverRules: string
 }
 
 export const browsingDefaults: Browsing = {
@@ -36,6 +39,7 @@ export const browsingDefaults: Browsing = {
   network: false,
   children: false,
   cover: 'first',
+  coverRules: defaultCoverRules,
 }
 // F is reserved for preview fullscreen.
 export const photoKeys = ['Space', ...'0123456789ABCDEGHIJKLMNOPQRSTUVWXYZ']
@@ -56,6 +60,7 @@ export function readBrowsing(raw?: Partial<Browsing>): Browsing {
   }
   if (raw.warm && ['off', 'smart', 'idle'].includes(raw.warm)) prefs.warm = raw.warm
   if (raw.cover && ['off', 'first', 'four'].includes(raw.cover)) prefs.cover = raw.cover
+  prefs.coverRules = coverRules(raw.coverRules)
   if (
     raw.keys &&
     commandNames.every((k) => validKey(raw.keys![k])) &&

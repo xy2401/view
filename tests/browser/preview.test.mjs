@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { channel } from 'node:diagnostics_channel'
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { startSharing } from '../../apps/desktop/src/sharing/server.mjs'
+import { fixturePath, testDirectory } from '../paths.mjs'
 
 const webRoot = fileURLToPath(new URL('../../apps/web/dist/', import.meta.url))
-const fixtures = new URL('./fixtures/magika/', import.meta.url)
 const key = randomUUID()
 const pdf = 'document.jpg'
 const image = 'photo'
@@ -20,9 +19,9 @@ const modelDir = '/models/standard_v3_3/'
 let browser, folder, server, origin
 
 before(async () => {
-  folder = await mkdtemp(join(tmpdir(), 'view-browser-'))
-  await copyFile(new URL('magika_test.pdf', fixtures), join(folder, pdf))
-  await copyFile(new URL('magika_test.png', fixtures), join(folder, image))
+  folder = await testDirectory('browser')
+  await copyFile(fixturePath('sample.pdf'), join(folder, pdf))
+  await copyFile(fixturePath('sample.png'), join(folder, image))
   await mkdir(join(folder, 'notes', 'sub'), { recursive: true })
   await writeFile(join(folder, 'notes', 'guide.md'), [
     '# Reading notes', '', '**Hello**', '',
@@ -81,6 +80,57 @@ async function openFolder(t) {
   return { page, responses }
 }
 
+test('full-window settings track real edits and guard back, escape and grouped resets', async (t) => {
+  const { page } = await openFolder(t)
+  page.setDefaultTimeout(5000)
+  const settings = page.getByRole('dialog', { name: '设置', exact: true })
+  const button = (name) => settings.getByRole('button', { name, exact: true })
+  const unsaved = page.getByRole('dialog', { name: '有未保存的更改' })
+  const open = page.getByRole('button', { name: '设置', exact: true })
+  await open.click()
+  assert.deepEqual(await settings.boundingBox(), { x: 0, y: 0, ...page.viewportSize() })
+  assert(await page.evaluate(() => !document.fullscreenElement))
+  assert.equal(await button('保存设置').count(), 0)
+  await button('视频与音频').click()
+  const toggle = settings.getByRole('switch', { name: '视频自动播放' })
+  await toggle.click()
+  await button('保存设置').waitFor()
+  await toggle.click()
+  assert.equal(await button('保存设置').count(), 0)
+  await toggle.click()
+  await button('媒体流与字幕').click()
+  await button('恢复本页默认值').click()
+  await button('视频与音频').click()
+  assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+  await page.keyboard.press('Escape')
+  await unsaved.waitFor()
+  await page.keyboard.press('Escape')
+  await unsaved.waitFor({ state: 'hidden' })
+  assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+  await button('返回浏览').click()
+  await unsaved.getByRole('button', { name: '放弃更改' }).click()
+  await open.click()
+  await button('视频与音频').click()
+  assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+  await page.keyboard.press('Control+f')
+  assert(await settings.getByLabel('查找设置').evaluate((node) => node === document.activeElement))
+  await page.keyboard.type('Markdown')
+  const mode = settings.getByLabel('Markdown 默认打开方式')
+  await mode.selectOption('source')
+  await mode.selectOption('preview')
+  assert.equal(await button('保存设置').count(), 0)
+  await mode.selectOption('hex')
+  await button('返回浏览').click()
+  await unsaved.getByRole('button', { name: '保存并返回' }).click()
+  await settings.waitFor({ state: 'hidden' })
+  await open.click()
+  await button('默认预览').click()
+  assert.equal(await mode.inputValue(), 'hex')
+  await button('恢复本页默认值').click()
+  await page.keyboard.press('Control+s')
+  await settings.waitFor({ state: 'hidden' })
+})
+
 test('settings preserve the current folder, apply viewer preferences, and support search and reset', async (t) => {
   const { page } = await openFolder(t)
   page.setDefaultTimeout(6000)
@@ -121,11 +171,12 @@ test('settings preserve the current folder, apply viewer preferences, and suppor
   await open.click()
   assert.equal(await settings.getByLabel('网格缩放').inputValue(), '150')
   await button('恢复全部默认值').click()
+  await page.getByRole('dialog', { name: '恢复全部默认值' }).getByRole('button', { name: '恢复默认值' }).click()
   await button('保存设置').click()
   await page.setViewportSize({ width: 360, height: 740 })
   await open.click()
   assert.equal(await settings.getByLabel('网格缩放').inputValue(), '100')
-  await button('默认预览').click()
+  await settings.getByLabel('设置分类').selectOption({ label: '默认预览' })
   assert.equal(await settings.getByLabel('Markdown 默认打开方式').inputValue(), 'preview')
   assert(await settings.evaluate((node) => node.scrollWidth <= node.clientWidth))
   await page.keyboard.press('Escape')
@@ -194,11 +245,16 @@ test('X hides the entire pane, keeps selection and differs from leaving enlarged
   const width = (await main.boundingBox()).width
   await file.click()
   await assertDecodedPng(page, image)
+  const toggleX = (await toggle.boundingBox()).x
   await close.click()
   assert(await pane.isHidden())
   assert(await page.getByRole('separator', { name: '调整预览宽度' }).isHidden())
   assert((await main.boundingBox()).width > width)
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
+  const fullscreen = page.locator('.topbar').getByRole('button', { name: '预览全屏' })
+  await fullscreen.waitFor()
+  assert((await fullscreen.boundingBox()).x < toggleX)
+  assert.equal((await toggle.boundingBox()).x, toggleX)
   assert.equal(await file.getAttribute('aria-pressed'), 'true')
   assert(await file.evaluate((node) => node === document.activeElement))
 
@@ -373,8 +429,8 @@ test('inline identification can retry a failed sample and stops when switching f
 })
 
 test('static Web decodes a mislabeled CORS image and still embeds a correctly labeled non-CORS image', async (t) => {
-  const png = await readFile(new URL('magika_test.png', fixtures))
-  const video = await readFile(new URL('./fixtures/seek.webm', import.meta.url))
+  const png = await readFile(fixturePath('sample.png'))
+  const video = await readFile(fixturePath('video.webm'))
   const requests = []
   const files = createServer((req, res) => {
     const { url, headers } = req

@@ -6,6 +6,14 @@ type SaveWindow = Window & {
   showSaveFilePicker?: (options: { suggestedName: string }) => Promise<FileSystemFileHandle>
 }
 
+export function downloadLabel(entry: Entry) {
+  if (entry.directory) return
+  if (entry.bookRoot) return '下载 EPUB'
+  if (entry.archiveMember) return '提取文件'
+  if (entry.pickedFromDisk || /^(view-file|file):/i.test(entry.url)) return
+  return '下载原文件'
+}
+
 export async function saveOriginal(entry: Entry, signal: AbortSignal) {
   if (window.viewDesktop && entry.url.startsWith('view-file:'))
     return window.viewDesktop.downloadFile(entry.url)
@@ -57,10 +65,11 @@ export async function saveOriginal(entry: Entry, signal: AbortSignal) {
 }
 
 export function DownloadButton({ entry, showLabel }: { entry: Entry; showLabel?: boolean }) {
-  const label = entry.bookRoot ? '下载 EPUB' : '下载原文件'
+  const label = downloadLabel(entry)
   const request = useRef<AbortController | null>(null)
   const [busy, setBusy] = useState(false)
   const [failed, setFailed] = useState(false)
+  if (!label) return null
   async function download() {
     if (request.current) return request.current.abort()
     const controller = new AbortController()

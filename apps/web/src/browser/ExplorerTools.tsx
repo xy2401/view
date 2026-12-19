@@ -265,10 +265,10 @@ export function ExplorerTools({
                 autoComplete="off"
                 placeholder={
                   desktop
-                    ? '输入文件夹路径、HTTP 目录或书架地址'
+                    ? '输入文件夹路径、播放地址（M3U8、MOV）、HTTP 目录或书架地址'
                     : hosted
                       ? '输入已共享的目录地址'
-                      : '输入 HTTP、WebDAV 或书架地址'
+                      : '输入 HTTP、WebDAV、播放地址（M3U8、MOV）或书架地址'
                 }
                 value={draft ?? address}
                 onFocus={(e) => {
@@ -381,18 +381,6 @@ export function ExplorerTools({
         )}
       </div>
       <div className="toolbar-end">
-        {canPreview && (
-          <button
-            className="icon-btn"
-            aria-label="预览栏"
-            title={preview ? '关闭预览栏' : '打开预览栏'}
-            aria-expanded={preview}
-            onClick={onPreview}
-          >
-            <PanelRight />
-          </button>
-        )}
-        {showPreviewFullscreen && <FullscreenButton scope="preview" />}
         <div className="app-actions">
           <FullscreenButton scope="app" />
           <button
@@ -406,6 +394,18 @@ export function ExplorerTools({
             <span>设置</span>
           </button>
         </div>
+        {showPreviewFullscreen && <FullscreenButton scope="preview" />}
+        {canPreview && (
+          <button
+            className="icon-btn"
+            aria-label="预览栏"
+            title={preview ? '关闭预览栏' : '打开预览栏'}
+            aria-expanded={preview}
+            onClick={onPreview}
+          >
+            <PanelRight />
+          </button>
+        )}
       </div>
     </header>
   )
@@ -413,6 +413,7 @@ export function ExplorerTools({
 
 export function FolderPreview({
   place,
+  coverRules,
   openChild,
   playFolder,
   name,
@@ -426,6 +427,7 @@ export function FolderPreview({
   onClose,
 }: {
   place?: Place
+  coverRules: string
   openChild: (entry: Entry) => void
   playFolder: (items: Entry[]) => void
   name?: string
@@ -441,7 +443,7 @@ export function FolderPreview({
   const [depth, setDepth] = useState(1)
   return (
     <div className="preview-content">
-      <header className="pane-heading">
+      <header className="pane-heading preview-heading">
         <span className={'file-icon' + (name ? ' folder' : '')}>
           {name ? <Folder /> : <PanelRightOpen />}
         </span>
@@ -460,6 +462,7 @@ export function FolderPreview({
         {selected && place ? (
           <FolderOverview
             key={selected.url}
+            coverRules={coverRules}
             place={place}
             folder={selected}
             open={openChild}

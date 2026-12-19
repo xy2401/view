@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { mediaKind, type ObservedKinds } from '../sources/fileQuery'
+import { isMediaKind, mediaKind, type ObservedKinds } from '../sources/fileQuery'
 import { listEntries, type Entry, type LocationRef, type Place } from '../sources'
 
 export type FeedKind = 'image' | 'video' | 'audio'
@@ -7,10 +7,8 @@ export type FeedStart = { entry: Entry; siblings: Entry[]; folder: string }
 export type FeedItem = FeedStart & { kind: FeedKind }
 
 export function asMedia(item: FeedStart, observed: ObservedKinds): FeedItem | null {
-  const kind = observed.get(item.entry) ?? mediaKind(item.entry.name)
-  return !item.entry.directory && (kind === 'image' || kind === 'video' || kind === 'audio')
-    ? { ...item, kind }
-    : null
+  const kind = observed.get(item.entry) ?? mediaKind(item.entry)
+  return !item.entry.directory && isMediaKind(kind) ? { ...item, kind } : null
 }
 
 // Keep this scan independent of the expanded tree. Only the active player reads subtitles.

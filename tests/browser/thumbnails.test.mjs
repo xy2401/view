@@ -1,23 +1,22 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readFile, writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { startSharing } from '../../apps/desktop/src/sharing/server.mjs'
+import { fixturePath, testDirectory } from '../paths.mjs'
 
 const webRoot = fileURLToPath(new URL('../../apps/web/dist/', import.meta.url))
-const original = new URL('./fixtures/magika/magika_test.png', import.meta.url)
+const original = fixturePath('sample.png')
 const thumbnail = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNwSxEBAAGyAL8qPndSAAAAAElFTkSuQmCC',
   'base64',
 )
 
 test('hosted grid loads only nearby advertised thumbnails; a failed thumbnail can still open the original', async (t) => {
-  const folder = await mkdtemp(join(tmpdir(), 'view-thumbnails-'))
-  t.after(() => rm(folder, { recursive: true, force: true }))
+  const folder = await testDirectory('thumbnails', t)
   const png = await readFile(original)
   const files = Array.from({ length: 72 }, (_, i) => String(i + 1).padStart(3, '0') + '.png')
   files[0] = '001 unavailable.png'
@@ -163,8 +162,7 @@ test('hosted grid loads only nearby advertised thumbnails; a failed thumbnail ca
 })
 
 test('masonry fills the pane without captions, preserves proportions and follows pane resizing', async (t) => {
-  const folder = await mkdtemp(join(tmpdir(), 'view-masonry-'))
-  t.after(() => rm(folder, { recursive: true, force: true }))
+  const folder = await testDirectory('masonry', t)
   const sizes = [
     [180, 100],
     [90, 150],
@@ -398,17 +396,34 @@ test('desktop thumbnail settings validate, refresh visible images and retain the
   assert.equal(await videoLimit.locator('option:checked').textContent(), '默认 · 512 MB')
   assert.equal(await albumLimit.locator('option:checked').textContent(), '不限')
   await albumLimit.selectOption('')
-  await dialog.getByText('2.0 KB · 4 张').waitFor()
-  await dialog.getByText(/命中率 75%/).waitFor()
+  const stats = dialog.locator('.cache-stats')
+  await stats.getByText('2.0 KB', { exact: true }).waitFor()
+  await stats.getByText('4 张', { exact: true }).waitFor()
+  await stats.getByText('75%', { exact: true }).waitFor()
+  const table = dialog.getByRole('table', { name: '目录缓存' })
+  const names = table.getByRole('rowheader')
+  await table.getByRole('button', { name: '目录名称' }).click()
+  assert.deepEqual(await names.allTextContents(), ['Album', 'Videos'])
+  await table.getByRole('button', { name: '目录名称' }).click()
+  assert.deepEqual(await names.allTextContents(), ['Videos', 'Album'])
+  const filter = dialog.getByLabel('筛选缓存目录')
+  await filter.fill('aLb')
+  assert.deepEqual(await names.allTextContents(), ['Album'])
+  await filter.fill('missing')
+  await dialog.getByText('没有匹配的缓存目录').waitFor()
+  await filter.clear()
+  const confirm = page.getByRole('dialog', { name: '确认清理缓存' })
   await dialog.getByRole('button', { name: '清理 Album' }).click()
-  await dialog.getByRole('button', { name: '取消清理' }).click()
+  await confirm.getByRole('button', { name: '取消清理' }).click()
   await dialog.getByRole('button', { name: '清理 Album' }).click()
-  await dialog.getByRole('button', { name: '确认清理', exact: true }).click()
-  await dialog.getByText('1.0 KB · 2 张').waitFor()
+  await confirm.getByRole('button', { name: '确认清理', exact: true }).click()
+  await stats.getByText('1.0 KB').waitFor()
+  await stats.getByText('2 张').waitFor()
   await dialog.getByRole('button', { name: '清理 Videos' }).waitFor()
   await dialog.getByRole('button', { name: '清空缓存' }).click()
-  await dialog.getByRole('button', { name: '确认清理', exact: true }).click()
-  await dialog.getByText('0 B · 0 张').waitFor()
+  await confirm.getByRole('button', { name: '确认清理', exact: true }).click()
+  await stats.getByText('0 B').waitFor()
+  await stats.getByText('0 张').waitFor()
   await dialog.getByRole('button', { name: '打开缓存文件夹' }).click()
   assert(await page.evaluate(() => window.openedCache))
   await save.click()

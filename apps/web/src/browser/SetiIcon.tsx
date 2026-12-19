@@ -1,13 +1,14 @@
 import './seti.css'
+import { rawExtensions, heifExtensions } from '../../../desktop/src/sharing/document-types.mjs'
 
 // Glyphs and colors from the VS Code 1.100.0 Seti light file icon theme.
 // Keys beginning with a period also match the file's extension.
 type Glyph = { char: string; color: string }
 const fallback: Glyph = { char: '\uE023', color: '#627379' }
 const groups = [
-  ['\uE04C', '#9068b0', '.avif .bmp .gif .heic .heif .ico .jpeg .jpg .png .tif .tiff .webp'],
+  ['\uE04C', '#9068b0', '.avif .bmp .gif .ico .jpeg .jpg .png .tif .tiff .webp .' + [...rawExtensions, ...heifExtensions].join(' .')],
   ['\uE091', '#9068b0', '.svg .svgz'],
-  ['\uE09B', '#dd4b78', '.avi .m4v .mkv .mov .mp4 .mpeg .mpg .ogv .webm .wmv'],
+  ['\uE09B', '#dd4b78', '.avi .m3u8 .m4v .mkv .mov .mp4 .mpeg .mpg .ogv .webm .wmv'],
   ['\uE005', '#9068b0', '.aac .aif .aiff .flac .m4a .mp3 .oga .ogg .opus .wav'],
   ['\uE06D', '#b8383d', '.pdf'],
   ['\uE0A3', '#498ba7', '.doc .docx .odt .rtf'],
@@ -16,7 +17,7 @@ const groups = [
   ['\uE060', '#498ba7', '.md .markdown .mdx'],
   ['\uE04D', '#498ba7', 'readme readme.md readme.txt'],
   ['\uE05A', '#b7b73b', 'license license.txt license.md copying'],
-  ['\uE0A9', '#627379', '.7z .bz2 .gz .rar .tar .tgz .xz .zip'],
+  ['\uE0A9', '#627379', '.7z .bz2 .cbr .gz .rar .tar .tgz .xz .zip'],
   ['\uE033', '#b8383d', '.otf .ttf .woff .woff2'],
   ['\uE025', '#498ba7', 'dockerfile .dockerfile'],
   ['\uE05F', '#cc6d2e', 'makefile gnumakefile'],
@@ -47,17 +48,19 @@ for (const [char, color, keys] of groups) {
 
 export default function SetiIcon({
   name,
+  video,
   className,
   size,
 }: {
   name: string
+  video?: boolean
   className?: string
   size?: number
 }) {
   const filename = name.toLowerCase()
   const suffixStart = filename.lastIndexOf('.')
   const extension = suffixStart >= 0 ? filename.slice(suffixStart) : ''
-  const icon = glyphs.get(filename) ?? glyphs.get(extension) ?? fallback
+  const icon = (video ? glyphs.get('.mp4') : glyphs.get(filename) ?? glyphs.get(extension)) ?? fallback
   return (
     <span
       aria-hidden="true"

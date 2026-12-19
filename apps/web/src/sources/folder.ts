@@ -1,9 +1,10 @@
 import { listEntries, SourceError, type Entry, type Place } from './index'
 import { compareEntries, initialQuery } from './fileQuery'
 import { parseAutoindex } from './remote'
+import { archiveName, treeFolders } from './archive'
 
 const defaultOrder = compareEntries(initialQuery)
-type Detail = Pick<Entry, 'size' | 'modified' | 'fileId'> & { directory?: boolean }
+type Detail = Pick<Entry, 'size' | 'modified' | 'fileId' | 'transportStream'> & { directory?: boolean }
 type Name = [string, number]
 type Catalog = { names: Name[]; dimensions?: boolean }
 type Progress = (entries: Entry[], count: number) => void
@@ -11,6 +12,17 @@ const folders = new Map<string, Entry[]>()
 const maxItems = 150000
 let items = 0
 let generation = 0
+
+export function folderError(error: unknown) {
+  if (!(error instanceof Error)) return '读取失败，请重试。'
+  const detail = error.message.replace(
+    /^Error invoking remote method 'view:(?:directoryIndex|directoryDetails|list)': Error: /,
+    '',
+  )
+  if (/^(?:ENOENT|ENOTDIR):/.test(detail)) return '找不到该文件夹，请检查路径或磁盘连接。'
+  if (/^(?:EACCES|EPERM):/.test(detail)) return '没有权限访问该文件夹。'
+  return detail
+}
 
 function cacheKey(place: Place, url: string) {
   return JSON.stringify([place.kind, place.url, url])
@@ -56,9 +68,12 @@ function merge(old: Entry[] | undefined, next: Entry[]) {
       prior &&
       prior.name === item.name &&
       prior.directory === item.directory &&
+      prior.archiveMember === item.archiveMember &&
+      prior.archiveStored === item.archiveStored &&
       prior.modified === item.modified &&
       prior.size === item.size &&
       prior.thumbnailUrl === item.thumbnailUrl &&
+      prior.transportStream === item.transportStream &&
       prior.fileId === item.fileId &&
       prior.hasDimensionsApi === item.hasDimensionsApi
     )
@@ -90,7 +105,7 @@ function expand(catalog: Catalog, base: string, foldersOnly = false) {
   const scan = ++generation
   const result: Entry[] = []
   for (const [name, kind] of catalog.names) {
-    if (foldersOnly && kind !== 1) continue
+    if (foldersOnly && kind !== 1 && !archiveName(name)) continue
     if (!name || name === '.' || name === '..' || /[\/\0]/.test(name)) continue
     const directory = kind === 1
     const url = base + encodeURIComponent(name) + (directory ? '/' : '')
@@ -121,12 +136,12 @@ export async function listFolders(place: Place, url: string, signal: AbortSignal
   if (place.kind === 'local' && window.viewDesktop?.directoryIndex) {
     const names = await window.viewDesktop.directoryIndex(url)
     signal.throwIfAborted()
-    return expand({ names }, url, true)
+    return treeFolders(place, Array.isArray(names) ? expand({ names }, url, true) : names.members.sort(defaultOrder))
   }
   if (place.kind === 'hosted' && url.startsWith(location.origin + '/files/')) {
     const index = await hostedIndex(url, signal)
     signal.throwIfAborted()
-    return Array.isArray(index) ? index.filter((e) => e.directory) : expand(index, url, true)
+    return treeFolders(place, Array.isArray(index) ? index : expand(index, url, true))
   }
   return (await listEntries(place, url, signal)).filter((e) => e.directory)
 }
@@ -141,6 +156,7 @@ async function populate(
 ) {
   const pending = new Map(entries.map((entry) => [entry.url, entry]))
   const removed = new Set<Entry>()
+  let hasStreams = false
   let notifyAt = 0,
     cursor = 0,
     lastScroll = -1
@@ -175,14 +191,23 @@ async function populate(
       const entry = batch[i]
       if (!info || (info.directory !== undefined && info.directory !== entry.directory))
         removed.add(entry)
-      else Object.assign(entry, { size: info.size, modified: info.modified, fileId: info.fileId })
+      else {
+        Object.assign(entry, { size: info.size, modified: info.modified, fileId: info.fileId })
+        if (info.transportStream !== undefined) {
+          entry.transportStream = info.transportStream
+          if (info.transportStream) hasStreams = true
+          else delete entry.thumbnailUrl
+        }
+      }
     })
     if (progress && entries.length >= 192 && pending.size && performance.now() >= notifyAt) {
       progress(entries, entries.length - pending.size)
       notifyAt = performance.now() + 100
     }
   }
-  return removed.size ? entries.filter((e) => !removed.has(e)) : entries
+  const result = removed.size ? entries.filter((e) => !removed.has(e)) : entries
+  // The fast name index initially groups .ts with code. Metadata can move it to video.
+  return hasStreams ? result.slice().sort(defaultOrder) : result
 }
 
 export async function readFolder(
@@ -200,7 +225,7 @@ export async function readFolder(
   if (place.kind === 'local' && bridge?.directoryIndex && bridge.directoryDetails) {
     const names = await bridge.directoryIndex(url)
     signal.throwIfAborted()
-    next = await populate(
+    next = !Array.isArray(names) ? names.members.sort(defaultOrder) : await populate(
       expand({ names }, url),
       (batch) => bridge.directoryDetails!(url, batch),
       signal,

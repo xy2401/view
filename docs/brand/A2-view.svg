@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" role="img">
+  <title>View · A2 文件预览</title>
+  <defs>
+    <linearGradient id="blue" x1=".4" x2=".56" y2="1">
+      <stop stop-color="#079eff"/><stop offset="1" stop-color="#103ae3"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#blue)" d="M5 28c0-9 6-15 15-15h20c8 0 11 2 16.5 8.5l2.5 3Q62 28 68 28h40c9 0 15 6 15 15v56c0 10-6 16-16 16H21C11 115 5 109 5 99Z"/>
+  <path fill="#fff" fill-rule="evenodd" d="M19.5 71.5C31 56 47 45 64 45s33 11 44.5 26.5C97 87 81 98 64 98S31 87 19.5 71.5ZM53 57.7q0-4.7 4.2-2.4l23.5 13.6q4.5 2.6 0 5.2L57.2 87.7Q53 90 53 85.3Z"/>
+</svg>

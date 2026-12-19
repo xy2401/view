@@ -1,0 +1,6 @@
+[submodule "tests/magika"]
+	path = tests/magika
+	url = https://github.com/google/magika.git
+	shallow = true
+	# pnpm fixtures configures a sparse checkout before fetching file contents.
+	update = none

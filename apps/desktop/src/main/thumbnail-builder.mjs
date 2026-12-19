@@ -1,6 +1,7 @@
 import { readdir, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
-import { supportsThumbnail } from '../sharing/thumbnail-types.mjs'
+import { isTsVideo, supportsThumbnail } from '../sharing/thumbnail-types.mjs'
+import { isArchiveFile, archiveImages } from '../sharing/archive-folder.mjs'
 import { rootId } from './thumbnail-storage.mjs'
 
 // Keep manual builds outside the browsing session. Only the current directory
@@ -26,41 +27,52 @@ export function createThumbnailBuilder({ library, thumbnails, chooseDirectory, e
   async function scan(job, folder, progress) {
     const { root, controller } = job
     const { signal } = controller
-    const stack = [folder]
+    const stack = [job.archive ?? { file: folder }]
     while (stack.length && !signal.aborted) {
-      const dir = stack.pop()
+      const location = stack.pop()
+      const dir = location.file
+      const archive = location.path !== undefined
       if (exclude.includes(dir)) continue
-      let entries
+      const files = []
       try {
         // Do not follow junctions, symlinks or directories replaced during the scan.
         if ((await realpath(dir)) !== dir || library.thumbnailRoot(dir) !== root)
           throw new Error('目录已变化')
         if (signal.aborted) return
-        // Share one listing with the cover cache, even when a new cover is needed.
-        let listing
-        const readDirectory = () => (listing ??= readdir(dir, { withFileTypes: true }))
-        await thumbnails.cover(root, dir, signal, readDirectory)
-        if (signal.aborted) return
-        entries = await readDirectory()
+        if (archive) {
+          const { names } = await archiveImages(location, progress.recursive, true)
+          if (!names.length) continue
+          for (const name of names) files.push(name)
+        } else {
+          // Share one listing with the cover cache, even when a new cover is needed.
+          let listing
+          const readDirectory = () => (listing ??= readdir(dir, { withFileTypes: true }))
+          await thumbnails.cover(root, dir, signal, { readDirectory, rules: job.coverRules })
+          if (signal.aborted) return
+          for (const item of await readDirectory()) {
+            if (progress.recursive && item.isFile() && isArchiveFile(item.name))
+              stack.push({ file: path.join(dir, item.name), path: '' })
+            if (item.isFile() && supportsThumbnail(item.name)) {
+              if (/\.ts$/i.test(item.name) && !(await isTsVideo(path.join(dir, item.name)))) continue
+              files.push(item.name)
+            } else if (progress.recursive && item.isDirectory()) stack.push({ file: path.join(dir, item.name) })
+          }
+        }
       } catch {
         if (!signal.aborted) progress.unreadable++
         continue
       }
       if (signal.aborted) return
       progress.folders++
-      const files = []
-      for (const item of entries) {
-        if (item.isFile() && supportsThumbnail(item.name)) files.push(item.name)
-        else if (progress.recursive && item.isDirectory()) stack.push(path.join(dir, item.name))
-      }
       progress.total += files.length
       progress.scanning = stack.length > 0
       let index = 0
       async function worker() {
         while (!signal.aborted && index < files.length) {
-          const file = path.join(dir, files[index++])
+          const name = files[index++]
+          const file = archive ? dir : path.join(dir, name)
           const result = await thumbnails
-            .get(root, file, signal, { priority: 3, warm: true })
+            .get(root, file, signal, { priority: 3, warm: true, member: archive ? name : undefined, rules: job.coverRules })
             .catch(() => null)
           if (signal.aborted) return
           if (result === 'skipped') progress.skipped++
@@ -73,7 +85,7 @@ export function createThumbnailBuilder({ library, thumbnails, chooseDirectory, e
     }
   }
 
-  async function start({ id, url, recursive }) {
+  async function start({ id, url, recursive, coverRules }) {
     if (choosing || active) throw new Error('已有缓存生成任务正在运行。')
     if (
       typeof recursive !== 'boolean' ||
@@ -84,7 +96,8 @@ export function createThumbnailBuilder({ library, thumbnails, chooseDirectory, e
     choosing = true
     try {
       let folder
-      if (url !== undefined) folder = await library.resolveUrl(url)
+      const archive = url !== undefined ? await library.archiveLocation(url) : null
+      if (url !== undefined) folder = archive?.file ?? await library.resolveUrl(url)
       else if (id) folder = library.grantedThumbnailRoots().find((root) => rootId(root) === id)
       if (!folder) {
         // Cache metadata is never a grant. A disconnected album must be reselected.
@@ -98,13 +111,13 @@ export function createThumbnailBuilder({ library, thumbnails, chooseDirectory, e
       }
       if (
         (await realpath(folder)) !== folder ||
-        !(await stat(folder)).isDirectory() ||
+        (!archive && !(await stat(folder)).isDirectory()) ||
         exclude.includes(folder)
       )
         throw new Error('请选择可访问的媒体文件夹。')
       const root = library.thumbnailRoot(folder)
       if (!root) throw new Error('请重新打开该文件夹。')
-      const job = { root, controller: new AbortController() }
+      const job = { root, archive, coverRules, controller: new AbortController() }
       active = job
       const progress = {
         name: path.basename(folder) || folder,

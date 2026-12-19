@@ -2,7 +2,46 @@ import type { Entry, Place } from './types'
 
 export type Input = { file: File; path: string }
 const sessions = new Map<string, Map<string, Entry[]>>()
+// Keep random access to picked files, including M4A metadata after the audio stream.
+const pickedFiles = new Map<string, File>()
+export function pickedFile(url: string) {
+  return pickedFiles.get(url)
+}
 let serial = 0
+
+// Direct media links are temporary sessions. Never turn a signed file URL into
+// a directory request or persist it as a saved location.
+export function mountMediaLink(address: string) {
+  if (!/^https?:\/\//i.test(address)) return null
+  const url = new URL(address)
+  if (!/\.(?:m3u8|mov)$/i.test(url.pathname)) return null
+  if (url.username || url.password) throw new Error('请使用不含用户名和密码的播放地址。')
+  url.hash = ''
+  let name = url.pathname.split('/').pop()!
+  try {
+    name = decodeURIComponent(name)
+  } catch { /* Keep the encoded filename. */ }
+  const root: Place = {
+    kind: 'browser',
+    name: url.host + ' / ' + name,
+    url: 'view-browser://session-' + ++serial + '/',
+    mediaUrl: url.href,
+  }
+  const target: Entry = { name, url: url.href, directory: false, directMedia: true }
+  sessions.set(root.url, new Map([[root.url, [target]]]))
+  return { root, target }
+}
+
+// Resolve relative HLS paths against just the files the user picked in this session.
+export function browserPlaylistFile(url: URL) {
+  const base = new URL('.', url)
+  const root = new URL('/', url)
+  const entries = sessions.get(root.href)?.get(base.href)
+  const name = decodeURIComponent(url.pathname.split('/').pop()!)
+  const file = entries?.find((item) => !item.directory && item.name === name)
+  if (!file?.url.startsWith('blob:')) throw new Error('请打开包含播放列表和分片的文件夹。')
+  return file.url
+}
 
 export function isVirtual(p?: Place) {
   return p?.kind === 'browser' || p?.kind === 'offline' || p?.kind === 'site'
@@ -18,7 +57,13 @@ export function forgetBrowser(place: Place) {
   const folders = sessions.get(place.url)
   if (!folders) return
   for (const entries of folders.values()) {
-    for (const item of entries) if (!item.directory) URL.revokeObjectURL(item.url)
+    for (const item of entries) {
+      if (item.url.startsWith('blob:')) {
+        pickedFiles.delete(item.url)
+        URL.revokeObjectURL(item.url)
+      }
+      if (item.playlistSession) void window.viewDesktop?.closePlaylist?.(item.playlistSession)
+    }
   }
   sessions.delete(place.url)
 }
@@ -54,9 +99,13 @@ export function mountFiles(files: Input[], offlineId?: string) {
         }
         path = url
       }
+      const url = URL.createObjectURL(file)
+      pickedFiles.set(url, file)
       dirs.get(path)!.push({
         name: file.name,
-        url: URL.createObjectURL(file),
+        url,
+        pickedFromDisk: !offlineId,
+        ...(/\.m3u8$/i.test(file.name) ? { playlistUrl: path + encodeURIComponent(file.name) } : {}),
         size: file.size,
         directory: false,
         modified: new Date(file.lastModified).toISOString(),

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 128 128" role="img">
+  <title>View · 媒体瀑布流</title>
+  <defs>
+    <linearGradient id="photo" x1=".25" x2=".77" y2="1">
+      <stop stop-color="#11b1ff"/><stop offset=".47" stop-color="#006aff"/><stop offset="1" stop-color="#0036dc"/>
+    </linearGradient>
+    <linearGradient id="amber" x1=".32" x2=".7" y2="1">
+      <stop stop-color="#ffdc22"/><stop offset="1" stop-color="#ff9200"/>
+    </linearGradient>
+    <linearGradient id="mint" x1=".2" x2=".6" y2="1">
+      <stop stop-color="#16edd1"/><stop offset="1" stop-color="#00bcae"/>
+    </linearGradient>
+    <linearGradient id="movie" x1=".1" x2=".8" y2="1">
+      <stop stop-color="#ff7951"/><stop offset=".55" stop-color="#ff4728"/><stop offset="1" stop-color="#ec2415"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#photo)" d="M5 22A17 17 0 0 1 22 5h30a9 9 0 0 1 9 9v61a9 9 0 0 1-9 9H14a9 9 0 0 1-9-9Z"/>
+  <path fill="url(#amber)" d="M67 14a9 9 0 0 1 9-9h30a17 17 0 0 1 17 17v7a9 9 0 0 1-9 9H76a9 9 0 0 1-9-9Z"/>
+  <path fill="url(#mint)" d="M5 99a9 9 0 0 1 9-9h38a9 9 0 0 1 9 9v15a9 9 0 0 1-9 9H22a17 17 0 0 1-17-17Z"/>
+  <path fill="url(#movie)" d="M67 53a9 9 0 0 1 9-9h38a9 9 0 0 1 9 9v53a17 17 0 0 1-17 17H76a9 9 0 0 1-9-9Z"/>
+  <g fill="#fff">
+    <circle cx="42.6" cy="32.7" r="7.8"/>
+    <path d="M11.1 60.8 24 41.7c1.8-2.7 4.5-2.7 6.4 0l8.6 12.6 3.3-4.6c1.7-2.4 4.1-2.4 5.7 0l7.2 11c1.6 2.5.3 4.5-2.4 4.5H13.6c-2.8 0-4.1-2.1-2.5-4.4Z"/>
+    <path d="M82 70c0-3.8 3-5.7 6.35-3.7l22 13.5c3 1.8 3 5.6 0 7.4l-22 13.5C85 102.7 82 100.8 82 97Z"/>
+  </g>
+</svg>

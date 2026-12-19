@@ -2,9 +2,12 @@ import { PDFDataRangeTransport } from 'pdfjs-dist'
 
 const chunkSize = 64 * 1024
 
-/** The local file protocol guarantees single-range responses and exposes Content-Range. */
+/** Only accept a complete single range, even when probing a third-party source. */
 async function readRange(url: string, begin: number, end: number, signal: AbortSignal) {
-  const response = await fetch(url, { headers: { Range: `bytes=${begin}-${end - 1}` }, signal })
+  const response = await fetch(url, {
+    headers: { Range: `bytes=${begin}-${end - 1}` }, signal,
+    credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error',
+  })
   const bounds = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range') ?? '')
   const length = Number(bounds?.[3])
   const expectedEnd = Math.min(end, length)
@@ -23,8 +26,9 @@ async function readRange(url: string, begin: number, end: number, signal: AbortS
   return { length, bytes }
 }
 
-export async function localPdfSource(url: string, signal: AbortSignal, onError: () => void) {
+export async function localPdfSource(url: string, signal: AbortSignal, onError: () => void, budget = Infinity) {
   const first = await readRange(url, 0, chunkSize, signal)
+  budget -= first.bytes.byteLength
   if (first.bytes.byteLength === first.length) return { data: first.bytes }
 
   class LocalPdfRanges extends PDFDataRangeTransport {
@@ -34,6 +38,9 @@ export async function localPdfSource(url: string, signal: AbortSignal, onError: 
       })
     }
     private async read(begin: number, end: number) {
+      if (!Number.isSafeInteger(begin) || !Number.isSafeInteger(end) || begin < 0 ||
+          end <= begin || end > this.length || (budget -= end - begin) < 0)
+        throw new Error('PDF 读取范围超出上限')
       // PDF.js can coalesce many adjacent chunks for an object spanning multiple pages.
       // Each file read stays bounded; PDF.js expects one contiguous result per request.
       const data = end - begin > chunkSize ? new Uint8Array(end - begin) : null

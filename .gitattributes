@@ -1,0 +1,3 @@
+# This TS fixture is an MPEG transport stream.
+tests/fixtures/media/sub/*.ts binary
+apps/desktop/scripts/install-open-with.sh text eol=lf

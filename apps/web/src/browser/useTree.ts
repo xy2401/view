@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { listEntries, type Entry, type LocationRef, type Place } from '../sources'
+import { folderError } from '../sources/folder'
 import { compareEntries, initialQuery, type FileOrder } from '../sources/fileQuery'
 
 export type Branch = { open: boolean; children?: Entry[]; error?: string }
@@ -111,7 +112,7 @@ export function useTree(
           err.status === 401
         )
           onUnauthorized()
-        else update(url, { open: true, error: err instanceof Error ? err.message : '读取失败' })
+        else update(url, { open: true, error: folderError(err) })
       }
       return []
     } finally {

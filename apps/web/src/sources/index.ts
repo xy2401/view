@@ -1,5 +1,6 @@
 import { listSite } from './sites'
 import { listBrowser } from './browserFiles'
+import { isTransportStream, readPrefix } from './detect'
 import { davProperties, normalizeRemoteUrl, parseAutoindex, parseWebdav } from './remote'
 import { davFetch, davFileUrl, hasDavSession } from './davSession'
 import type { Entry, Place } from './types'
@@ -39,8 +40,19 @@ export async function listEntries(
   onAccepted?: () => void,
 ): Promise<Entry[]> {
   let entries: Entry[]
-  if (place.kind === 'browser' || place.kind === 'offline') entries = listBrowser(place, url)
-  else if (place.kind === 'site') entries = await listSite(place, url, signal)
+  if (place.kind === 'browser' || place.kind === 'offline') {
+    entries = listBrowser(place, url)
+    // Blob URLs don't have a suffix. Only probe plausible local video files.
+    for (const entry of entries) {
+      if (entry.transportStream !== undefined || !/\.ts$/i.test(entry.name) ||
+          !entry.size || entry.size % 188 || entry.size < 188 * 3) continue
+      try {
+        entry.transportStream = isTransportStream(await readPrefix(entry.url, signal ?? new AbortController().signal))
+      } catch {
+        signal?.throwIfAborted()
+      }
+    }
+  } else if (place.kind === 'site') entries = await listSite(place, url, signal)
   else if (place.kind === 'local') {
     if (!window.viewDesktop) throw new Error('请在桌面应用中打开本地目录。')
     entries = await window.viewDesktop.list(url)

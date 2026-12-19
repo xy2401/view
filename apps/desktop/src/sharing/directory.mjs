@@ -1,7 +1,7 @@
 import { lstat, realpath, readdir } from 'node:fs/promises'
 import { hash } from 'node:crypto'
 import path from 'node:path'
-import { supportsThumbnail } from './thumbnail-types.mjs'
+import { isTsVideo, supportsThumbnail } from './thumbnail-types.mjs'
 
 // Only direct children are accepted. For a shared tree with links the regular
 // listing resolves and checks each link instead of using this fast path.
@@ -46,6 +46,7 @@ export async function directoryDetails(dir, names, { local = false, exclude, sig
           return {
             directory: info.isDirectory(),
             size: info.isFile() ? info.size : undefined,
+            ...(/\.ts$/i.test(name) && info.isFile() ? { transportStream: await isTsVideo(target, info) } : {}),
             modified: info.mtime.toISOString(),
             fileId: local && info.isFile() ? hash('sha256', target) : undefined,
           }

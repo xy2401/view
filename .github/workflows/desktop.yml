@@ -41,7 +41,41 @@ jobs:
           cache: true
 
       - run: pnpm install --frozen-lockfile
+      - run: pnpm fixtures
       - run: pnpm test
+
+      - name: Install Windows media build dependencies
+        if: runner.os == 'Windows'
+        id: msys
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-mpv mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-libarchive
+      - name: Build Windows native media runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MSYS_ROOT: ${{ steps.msys.outputs.msys2-location }}
+        run: |
+          $env:MINGW_PREFIX_NATIVE = Join-Path $env:MSYS_ROOT 'ucrt64'
+          $env:PATH = "$env:MINGW_PREFIX_NATIVE\bin;$env:PATH"
+          python native/media/build.py
+      - name: Build macOS native media runtime
+        if: runner.os == 'macOS'
+        run: |
+          brew install mpv ffmpeg libarchive
+          python3 native/media/build.py
+      - name: Build Linux native media runtime
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libmpv-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libarchive-dev patchelf
+          python3 native/media/build.py
+      - run: pnpm test:media
       - run: pnpm package:desktop
 
       - name: Check packaged runtime and create archive

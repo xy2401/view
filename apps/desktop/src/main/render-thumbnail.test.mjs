@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import test from 'node:test'
 import sharp from 'sharp'
 import { readImageDimensions, renderThumbnail } from './render-thumbnail.mjs'
 import { loadThumbnailSettings, saveThumbnailSettings } from './thumbnail-settings.mjs'
+import { testDirectory } from '../../../../tests/paths.mjs'
 
 test('raster thumbnails honor EXIF orientation, retain alpha and leave small images at their native size', async (t) => {
-  const folder = await realpath(await mkdtemp(path.join(tmpdir(), 'view-images-')))
-  t.after(() => rm(folder, { recursive: true, force: true }))
+  const folder = await testDirectory('images', t)
   const filename = path.join(folder, '照片.jpg')
   const jpeg = await sharp({ create: { width: 800, height: 400, channels: 3, background: 'navy' } })
     .withMetadata({ orientation: 6 })
@@ -47,8 +46,7 @@ test('raster thumbnails honor EXIF orientation, retain alpha and leave small ima
 })
 
 test('thumbnail settings use current defaults for incomplete data and validate the complete profile', async (t) => {
-  const folder = await mkdtemp(path.join(tmpdir(), 'view-settings-'))
-  t.after(() => rm(folder, { recursive: true, force: true }))
+  const folder = await testDirectory('settings', t)
   const filename = path.join(folder, 'thumbnails.json')
   const defaults = { format: 'avif', size: 320, quality: 78, cacheLimitMB: 2048 }
   assert.deepEqual(await loadThumbnailSettings(filename), defaults)

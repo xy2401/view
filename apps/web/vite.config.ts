@@ -1,10 +1,29 @@
-import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { build, defineConfig } from 'vite'
+import { licenseCatalog } from './scripts/licenses.mjs'
 
 export default defineConfig({
   base: './',
+  build: {
+    rolldownOptions: {
+      input: {
+        index: fileURLToPath(new URL('./index.html', import.meta.url)),
+        thumbnail: fileURLToPath(new URL('./thumbnail.html', import.meta.url)),
+      },
+    },
+  },
   plugins: [
+    {
+      name: 'view-licenses',
+      resolveId(id) {
+        if (id === 'virtual:view-licenses') return '\0' + id
+      },
+      load(id) {
+        if (id !== '\0virtual:view-licenses') return
+        const root = fileURLToPath(new URL('../../', import.meta.url))
+        return 'export default ' + JSON.stringify(licenseCatalog(root))
+      },
+    },
     {
       // Generate self-contained scripts for opaque-origin Office frames in dev and production.
       name: 'isolated-office',
@@ -45,22 +64,7 @@ export default defineConfig({
         })
       },
     },
-    {
-      name: 'local-archive-wasm',
-      apply: 'build',
-      generateBundle() {
-        // The libarchive worker resolves this file relative to its own URL.
-        this.emitFile({
-          type: 'asset',
-          fileName: 'assets/libarchive.wasm',
-          source: readFileSync(
-            new URL('./node_modules/libarchive.js/dist/libarchive.wasm', import.meta.url),
-          ),
-        })
-      },
-    },
   ],
-  build: { rolldownOptions: { input: ['index.html', 'video-frame.html'] } },
   // Vite otherwise discovers this worker-only dependency during the first
   // identification and reloads the page while the file is open.
   optimizeDeps: { include: ['magika'] },

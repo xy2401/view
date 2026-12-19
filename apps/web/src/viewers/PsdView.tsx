@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import type { ViewerProps } from './registry'
+import { dimensions } from '../sources/fileDetails'
 import { PreviewError } from './PreviewError'
 
-export default function PsdView({ file }: ViewerProps) {
+export default function PsdView({ file, onDetails }: ViewerProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
   const [info, setInfo] = useState<{
     width: number
@@ -25,6 +26,7 @@ export default function PsdView({ file }: ViewerProps) {
       node.height = height
       node.getContext('2d')!.putImageData(new ImageData(pixels, width, height), 0, 0)
       setInfo({ width, height, depth, layers })
+      onDetails?.({ ...dimensions(width, height), 通道位深: depth + ' bit', 图层数: layers.length })
     }
     void file
       .arrayBuffer()
@@ -36,7 +38,7 @@ export default function PsdView({ file }: ViewerProps) {
       closed = true
       w.terminate()
     }
-  }, [file])
+  }, [file, onDetails])
   if (error) return <PreviewError>{error}</PreviewError>
   return (
     <>

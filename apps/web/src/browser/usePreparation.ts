@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useState } from 'react'
 import { listEntries, networkPlace, type Entry, type Place } from '../sources'
+import { isArchive, treeFolders } from '../sources/archive'
 import type { Browsing } from '../settings/browsing'
 import type { FileLayout } from './Panes'
 import { photoBusy } from '../viewers/photoCache'
@@ -34,7 +35,7 @@ export function usePreparation(
   const suspendedNow = useEffectEvent(() => suspended)
   const supported = place?.kind === 'local' || place?.kind === 'hosted'
   const eligible = ready && supported && (!network || prefs.network)
-  const available = ready && supported && entries.some((e) => e.thumbnailUrl || e.directory)
+  const available = ready && supported && entries.some((e) => e.thumbnailUrl || e.directory || isArchive(place, e))
   useEffect(() => {
     setManual(false)
     setStopped(false)
@@ -57,12 +58,13 @@ export function usePreparation(
     const signal = controller.signal
     const scroller = document.querySelector('.file-scroll')
     const stack: Entry[] = []
-    const directories = prefs.children && all ? entries.filter((e) => e.directory) : []
+    const directories = prefs.children && all ? treeFolders(place, entries) : []
     const seen = new Set<string>()
     const add = (items: Entry[]) => {
       for (const entry of items)
         if (
           entry.thumbnailUrl &&
+          !isArchive(place, entry) &&
           !seen.has(entry.url) &&
           (manual || generated.get(entry) !== (profile ?? ''))
         ) {

@@ -9,6 +9,11 @@ const errors: Record<number, string> = {
   2: '网络传输中断，请检查连接后重试。',
   3: '解码失败，文件可能损坏或编码不受支持。',
   4: '无法读取媒体来源，请检查文件格式、网络地址和访问权限。',
+  5: '无法加载播放列表或分片，请检查本地文件是否完整、路径是否正确。',
+  6: '无法加载分片，请选择包含 M3U8 播放列表和分片的完整文件夹。',
+  7: '无法加载在线播放列表或分片，请检查链接是否有效、服务器是否允许跨域读取。',
+  9: '当前播放器无法解码 MOV 画面。请检查文件或使用桌面版。',
+  10: '浏览器和 mpv 均无法播放此视频。请检查文件是否完整，或尝试系统播放器。',
 }
 export function MediaFailure({
   entry,
@@ -28,7 +33,7 @@ export function MediaFailure({
         <button className="btn" onClick={retry}>
           重新加载
         </button>
-        {window.viewDesktop?.openInSystem && entry.url.startsWith('view-file:') && (
+        {window.viewDesktop?.openInSystem && entry.url.startsWith('view-file:') && !/\.m3u8$/i.test(entry.name) && (
           <button
             className="btn"
             onClick={() =>

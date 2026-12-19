@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
@@ -56,7 +57,11 @@ test('one toolbar keeps navigation, fullscreen and settings accessible at deskto
     const input = await address.boundingBox()
     const fullscreen = await button('应用全屏').boundingBox()
     const settings = await button('设置').boundingBox()
-    assert(fullscreen.x < settings.x && settings.x + settings.width <= width)
+    const sources = await button('数据源栏').boundingBox()
+    const preview = await button('预览栏').boundingBox()
+    assert(fullscreen.x < settings.x && settings.x + settings.width < preview.x)
+    const rightInset = box.x + box.width - preview.x - preview.width
+    assert(Math.abs(rightInset - (sources.x - box.x)) < 1)
     if (width >= 640) {
       assert(input.x + input.width < fullscreen.x)
       assert(Math.abs(input.y + input.height / 2 - settings.y - settings.height / 2) < 2)
@@ -68,6 +73,136 @@ test('one toolbar keeps navigation, fullscreen and settings accessible at deskto
   await button('返回首页').click()
   await page.locator('.location-open').waitFor()
   assert.equal(await address.inputValue(), '')
+})
+
+test('the status bar counts media in the current folder and keeps the selection on one line', async (t) => {
+  const longName = '相册'.repeat(72) + '.mov'
+  const page = await explorer(t, (longName) => {
+    window.viewDesktop.list = async (url) => {
+      const file = (name) => ({ name, url: url + name, directory: false })
+      if (url.endsWith('/Album.jpg/')) return [file('nested.jpeg')]
+      return [
+        { name: 'Album.jpg', url: url + 'Album.jpg/', directory: true },
+        file('(1).mov'), file(longName), { ...file('video.ts'), transportStream: true },
+        file('photo.JPG'), file('scan.heic'), file('song.flac'), file('code.ts'), file('notes.txt'),
+      ]
+    }
+  }, longName)
+  const bar = page.locator('.statusbar')
+  const counts = () => bar.locator('.status-media').allTextContents()
+  const row = (name) => page.locator('[data-entry-url]').and(page.getByTitle(name, { exact: true }))
+  await bar.getByText('9 个项目').waitFor()
+  assert.deepEqual(await counts(), ['3 个视频', '2 张图片', '1 个音频'])
+  await row('(1).mov').click()
+  await bar.getByText('已选择 (1).mov').waitFor()
+  await row(longName).click()
+  assert.equal(await bar.locator('.selection').getAttribute('title'), longName)
+  for (const width of [1280, 640, 360, 320]) {
+    await page.setViewportSize({ width, height: 760 })
+    assert(await bar.evaluate((el) => el.scrollWidth <= el.clientWidth && el.clientHeight <= 30))
+    assert(await bar.locator('.status-summary').evaluate((el) => el.scrollWidth <= el.clientWidth))
+    assert.equal(await bar.locator('.status-media:visible').count(), 3)
+  }
+  await page.setViewportSize({ width: 1280, height: 760 })
+  await page.getByRole('button', { name: '展开 Album.jpg', exact: true }).click()
+  await bar.getByText('展开后 10 项').waitFor()
+  assert.deepEqual(await counts(), ['3 个视频', '2 张图片', '1 个音频'])
+  await row('Album.jpg').dblclick()
+  await bar.getByText('1 个项目').waitFor()
+  assert.deepEqual(await counts(), ['1 张图片'])
+  await page.getByRole('button', { name: '返回首页' }).click()
+  await bar.getByText('1 个位置').waitFor()
+  assert.deepEqual(await counts(), [])
+})
+
+test('about loads library licenses on demand, filters by use and keeps unsaved settings', async (t) => {
+  const page = await explorer(t, () => {})
+  const button = (name) => page.getByRole('button', { name, exact: true })
+  const about = page.getByRole('region', { name: '关于 View' })
+  const rows = about.locator('.library-row')
+  const query = page.getByLabel('搜索第三方组件')
+  const kind = page.getByLabel('组件类别')
+  const { version } = JSON.parse(await readFile(new URL('../../apps/web/package.json', import.meta.url)))
+  await button('设置').click()
+  const loaded = () => page.evaluate(() =>
+    performance.getEntriesByType('resource').some((entry) => entry.name.includes('view-licenses')),
+  )
+  assert.equal(await loaded(), false)
+  await page.getByLabel('查找设置').fill('License')
+  await about.getByText('v' + version, { exact: true }).waitFor()
+  assert(await loaded())
+  await button('关于与许可').click()
+  await about.getByText('项目许可（License）').waitFor()
+  assert.equal(await button('恢复本页默认值').count(), 0)
+  assert.equal(await button('保存设置').count(), 0)
+  await kind.selectOption('direct')
+  await query.fill('封面')
+  await rows.getByText('music-metadata', { exact: true }).waitFor()
+  await query.fill('DOMPURIFY')
+  assert.equal(await rows.count(), 1)
+  await rows.locator('summary').click()
+  const mpl = rows.locator('.license-file').filter({ hasText: 'LICENSE-MPL' })
+  assert.match(await mpl.locator('pre').innerText(), /Mozilla Public License/i)
+  assert.deepEqual((await rows.locator('.license-file small').allTextContents()).sort(), ['LICENSE', 'LICENSE-MPL'])
+  await query.fill('Apache-2.0')
+  await rows.getByText('pdfjs-dist').waitFor()
+  await kind.selectOption('resource')
+  await rows.getByText('Magika 模型').click()
+  await rows.getByText('NOTICE.txt').waitFor()
+  await query.fill('Seti')
+  await rows.locator('summary').click()
+  assert.match(await rows.locator('pre').innerText(), /Jesse Weed/)
+  await page.setViewportSize({ width: 360, height: 740 })
+  assert(await about.evaluate((el) => el.scrollWidth <= el.clientWidth))
+  await query.fill('no-matching-library')
+  await kind.selectOption('indirect')
+  await about.getByText(/没有匹配的组件/).waitFor()
+  await query.fill('jszip')
+  await rows.getByText('jszip', { exact: true }).click()
+  await rows.getByText(/由 .*docx-preview.* 引入/).waitFor()
+  await page.getByLabel('设置分类').selectOption({ label: '布局与浏览' })
+  await page.getByLabel('外观').selectOption('dark')
+  await page.getByLabel('设置分类').selectOption({ label: '关于与许可' })
+  await button('保存设置').click()
+  await page.locator('html[data-theme=dark]').waitFor()
+})
+
+test('only the original A and D icons are selectable, apply on save and reset with layout', async (t) => {
+  const page = await explorer(t, () => {
+    if (!localStorage.getItem('view.explorer.v1'))
+      localStorage.setItem('view.explorer.v1', JSON.stringify({ appIcon: 'A2' }))
+  })
+  const button = (name) => page.getByRole('button', { name, exact: true })
+  const group = page.getByRole('radiogroup', { name: '应用图标' })
+  const folder = group.getByRole('radio', { name: '文件预览' })
+  const gallery = group.getByRole('radio', { name: '媒体瀑布流' })
+  const favicon = (id) => page.waitForFunction((key) =>
+    document.querySelector('link[rel="icon"]').href.endsWith('/assets/view-' + key + '.png'), id)
+  await button('设置').click()
+  await page.getByLabel('查找设置').fill('logo')
+  await group.waitFor()
+  assert.deepEqual(await group.getByRole('radio').evaluateAll((nodes) => nodes.map((n) => n.value)), ['A', 'D'])
+  assert(await folder.isChecked())
+  await gallery.check()
+  await button('取消').click()
+  await favicon('a')
+  await button('设置').click()
+  assert(await folder.isChecked())
+  await gallery.check()
+  await button('关于与许可').click()
+  await page.locator('.about-mark[src$="/view-d.png"]').waitFor()
+  await button('保存设置').click()
+  await favicon('d')
+  await page.reload()
+  await favicon('d')
+  await page.setViewportSize({ width: 360, height: 720 })
+  await button('设置').click()
+  assert(await gallery.isChecked())
+  assert(await group.evaluate((node) => node.scrollWidth <= node.clientWidth))
+  await button('恢复本页默认值').click()
+  assert(await folder.isChecked())
+  await button('保存设置').click()
+  await favicon('a')
 })
 
 test('the address bar edits the path and navigates visible and collapsed parents', async (t) => {
@@ -177,6 +312,74 @@ test('the star beside the edit button toggles the current folder without submitt
   assert.equal(await address.inputValue(), 'D:\\Documents\\Album')
   await button('返回首页').click()
   assert.equal(await field.locator('.star-button').count(), 0)
+})
+
+test('a missing folder can be unpinned from the tree or error page without retrying the path', async (t) => {
+  const page = await explorer(t, () => {
+    const folder = { name: 'Missing', url: 'view-file://lost/', localPath: 'H:\\Missing' }
+    let pinned = true
+    window.indexReads = 0
+    window.viewDesktop.state = async () => ({
+      favorites: pinned ? [folder] : [], fileFavorites: [], shares: [], server: null,
+    })
+    window.viewDesktop.directoryIndex = async () => {
+      window.indexReads++
+      throw new Error("Error invoking remote method 'view:directoryIndex': Error: ENOENT: realpath 'H:\\Missing'")
+    }
+    window.viewDesktop.directoryDetails = async () => []
+    window.viewDesktop.setFavorite = async (url, value) => {
+      if (url !== folder.url || value) throw new Error('Wrong bookmark')
+      if (!window.canSave) throw new Error('无法保存收藏')
+      pinned = false
+    }
+  })
+  const notice = page.getByText('找不到该文件夹，请检查路径或磁盘连接。')
+  await notice.waitFor()
+  assert.equal(await page.getByText(/ENOENT|view:directoryIndex/).count(), 0)
+  const folder = page.locator('.sidebar-place').filter({ hasText: 'Missing' })
+  const remove = page.getByRole('menuitem', { name: '取消收藏' })
+  await folder.click({ button: 'right' })
+  await remove.waitFor()
+  await page.keyboard.press('Escape')
+  await remove.waitFor({ state: 'hidden' })
+  assert(await notice.isVisible())
+  await page.locator('.empty-state').getByRole('button', { name: '取消收藏' }).click()
+  await page.getByText('无法保存收藏', { exact: true }).waitFor()
+  assert(await folder.isVisible())
+  await page.evaluate(() => { window.canSave = true })
+  await folder.click({ button: 'right' })
+  await remove.click()
+  await page.getByRole('heading', { name: '还没有收藏的文件夹' }).waitFor()
+  assert.equal(await folder.count(), 0)
+  assert.equal(await page.evaluate(() => window.indexReads), 1)
+})
+
+test('home and My Favorites remove saved folders and files without opening them', async (t) => {
+  const page = await explorer(t, () => {
+    const folder = { name: 'Archive', url: 'view-file://archive/', localPath: 'D:\\Archive' }
+    let favorites = [folder]
+    let fileFavorites = [{ name: 'gone.txt', id: 'old-file', localPath: 'H:\\gone.txt' }]
+    window.viewDesktop.state = async () => ({ favorites, fileFavorites, shares: [], server: null })
+    window.viewDesktop.setFavorite = async (url, value) => {
+      if (url === folder.url && !value) favorites = []
+    }
+    window.viewDesktop.removeFileFavorite = async (id) => {
+      fileFavorites = fileFavorites.filter((item) => item.id !== id)
+    }
+    window.opens = 0
+    window.viewDesktop.list = async () => { window.opens++; return [] }
+    window.viewDesktop.openFileFavorite = async () => { window.opens++ }
+  })
+  await page.getByRole('button', { name: '返回首页' }).click()
+  const remove = page.getByRole('menuitem', { name: '取消收藏' })
+  await page.locator('.location-open').click({ button: 'right' })
+  await remove.click()
+  await page.getByRole('heading', { name: '还没有收藏的文件夹' }).waitFor()
+  await page.getByRole('button', { name: '我的收藏' }).click()
+  await page.locator('.location-open').filter({ hasText: 'gone.txt' }).click({ button: 'right' })
+  await remove.click()
+  await page.getByRole('heading', { name: '还没有收藏' }).waitFor()
+  assert.equal(await page.evaluate(() => window.opens), 1)
 })
 
 test('one compact directory toolbar leaves room for files and adapts to narrow panes', async (t) => {
@@ -592,6 +795,29 @@ test('search, type filters and sorting work together and recursive search is can
   assert(await page.locator('.workspace').evaluate((e) => e.scrollWidth <= e.clientWidth))
 })
 
+test('refresh repeats a recursive search even when only a descendant changed', async (t) => {
+  const page = await explorer(t, () => {
+    window.childName = 'old.txt'
+    window.scans = 0
+    window.viewDesktop.list = async (url) => {
+      if (!url.endsWith('/nested/')) return [{ name: 'nested', url: url + 'nested/', directory: true }]
+      window.scans++
+      return [{ name: window.childName, url: url + window.childName, directory: false }]
+    }
+  })
+  const search = page.getByLabel('搜索文件', { exact: true })
+  await search.fill('.txt')
+  await page.getByRole('button', { name: '搜索包含子目录' }).click()
+  await page.locator('[data-entry-url$="/old.txt"]').waitFor()
+  await page.evaluate(() => { window.childName = 'new.txt' })
+  await page.locator('.file-scroll').click({ button: 'right' })
+  await page.getByRole('menuitem', { name: '刷新' }).click()
+  await page.locator('[data-entry-url$="/new.txt"]').waitFor()
+  assert.equal(await search.inputValue(), '.txt')
+  assert.equal(await page.locator('[data-entry-url$="/old.txt"]').count(), 0)
+  assert.equal(await page.evaluate(() => window.scans), 2)
+})
+
 test('back waits for a recursive search before restoring its matched folder', async (t) => {
   const page = await explorer(t, () => {
     window.viewDesktop.list = async (url) => {
@@ -846,6 +1072,69 @@ test('recent files reopen PDF pages and text/Markdown progress across refresh, a
   await page.getByRole('button', { name: '清除历史' }).click()
   await page.getByRole('button', { name: '确认清除' }).click()
   assert.equal(await page.evaluate(() => localStorage.getItem('view.reading.v1')), null)
+})
+
+test('a single row of masonry photos fits the file pane without cropping or phantom scrolling', async (t) => {
+  const page = await explorer(t, () => {
+    localStorage.setItem('view.explorer.v1', JSON.stringify({
+      layout: 'masonry', sources: false, preview: false,
+    }))
+    const photos = [
+      ['portrait.jpg', 2, 3],
+      ['portrait-tall.jpg', 1, 3],
+      ['panorama.jpg', 4, 1],
+    ]
+    window.viewDesktop.list = async (url) => photos.map(([name, w, h]) => ({
+      name, directory: false, url: url + name,
+      thumbnailUrl: 'data:image/svg+xml,' + encodeURIComponent(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="' + w * 100 + '" height="' + h * 100 + '"/>',
+      ),
+    }))
+    window.viewDesktop.imageDimensions = async (urls) => urls.map((url) => {
+      // This photo only gets its dimensions once the thumbnail has decoded.
+      if (url.endsWith('portrait-tall.jpg')) return null
+      const [, width, height] = photos.find(([name]) => url.endsWith('/' + name))
+      return { width, height }
+    })
+  })
+  const search = page.getByLabel('搜索文件', { exact: true })
+  const check = async (query, ratios) => {
+    await search.fill(query)
+    const aspect = ratios.reduce((a, b) => a + b)
+    // Already decoded images can still have the old size until ResizeObserver runs.
+    await page.waitForFunction(({ count, aspect }) => {
+      const pane = document.querySelector('.file-scroll')
+      const block = document.querySelector('.masonry-block:not([data-pending])')
+      const fitted = Math.min(pane.clientHeight, pane.clientWidth / aspect)
+      return block && block.querySelectorAll('img[data-loaded]').length === count &&
+        !block.querySelector('[data-fallback]') && Math.abs(block.clientHeight - fitted) < 1
+    }, { count: ratios.length, aspect })
+    const { width, height, scrollHeight, tiles } = await page.locator('.file-scroll').evaluate((pane) => ({
+      width: pane.clientWidth,
+      height: pane.clientHeight,
+      scrollHeight: pane.scrollHeight,
+      tiles: [...pane.querySelectorAll('.masonry-photo')].map((el) => {
+        const rect = el.getBoundingClientRect()
+        return { left: rect.left - pane.getBoundingClientRect().left, width: rect.width, height: rect.height }
+      }),
+    }))
+    assert.equal(scrollHeight, height)
+    const fitted = Math.min(height, width / aspect)
+    let left = (width - fitted * aspect) / 2
+    for (const [i, tile] of tiles.entries()) {
+      assert(Math.abs(tile.left - left) < 1)
+      assert(Math.abs(tile.height - fitted) < 1)
+      assert(Math.abs(tile.width - fitted * ratios[i]) < 1)
+      left += tile.width
+    }
+  }
+  await check('portrait.jpg', [2 / 3])
+  await page.setViewportSize({ width: 1280, height: 540 })
+  await check('portrait.jpg', [2 / 3])
+  await check('portrait', [1 / 3, 2 / 3])
+  await page.setViewportSize({ width: 1280, height: 940 })
+  await check('portrait', [1 / 3, 2 / 3])
+  await check('panorama', [4])
 })
 
 test('masonry keeps the visible photo anchored when late portrait thumbnails change the group height', async (t) => {

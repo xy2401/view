@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react'
+import { AppSelect } from '../AppSelect'
 import { checkOffice } from './packages'
 import type { ViewerProps } from './registry'
 import { PreviewError } from './PreviewError'
 import { PreviewTools } from './PreviewTools'
+import { PageCount } from './PageCount'
 import type { SheetData } from './sheet.worker'
 
 export default function SheetView({ file, onDetails, onPackageInfo, toolbarHost }: ViewerProps) {
@@ -55,7 +57,7 @@ export default function SheetView({ file, onDetails, onPackageInfo, toolbarHost 
   return (
     <>
       <PreviewTools host={toolbarHost} className="sheet-tools">
-        <select
+        <AppSelect
           aria-label="工作表"
           value={index}
           onChange={(e) => move(0, 0, Number(e.target.value))}
@@ -65,13 +67,15 @@ export default function SheetView({ file, onDetails, onPackageInfo, toolbarHost 
               {name}
             </option>
           ))}
-        </select>
+        </AppSelect>
         {height > 80 && (
           <button aria-label="上一组行" title="上一组行" disabled={row === 0} onClick={() => move(row - 80, col)}>
             <ChevronLeft />
           </button>
         )}
-        <span title={rowRange}>{rowRange}</span>
+        {height > 80 ? (
+          <PageCount first={row + 1} last={row + rows.length} total={height} suffix=" 行" title={rowRange} alwaysRange />
+        ) : <span title={rowRange}>{rowRange}</span>}
         {height > 80 && (
           <button
             aria-label="下一组行" title="下一组行"

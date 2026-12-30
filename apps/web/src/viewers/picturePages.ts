@@ -1,7 +1,9 @@
 import type { Book, ChapterContent } from './book'
 import type { PageLayout } from './progress'
+import type { SpreadPreferences } from './spreadPreferences'
 import type { PageInfo } from './textPages'
-import { gutter, minSpreadWidth, showPair } from './readingLayout'
+import { imageBounds, placeImage } from './imageCrop'
+import { minSpreadWidth, showPair } from './readingLayout'
 
 export async function loadSection(book: Book, index: number, signal: AbortSignal) {
   const result = await book.chapter(book.chapters[index].path, signal)
@@ -16,6 +18,29 @@ export async function loadSection(book: Book, index: number, signal: AbortSignal
   }
 }
 
+// Use the cropped aspect for pairing and fitting, but keep displaying the
+// original decoded image so the analysis thumbnail never limits resolution.
+function pictureSize(img: HTMLImageElement, index: number, crop: boolean) {
+  const bounds = imageBounds(img, crop)
+  const w = bounds.right - bounds.left, h = bounds.bottom - bounds.top
+  const aspect = img.naturalWidth * w / (img.naturalHeight * h)
+  return {
+    aspect,
+    display(height: number) {
+      const width = height * aspect
+      img.alt ||= '第 ' + (index + 1) + ' 页'
+      placeImage(img, bounds, width, height)
+      if (w === 1 && h === 1) return img
+      const clip = document.createElement('div')
+      clip.className = 'picture-crop'
+      clip.style.width = width + 'px'
+      clip.style.height = height + 'px'
+      clip.append(img)
+      return clip
+    },
+  }
+}
+
 // Fixed-layout reading order entries each represent one page. Only combine
 // flattened pictures, never turn a reflowable chapter into a picture spread.
 export function picturePages(
@@ -24,53 +49,58 @@ export function picturePages(
   index: number,
   picture: HTMLImageElement,
   changed: (info: PageInfo) => void,
+  refresh: () => void,
 ) {
-  const { partner, landscape } = book.chapters[index]
+  const chapter = book.chapters[index]
   let other: ChapterContent | undefined
-  let requested = false
-  let mode: PageLayout = 'auto'
-  const controller = new AbortController()
+  let requested: number | undefined
+  let controller: AbortController | undefined
   const row = document.createElement('div')
   row.className = 'picture-spread'
-  row.style.gap = gutter + 'px'
   area.dataset.flow = 'pictures'
   area.replaceChildren(row)
 
-  function layout(selection: PageLayout | 'scroll') {
-    mode = selection === 'scroll' ? 'auto' : selection
+  function requestPartner(partner: number | undefined) {
+    if (requested === partner) return
+    controller?.abort()
+    other?.release()
+    other = undefined
+    requested = partner
+    if (partner === undefined) return
+    controller = new AbortController()
+    const { signal } = controller
+    void loadSection(book, partner, signal).then((page) => {
+      if (signal.aborted || !page.picture) return page.release()
+      other = page
+      refresh()
+    }).catch(() => { /* An unavailable partner must not hide the readable page. */ })
+  }
+
+  function layout(selection: PageLayout | 'scroll', { cover, gap, crop }: SpreadPreferences) {
+    const mode = selection === 'scroll' ? 'auto' : selection
     if (!area.clientWidth || !area.clientHeight || area.closest('[inert]')) return
     const css = getComputedStyle(area)
     const width = area.clientWidth - parseFloat(css.paddingInlineStart) - parseFloat(css.paddingInlineEnd)
     const height = area.clientHeight - parseFloat(css.paddingTop) - parseFloat(css.paddingBottom)
-    const ratio = (img: HTMLImageElement) => img.naturalWidth / img.naturalHeight
-    const images = [picture]
+    const partner = cover ? chapter.partnerWithCover : chapter.partner
+    const pair = partner != null && mode !== 'single' && width >= minSpreadWidth(gap) &&
+      (!(chapter.landscape || book.chapters[partner].landscape) || width > height)
+    requestPartner(pair ? partner : undefined)
+    const images = [pictureSize(picture, index, crop)]
     let first = index, last = index
-    if (partner != null && mode !== 'single' && width >= minSpreadWidth &&
-        (!(landscape || book.chapters[partner].landscape) || width > height)) {
-      if (!requested) {
-        requested = true
-        void loadSection(book, partner, controller.signal).then((page) => {
-          if (controller.signal.aborted || !page.picture) return page.release()
-          other = page
-          layout(mode)
-        }).catch(() => { /* An unavailable partner must not hide the readable page. */ })
-      }
-      if (other?.picture && showPair(mode, { width, height }, [ratio(picture), ratio(other.picture)])) {
+    if (pair && other?.picture) {
+      const facing = pictureSize(other.picture, partner, crop)
+      if (showPair(mode, { width, height }, [images[0].aspect, facing.aspect], gap)) {
         first = Math.min(index, partner)
         last = Math.max(index, partner)
-        if ((partner < index) !== book.rtl) images.unshift(other.picture)
-        else images.push(other.picture)
+        if ((partner < index) !== book.rtl) images.unshift(facing)
+        else images.push(facing)
       }
     }
-    const available = width - (images.length - 1) * gutter
-    const h = Math.min(height, available / images.reduce((sum, image) => sum + ratio(image), 0))
-    for (const img of images) {
-      const number = img === picture ? index : partner!
-      img.style.width = h * ratio(img) + 'px'
-      img.style.height = h + 'px'
-      img.alt ||= '第 ' + (number + 1) + ' 页'
-    }
-    row.replaceChildren(...images)
+    const available = width - (images.length - 1) * gap
+    const h = Math.min(height, available / images.reduce((sum, image) => sum + image.aspect, 0))
+    row.style.gap = gap + 'px'
+    row.replaceChildren(...images.map((image) => image.display(h)))
     changed({ first: first + 1, last: last + 1, total: book.chapters.length })
   }
 
@@ -78,8 +108,7 @@ export function picturePages(
     layout,
     turn: () => false,
     dispose() {
-      controller.abort()
-      other?.release()
+      requestPartner(undefined)
       row.remove()
       delete area.dataset.flow
     },

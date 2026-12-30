@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
+import { PageCount } from './PageCount'
 import {
   ChevronDown,
   ChevronUp,
@@ -17,8 +18,6 @@ import {
   Image,
   ListMusic,
   Music2,
-  Pause,
-  Play,
   Video,
   X,
 } from 'lucide-react'
@@ -29,13 +28,14 @@ import { FullscreenButton, FullscreenControls, useFullscreen } from './Fullscree
 import { DownloadButton } from './DownloadButton'
 import { FeedPlaylist } from './FeedPlaylist'
 import { FeedImage } from './FeedImage'
-import { PlaybackMode, nextIndex } from './PlaybackMode'
-import { playbackSettings } from './playback'
+import { SlideshowControls, startSlideshow } from './SlideshowControls'
+import { useSoundTurn } from './useSoundTurn'
+import { PlaybackMode, nextIndex, usePlaybackMode } from './PlaybackMode'
 import type { PlaybackControl } from './NativePlayer'
 import { MediaPlayer } from './MediaPlayer'
 import { mediaStep, useMediaWheel } from './mediaNavigation'
 import { useMediaFeed, type FeedItem, type FeedKind } from './useMediaFeed'
-import { slideshowIntervals, type ChangeBar, type ViewerPreferences } from '../settings/preferences'
+import type { ChangeBar, ViewerPreferences } from '../settings/preferences'
 
 const filters = [
   ['image', '图片', Image],
@@ -47,6 +47,7 @@ export function MediaFeed({
   observed,
   preferences,
   onBarChange,
+  onOptionsChange,
   place,
   root,
   entries,
@@ -59,6 +60,7 @@ export function MediaFeed({
   observed: ObservedKinds
   preferences: ViewerPreferences
   onBarChange: ChangeBar
+  onOptionsChange: (change: Partial<Pick<ViewerPreferences, 'feedSlideshow' | 'interval' | 'recursive' | 'muted'>>) => void
   place: Place
   root: LocationRef
   entries: Entry[]
@@ -68,15 +70,13 @@ export function MediaFeed({
   onUnauthorized: () => void
   error: string
 }) {
-  const [mode, setMode] = useState(playbackSettings.mode)
-  const [deep, setDeep] = useState(preferences.recursive)
+  const [mode, setMode] = usePlaybackMode('feed')
+  const { recursive: deep, interval, feedSlideshow } = preferences
   const [enabled, setEnabled] = useState({ image: true, video: true, audio: true })
   const [playlist, setPlaylist] = useState(false)
   const fullscreen = useFullscreen('feed')
   const showPlaylist = playlist && !fullscreen
   const [quiet, setQuiet] = useState(false)
-  const [interval, setIntervalSeconds] = useState(preferences.interval)
-  const [paused, setPaused] = useState(false)
   const [url, setUrl] = useState(start?.entry.url)
   const [search, setSearch] = useState('')
   const [scanAll, setScanAll] = useState(false)
@@ -171,21 +171,27 @@ export function MediaFeed({
       setPendingNext(undefined)
     }
   }, [activeUrl, nextUrl, more, pendingNext])
+  const sound = useSoundTurn('feed', current?.kind === 'image', () => {
+    if (showPlaylist) return
+    const next = visible.findIndex((item, i) => i > index && item.kind === 'image')
+    if (next !== -1) go(next)
+  }, () => {
+    if (feedSlideshow) onOptionsChange({ feedSlideshow: false })
+  })
+  const playing = feedSlideshow && !showPlaylist && !sound.open && current?.kind === 'image'
   useEffect(() => {
-    if (!interval || paused || showPlaylist || current?.kind !== 'image' || !nextUrl) return
-    const timer = window.setTimeout(() => setUrl(nextUrl), interval * 1000)
-    return () => clearTimeout(timer)
-  }, [activeUrl, current?.kind, nextUrl, interval, paused, showPlaylist])
+    if (!playing || !nextUrl || nextUrl === activeUrl) return
+    return startSlideshow(interval, () => setUrl(nextUrl))
+  }, [activeUrl, nextUrl, interval, playing])
 
   function togglePlayback() {
     const element = player.current
     if (element) {
       if (element.paused) void element.play().catch(() => {})
       else element.pause()
-    } else if (interval) setPaused(!paused)
-    else {
-      setPaused(false)
-      setIntervalSeconds(3)
+    } else if (current?.kind === 'image') {
+      sound.stop()
+      onOptionsChange({ feedSlideshow: !feedSlideshow })
     }
   }
   function toggleQuiet() {
@@ -196,15 +202,16 @@ export function MediaFeed({
   function keyDown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return
     const target = event.target as HTMLElement
-    if (target.isContentEditable || target.closest('input, select, textarea')) return
+    if (target.isContentEditable || target.closest('input, select, textarea, .sound-dialog')) return
     const media = player.current
     const step = mediaStep(event.key)
     if (step) {
       if (event.shiftKey) return
       event.preventDefault()
-      if (media && (event.key === 'ArrowLeft' || event.key === 'ArrowRight'))
-        media.currentTime = Math.max(0, media.currentTime + step * preferences.seek)
-      else go(index + step)
+      if (media && (event.key === 'ArrowLeft' || event.key === 'ArrowRight')) {
+        const seek = current?.kind === 'audio' ? preferences.audioSeek : preferences.seek
+        media.currentTime = Math.max(0, media.currentTime + step * seek)
+      } else go(index + step)
       return
     }
     switch (event.key.toLowerCase()) {
@@ -233,6 +240,16 @@ export function MediaFeed({
     setEnabled({ ...enabled, [kind]: !enabled[kind] })
   }
 
+  const slideshow = current?.kind === 'image' && (
+    <>
+      <SlideshowControls playing={feedSlideshow} toggle={togglePlayback} seconds={interval}
+        change={(interval) => {
+          sound.stop()
+          onOptionsChange({ interval, feedSlideshow: true })
+        }} />
+      {sound.button}
+    </>
+  )
   return (
     <Modal className="feed-dialog" label="媒体流" onClose={onClose}>
       <div
@@ -240,6 +257,7 @@ export function MediaFeed({
         data-fullscreen="feed"
         onKeyDown={keyDown}
       >
+        {sound.dialog}
         <header className="feed-bar" hidden={quiet}>
           <button
             className="btn"
@@ -249,19 +267,19 @@ export function MediaFeed({
             onClick={() => setPlaylist(!playlist)}
           >
             <ListMusic />
-            {current ? index + 1 : 0} / {visible.length}
-            {more ? '+' : ''}
+            <PageCount first={current ? index + 1 : 0} total={visible.length}
+              suffix={<bdi className="count-more">{more ? '+' : ''}</bdi>} />
           </button>
           <div className="feed-filters" role="group" aria-label="媒体类型">
             {filters.map(([kind, name, Icon]) => (
               <button key={kind} aria-pressed={enabled[kind]} onClick={() => filter(kind)}>
                 <Icon />
-                {name} {counts[kind]}
+                {name} <bdi className="count-value">{counts[kind]}</bdi>
               </button>
             ))}
             <button
               aria-pressed={deep}
-              onClick={() => setDeep(!deep)}
+              onClick={() => onOptionsChange({ recursive: !deep })}
               title="递归读取当前目录下的媒体"
             >
               <FolderTree />
@@ -348,14 +366,15 @@ export function MediaFeed({
                       engineHost={engineSlot}
                       videoOrder={preferences.videoOrder}
                       audioEngine={preferences.audioEngine}
-                      autoSubtitles={preferences.subtitles}
+                      autoSubtitles={item.kind === 'audio' ? preferences.lyrics : preferences.subtitles}
                       entry={item.entry}
                       siblings={item.siblings}
                       kind={item.kind}
                       player={player}
                       feedMuted={feedMuted}
+                      onFeedMute={(muted) => onOptionsChange({ muted })}
                       quiet={quiet && !fullscreen}
-                      seek={preferences.seek}
+                      seek={item.kind === 'audio' ? preferences.audioSeek : preferences.seek}
                       onEnded={(element) => {
                         if (activeUrl === nextUrl) {
                           element.currentTime = 0
@@ -397,36 +416,7 @@ export function MediaFeed({
           {current && renderStar(current.entry)}
           {current && <DownloadButton entry={current.entry} />}
           <PlaybackMode feed value={mode} change={setMode} />
-          {current?.kind !== 'video' && current?.kind !== 'audio' && (
-            <div className="feed-slideshow">
-              <button
-                className="icon-btn"
-                aria-label={interval && !paused ? '暂停幻灯片' : '播放幻灯片'}
-                title="图片幻灯片"
-                onClick={() => {
-                  if (!interval) setIntervalSeconds(3)
-                  setPaused(!!interval && !paused)
-                }}
-              >
-                {interval && !paused ? <Pause /> : <Play />}
-              </button>
-              <select
-                aria-label="幻灯片间隔"
-                value={interval}
-                onChange={(e) => {
-                  setPaused(false)
-                  setIntervalSeconds(Number(e.target.value))
-                }}
-              >
-                <option value={0}>幻灯片关</option>
-                {slideshowIntervals.slice(1).map((s) => (
-                  <option key={s} value={s}>
-                    {s} 秒 / 张
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+          {!fullscreen && slideshow}
           <button
             className="icon-btn"
             disabled={index <= 0}
@@ -449,11 +439,12 @@ export function MediaFeed({
         {fullscreen && (
           <FullscreenControls
             scope="feed"
-            preferences={preferences}
+            preferences={preferences.bars.feed}
             onBarChange={onBarChange}
             navigation={{ entries: fullscreenEntries, index, choose: go }}
             video={current?.kind === 'video'}
           >
+            {slideshow}
             {current?.kind === 'video' && <div className="engine-slot" ref={setEngineSlot} />}
           </FullscreenControls>
         )}

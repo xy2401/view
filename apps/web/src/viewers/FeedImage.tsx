@@ -1,5 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import type { Entry } from '../sources'
+import { onViewerSettingsApplied, readViewerSettings, saveViewerSettings } from './viewerSettings'
+
+function readScale() {
+  const saved = readViewerSettings('feed').imageZoom
+  return typeof saved === 'number' && saved >= 1 && saved <= 8 ? saved : 1
+}
 
 type Point = { x: number; y: number }
 const center = (a: Touch, b?: Touch) => ({
@@ -11,15 +17,15 @@ const center = (a: Touch, b?: Touch) => ({
 export function FeedImage({ entry }: { entry: Entry }) {
   const ref = useRef<HTMLImageElement>(null)
   const [failed, setFailed] = useState(false)
-  useEffect(() => {
+  useLayoutEffect(() => {
     const img = ref.current
     const frame = img?.parentElement
     if (!img || !frame) return
     let prior: ReturnType<typeof center> | undefined
     let drag: Point | undefined
-    let scale = 1,
-      x = 0,
-      y = 0
+    // Feed zoom is a multiple of the fitted image, unlike normal preview zoom.
+    let scale = readScale()
+    let x = 0, y = 0
     function apply(point: Point, next: Point, factor: number) {
       const rect = frame!.getBoundingClientRect()
       const zoom = Math.min(8, Math.max(1, scale * factor))
@@ -43,14 +49,21 @@ export function FeedImage({ entry }: { entry: Entry }) {
         rect.top + rect.height / 2,
         img!.naturalHeight * fit * zoom - rect.height,
       )
-      scale = zoom
+      if (scale !== zoom) {
+        scale = zoom
+        saveViewerSettings('feed', { imageZoom: scale }, 150)
+      }
+      render()
+    }
+    function render() {
       img!.style.transform =
         scale > 1 ? 'translate(' + x + 'px,' + y + 'px) scale(' + scale + ')' : ''
       img!.style.touchAction = scale > 1 ? 'none' : 'pan-y'
       img!.style.cursor = scale > 1 ? 'grab' : 'zoom-in'
     }
-    function reset() {
-      apply({ x: 0, y: 0 }, { x: 0, y: 0 }, 0)
+    function recenter() {
+      x = y = 0
+      render()
     }
     function double(e: MouseEvent) {
       if (!img!.naturalWidth) return
@@ -95,8 +108,17 @@ export function FeedImage({ entry }: { entry: Entry }) {
       },
       options,
     )
-    window.addEventListener('resize', reset, options)
-    return () => events.abort()
+    render()
+    window.addEventListener('resize', recenter, options)
+    const unsubscribe = onViewerSettingsApplied((viewer, changes) => {
+      if (viewer !== 'feed' || !('imageZoom' in changes)) return
+      scale = readScale()
+      recenter()
+    })
+    return () => {
+      unsubscribe()
+      events.abort()
+    }
   }, [entry.url])
   return failed ? (
     <p role="alert">无法显示这张图片。</p>

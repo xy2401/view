@@ -1,4 +1,6 @@
-import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Range, Toggle, type Group, type Row } from './SettingControls'
+import { AppSelect, selectWithKeys } from '../AppSelect'
 import { maxCoverRulesLength } from '../../../desktop/src/sharing/cover-rules.mjs'
 import { automaticMemory, clearPhotoMemory, photoStats } from '../viewers/photoCache'
 import {
@@ -14,8 +16,6 @@ import {
   Activity,
   ArrowLeft,
   Check,
-  BookOpen,
-  Clapperboard,
   FileSliders,
   FolderOpen,
   HardDrive,
@@ -26,10 +26,8 @@ import {
   PanelsTopLeft,
   RotateCcw,
   Search,
-  Video,
   X,
 } from 'lucide-react'
-import { BarPositionSelect } from './BarPositionSelect'
 import { About } from './About'
 import { appIcons } from './appIcons'
 import { Diagnostics } from './Diagnostics'
@@ -38,22 +36,15 @@ import { CacheLimitOptions, CacheManager } from './CacheManager'
 import type { CacheBuild } from './useThumbnailBuild'
 import { defaults, type Preferences } from '../browser/Panes'
 import type { DesktopState, LocationRef, ThumbnailSettings } from '../sources/types'
-import {
-  fileTypes,
-  slideshowIntervals,
-  viewers,
-  type OpenMode,
-  type ViewerPreferences,
-} from './preferences'
-import { VideoPriority } from './VideoPriority'
+import type { ViewerPreferences } from './preferences'
+import { applyViewerSettings } from '../viewers/viewerSettings'
+import { catalog, viewerCount, viewerIds, viewerGroups, ViewerOverview } from './ViewerSettings'
+import { optionDefaults, readViewerOptions, resetViewer, type ViewerId } from './viewerOptions'
 import './settings.css'
 
 const sections = [
   { group: '常规', id: 'layout', title: '布局与浏览', icon: PanelsTopLeft },
-  { group: '常规', id: 'preview', title: '默认预览', icon: FileSliders },
-  { group: '媒体', id: 'photos', title: '图片与阅读', icon: BookOpen },
-  { group: '媒体', id: 'playback', title: '视频与音频', icon: Video },
-  { group: '媒体', id: 'media', title: '媒体流与字幕', icon: Clapperboard },
+  { group: '常规', id: 'preview', title: '预览器', icon: FileSliders },
   { group: '性能与存储', id: 'thumbnails', title: '缩略图与缓存', icon: Image },
   { group: '性能与存储', id: 'performance', title: '浏览性能', icon: Gauge },
   { group: '性能与存储', id: 'directory', title: '应用目录', icon: HardDrive },
@@ -63,9 +54,6 @@ const sections = [
 ] as const
 const sectionGroups = [...new Set(sections.map(({ group }) => group))]
 type Section = (typeof sections)[number]['id']
-type Row = { name: string; hint?: string; control?: ReactNode; wide?: boolean; keywords?: string }
-type Group = { title: string; note?: string; rows: Row[]; layout?: 'pair' | 'manager' }
-
 // A reverted change should hide the save bar, even if a map was rebuilt in a different order.
 function sameSettings(a: unknown, b: unknown): boolean {
   if (a === b) return true
@@ -73,66 +61,6 @@ function sameSettings(a: unknown, b: unknown): boolean {
   const left = a as Record<string, unknown>, right = b as Record<string, unknown>
   return [...new Set([...Object.keys(left), ...Object.keys(right)])]
     .every((key) => sameSettings(left[key], right[key]))
-}
-
-function Toggle({
-  label,
-  value,
-  change,
-}: {
-  label: string
-  value: boolean
-  change: (v: boolean) => void
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-label={label}
-      aria-checked={value}
-      className="pref-switch"
-      onClick={() => change(!value)}
-    >
-      <span />
-    </button>
-  )
-}
-
-function Range({
-  label,
-  value,
-  min,
-  max,
-  step = 1,
-  unit = '',
-  change,
-}: {
-  label: string
-  value: number
-  min: number
-  max: number
-  step?: number
-  unit?: string
-  change: (v: number) => void
-}) {
-  return (
-    <div className="pref-range">
-      <input
-        type="range"
-        aria-label={label}
-        min={min}
-        max={max}
-        step={step}
-        value={Math.round(value)}
-        aria-valuetext={Math.round(value) + unit}
-        onChange={(e) => change(e.target.valueAsNumber)}
-      />
-      <output>
-        {Math.round(value)}
-        {unit}
-      </output>
-    </div>
-  )
 }
 
 export function Settings({
@@ -162,6 +90,9 @@ export function Settings({
   )
   const [directory, setDirectory] = useState(storage?.next)
   const [section, setSection] = useState<Section>(canGenerate ? 'thumbnails' : 'layout')
+  const [selectedViewer, setSelectedViewer] = useState<ViewerId>()
+  const [initialOptions] = useState(readViewerOptions)
+  const [options, setOptions] = useState(initialOptions)
   const [search, setSearch] = useState('')
   const [draft, setDraft] = useState(preferences)
   const [thumb, setThumb] = useState(desktop?.thumbnailSettings)
@@ -169,23 +100,35 @@ export function Settings({
   const [error, setError] = useState('')
   const [confirm, setConfirm] = useState<'leave' | 'reset'>()
   const searchInput = useRef<HTMLInputElement>(null)
-  const dirty = directory !== storage?.next || !sameSettings(draft, preferences) ||
+  const dirty = directory !== storage?.next || !sameSettings(draft, preferences) || !sameSettings(options, initialOptions) ||
     !sameSettings(thumb, desktop?.thumbnailSettings)
   function leave() {
     if (saving) return
     if (dirty) setConfirm('leave')
     else onClose()
   }
-  function navigate(id: Section) {
+  function navigate(id: Section, viewerId?: ViewerId) {
     setSearch('')
+    setSelectedViewer(viewerId)
     setSection(id)
   }
   const policy = desktop?.thumbnailPolicy
   const query = search.trim().toLowerCase()
   const content = useRef<HTMLDivElement>(null)
+  const backToList = useRef<HTMLButtonElement>(null)
+  const lastViewer = useRef<ViewerId>(undefined)
   useLayoutEffect(() => {
     content.current?.scrollTo(0, 0)
-  }, [query, section])
+    // Drilling into a viewer removes the focused card. Keep shortcuts and Tab
+    // working, and return to the same card even in a long, single-column list.
+    if (section === 'preview' && !query && document.activeElement !== searchInput.current) {
+      if (selectedViewer) backToList.current?.focus()
+      else if (lastViewer.current) {
+        content.current?.querySelector<HTMLButtonElement>('[data-viewer="' + lastViewer.current + '"]')?.focus()
+      }
+    }
+    lastViewer.current = selectedViewer
+  }, [query, section, selectedViewer])
   const invalid = !!(
     thumb &&
     policy &&
@@ -208,7 +151,7 @@ export function Settings({
       name,
       hint,
       control: (
-        <select
+        <AppSelect
           aria-label={name}
           value={String(browsing[key])}
           onChange={(e) => changeBrowsing({ [key]: options[e.currentTarget.selectedIndex][0] })}
@@ -218,7 +161,7 @@ export function Settings({
               {text}
             </option>
           ))}
-        </select>
+        </AppSelect>
       ),
     }
   }
@@ -232,6 +175,7 @@ export function Settings({
   function reset() {
     setConfirm(undefined)
     setDraft(defaults)
+    setOptions(optionDefaults)
     setThumb(policy?.defaults)
     setError('')
   }
@@ -266,28 +210,10 @@ export function Settings({
         changeBrowsing({ keys: defaultKeys })
         break
       case 'preview':
-        updateViewer({ openAs: {} })
-        break
-      case 'photos':
-        updateViewer({
-          browsing: { ...browsing, seconds: browsingDefaults.seconds },
-          checkerboard: defaults.viewer.checkerboard,
-          filmstrip: defaults.viewer.filmstrip,
-          toolbar: defaults.viewer.toolbar,
-        })
-        break
-      case 'playback': {
-        const { seek, videoOrder, audioEngine, autoplayVideo, autoplayAudio, hoverVideo } = defaults.viewer
-        updateViewer({ seek, videoOrder, audioEngine, autoplayVideo, autoplayAudio, hoverVideo })
-        break
-      }
-      case 'media':
-        updateViewer({
-          recursive: defaults.viewer.recursive,
-          muted: defaults.viewer.muted,
-          interval: defaults.viewer.interval,
-          subtitles: defaults.viewer.subtitles,
-        })
+        if (selectedViewer) {
+          update({ viewer: resetViewer(selectedViewer, viewer) })
+          setOptions((previous) => ({ ...previous, [selectedViewer]: optionDefaults[selectedViewer] }))
+        }
         break
     }
     setError('')
@@ -299,6 +225,9 @@ export function Settings({
     setError('')
     try {
       await onSave(draft, thumb, directory)
+      for (const id of viewerIds) {
+        if (initialOptions[id] !== options[id]) applyViewerSettings(id, initialOptions[id], options[id])
+      }
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败，请重试。')
@@ -383,13 +312,13 @@ export function Settings({
       name: '默认缓存容量上限',
       hint: '每个缓存文件独立计算，超限后优先清理该文件中较久未用的缩略图。',
       control: (
-        <select
+        <AppSelect
           aria-label="默认缓存容量上限"
           value={thumb.cacheLimitMB}
           onChange={(event) => setThumb({ ...thumb, cacheLimitMB: Number(event.target.value) })}
         >
           <CacheLimitOptions limits={policy.cacheLimitsMB} />
-        </select>
+        </AppSelect>
       ),
     })
     cache.push({
@@ -420,7 +349,7 @@ export function Settings({
       ],
     })
   }
-  const groups: Record<Exclude<Section, 'about' | 'diagnostics'>, Group[]> = {
+  const groups: Record<Exclude<Section, 'preview' | 'about' | 'diagnostics'>, Group[]> = {
     directory: storage
       ? [
           {
@@ -616,7 +545,7 @@ export function Settings({
         rows: commandNames.map((cmd) => ({
           name: commands[cmd][0],
           control: (
-            <select
+            <AppSelect
               aria-label={commands[cmd][0] + ' 快捷键'}
               value={browsing.keys[cmd]}
               onChange={(e) => {
@@ -632,7 +561,7 @@ export function Settings({
                   {key === 'Space' ? '空格' : key}
                 </option>
               ))}
-            </select>
+            </AppSelect>
           ),
         })),
       },
@@ -652,7 +581,7 @@ export function Settings({
           {
             name: '外观',
             control: (
-              <select
+              <AppSelect
                 aria-label="外观"
                 value={draft.theme}
                 onChange={(e) => update({ theme: e.target.value as Preferences['theme'] })}
@@ -660,7 +589,7 @@ export function Settings({
                 <option value="system">跟随系统</option>
                 <option value="light">浅色</option>
                 <option value="dark">深色</option>
-              </select>
+              </AppSelect>
             ),
           },
           {
@@ -699,7 +628,7 @@ export function Settings({
             name: '文件视图',
             hint: '和文件区的视图按钮同步，记住上次选择。',
             control: (
-              <select
+              <AppSelect
                 aria-label="文件视图"
                 value={draft.layout}
                 onChange={(e) => update({ layout: e.target.value as Preferences['layout'] })}
@@ -707,7 +636,7 @@ export function Settings({
                 <option value="list">列表</option>
                 <option value="grid">缩略图网格</option>
                 <option value="masonry">瀑布流</option>
-              </select>
+              </AppSelect>
             ),
           },
         ],
@@ -842,218 +771,6 @@ export function Settings({
         ],
       },
     ],
-    photos: [
-      {
-        title: '图片与全屏预览',
-        rows: [
-          choices(
-            '幻灯片间隔',
-            'seconds',
-            [1, 2, 3, 5, 10, 15, 30].map((n) => [n, n + ' 秒']),
-            '在图片工具栏开始播放，只轮播图片。',
-          ),
-          {
-            name: '全屏胶卷栏',
-            hint: '预览和媒体流共用。可在全屏工具栏切换位置或隐藏缩略图。',
-            control: (
-              <BarPositionSelect
-                bar="filmstrip"
-                value={viewer.filmstrip}
-                change={(_, filmstrip) => updateViewer({ filmstrip })}
-              />
-            ),
-          },
-          {
-            name: '全屏工具栏',
-            hint: '隐藏后，单击画面或按 Tab 可临时显示，按 Esc 退出全屏。',
-            control: (
-              <BarPositionSelect
-                bar="toolbar"
-                value={viewer.toolbar}
-                change={(_, toolbar) => updateViewer({ toolbar })}
-              />
-            ),
-          },
-          {
-            name: '透明背景棋盘格',
-            hint: '方便辨认透明区域，与图片工具栏同步。',
-            control: (
-              <Toggle
-                label="透明背景棋盘格"
-                value={viewer.checkerboard}
-                change={(checkerboard) => updateViewer({ checkerboard })}
-              />
-            ),
-          },
-        ],
-      },
-    ],
-    preview: [
-      {
-        title: '按文件类型选择默认打开方式',
-        note: '遇到未知格式或预览失败时，可用十六进制检查文件头。Markdown 可在标题栏切换排版和源码。',
-        rows: fileTypes.map((type) => ({
-          name: viewers[type].label,
-          control: (
-            <select
-              aria-label={viewers[type].label + ' 默认打开方式'}
-              value={viewer.openAs[type] ?? 'preview'}
-              onChange={(e) => {
-                const openAs = { ...viewer.openAs }
-                const mode = e.target.value as OpenMode
-                if (mode === 'preview') delete openAs[type]
-                else openAs[type] = mode
-                updateViewer({ openAs })
-              }}
-            >
-              <option value="preview">{viewers[type].preview}</option>
-              {viewers[type].source && (
-                <option value="source">{type === 'markdown' ? '源码' : '按文本查看'}</option>
-              )}
-              <option value="hex">十六进制</option>
-            </select>
-          ),
-        })),
-      },
-    ],
-    playback: [
-      {
-        title: '音视频播放',
-        rows: [
-          ...(window.viewDesktop?.nativeMedia ? [{
-            name: '视频播放优先级',
-            wide: true,
-            hint: '从左到右依次尝试，拖动或点击箭头调整顺序。在线地址和 M3U8 使用浏览器。',
-            keywords: '本地播放引擎 mpv FFmpeg Chromium 硬件解码 软件解码 硬解 软解 排序 ZIP CBZ Store',
-            control: (
-              <VideoPriority order={viewer.videoOrder} onChange={(videoOrder) => updateViewer({ videoOrder })} />
-            ),
-          }, {
-            name: '音频播放引擎',
-            hint: '仅用于本地音频。内置播放器无法播放时自动尝试浏览器。',
-            keywords: 'mpv FFmpeg Chromium',
-            control: (
-              <select aria-label="音频播放引擎" value={viewer.audioEngine}
-                onChange={(event) => updateViewer({ audioEngine: event.target.value === 'browser' ? 'browser' : 'mpv' })}>
-                <option value="mpv">内置 mpv</option>
-                <option value="browser">浏览器</option>
-              </select>
-            ),
-          }] : []),
-          {
-            name: '视频自动播放',
-            hint: '在右侧预览、双击打开或切换到视频时自动播放。',
-            control: (
-              <Toggle
-                label="视频自动播放"
-                value={viewer.autoplayVideo}
-                change={(autoplayVideo) => updateViewer({ autoplayVideo })}
-              />
-            ),
-          },
-          {
-            name: '音频自动播放',
-            hint: '在右侧预览、双击打开或切换到音频时自动播放。',
-            control: (
-              <Toggle
-                label="音频自动播放"
-                value={viewer.autoplayAudio}
-                change={(autoplayAudio) => updateViewer({ autoplayAudio })}
-              />
-            ),
-          },
-          {
-            name: '快进和快退',
-            hint: '在媒体流或聚焦播放器时使用左右方向键。按住视频画面可临时加速。',
-            control: (
-              <select
-                aria-label="快进和快退"
-                value={viewer.seek}
-                onChange={(e) => updateViewer({ seek: Number(e.target.value) })}
-              >
-                {[5, 10, 30].map((value) => (
-                  <option key={value} value={value}>
-                    {value} 秒
-                  </option>
-                ))}
-              </select>
-            ),
-          },
-          {
-            name: '悬停预览视频',
-            hint: '鼠标停在缩略图上时静音播放。远程位置会读取视频数据。',
-            control: (
-              <Toggle
-                label="悬停预览视频"
-                value={viewer.hoverVideo}
-                change={(hoverVideo) => updateViewer({ hoverVideo })}
-              />
-            ),
-          },
-        ],
-      },
-    ],
-    media: [
-      {
-        title: '进入媒体流时',
-        rows: [
-          {
-            name: '包含子目录',
-            hint: '递归查找图片、视频和音频。',
-            control: (
-              <Toggle
-                label="包含子目录"
-                value={viewer.recursive}
-                change={(recursive) => updateViewer({ recursive })}
-              />
-            ),
-          },
-          {
-            name: '默认静音',
-            hint: '部分浏览器会限制有声自动播放。',
-            control: (
-              <Toggle
-                label="默认静音"
-                value={viewer.muted}
-                change={(muted) => updateViewer({ muted })}
-              />
-            ),
-          },
-          {
-            name: '图片幻灯片',
-            control: (
-              <select
-                aria-label="图片幻灯片"
-                value={viewer.interval}
-                onChange={(e) => updateViewer({ interval: Number(e.target.value) })}
-              >
-                {slideshowIntervals.map((s) => (
-                  <option key={s} value={s}>
-                    {s ? s + ' 秒 / 张' : '关闭'}
-                  </option>
-                ))}
-              </select>
-            ),
-          },
-        ],
-      },
-      {
-        title: '视频字幕和音频歌词',
-        rows: [
-          {
-            name: '自动匹配字幕',
-            hint: '在预览和媒体流中自动加载同目录的匹配字幕。关闭后仍可手动选择。',
-            control: (
-              <Toggle
-                label="自动匹配字幕"
-                value={viewer.subtitles}
-                change={(subtitles) => updateViewer({ subtitles })}
-              />
-            ),
-          },
-        ],
-      },
-    ],
   }
 
   const showDiagnostics = diagnostics && (query
@@ -1062,20 +779,32 @@ export function Settings({
   const showAbout = query
     ? '关于与许可 about license 版本 许可证 开源 第三方组件 类库 依赖 内置资源'.includes(query)
     : section === 'about'
+  const terms = query.split(/\s+/)
   const results = categories.flatMap(({ id, title }) => {
     if (id === 'about' || id === 'diagnostics' || (!query && section !== id)) return []
-    return groups[id].flatMap((group) => {
-      const rows = group.rows.filter(
-        (row) =>
-          !query ||
-          [title, group.title, row.name, row.hint, row.keywords, group.note]
-            .join(' ')
-            .toLowerCase()
-            .includes(query),
-      )
-      return rows.length ? [{ ...group, category: title, rows }] : []
+    const candidates = id === 'preview'
+      ? (query ? viewerIds : selectedViewer ? [selectedViewer] : []).flatMap((key) => {
+          const { title, formats } = catalog[key]
+          return viewerGroups(key, viewer, updateViewer, options[key], (patch) =>
+            setOptions((current) => ({ ...current, [key]: { ...current[key], ...patch } })),
+          ).map((group) => ({ ...group, category: title, formats, viewer: key }))
+        })
+      : groups[id].map((group) => ({ ...group, category: title, formats: '', viewer: undefined }))
+    return candidates.flatMap((group) => {
+      const rows = !query ? group.rows : group.rows.filter((row) => {
+        const text = [title, group.category, group.formats, group.title, row.name, row.hint, row.keywords, group.note]
+          .join(' ').toLowerCase()
+        return terms.every((term) => text.includes(term))
+      })
+      return rows.length ? [{ ...group, rows }] : []
     })
   })
+
+  const overview = !query && section === 'preview' && !selectedViewer
+  const detail = !query && section === 'preview' && selectedViewer ? catalog[selectedViewer] : null
+  function customized(id: ViewerId) {
+    return !sameSettings(options[id], optionDefaults[id]) || !sameSettings(viewer, resetViewer(id, viewer))
+  }
 
   const current = categories.find(({ id }) => id === section)!
   const wide = showAbout || results.some(({ layout }) => layout === 'manager') || section === 'shortcuts'
@@ -1085,6 +814,8 @@ export function Settings({
         className="settings-shell"
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || (event.target as Element).closest('dialog') !== event.currentTarget.parentElement) return
+          if (event.target instanceof HTMLOptionElement) return
+          selectWithKeys(event)
           if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
             event.preventDefault()
             searchInput.current?.select()
@@ -1128,11 +859,13 @@ export function Settings({
                 {categories.filter((item) => item.group === group).map(({ id, title, icon: Icon }) => (
                   <button
                     key={id}
+                    aria-label={title}
                     aria-current={!query && section === id ? 'page' : undefined}
                     onClick={() => navigate(id)}
                   >
                     <Icon />
                     {title}
+                    {id === 'preview' && <span className="viewer-count">{viewerCount}</span>}
                   </button>
                 ))}
               </div>
@@ -1151,9 +884,16 @@ export function Settings({
         </aside>
         <div className={'settings-main' + (wide ? ' wide' : '')}>
           <div className="settings-section-title settings-width">
-            <h2>{query ? '搜索结果' : current.title}</h2>
-            <select
+            {detail ? (
+              <div className="viewer-breadcrumb">
+                <button ref={backToList} className="icon-btn" aria-label="返回预览器列表" title="返回预览器列表"
+                  onClick={() => navigate('preview')}><ArrowLeft /></button>
+                <h2>{detail.title}</h2>
+              </div>
+            ) : <h2>{query ? '搜索结果' : current.title}</h2>}
+            <AppSelect
               className="settings-jump"
+              hidden={!!detail}
               aria-label="设置分类"
               value={query ? '' : section}
               onChange={(event) => navigate(event.target.value as Section)}
@@ -1166,11 +906,12 @@ export function Settings({
                   ))}
                 </optgroup>
               ))}
-            </select>
+            </AppSelect>
             {query ? (
-              <button className="text-btn" onClick={() => setSearch('')}><X />清除搜索</button>
-            ) : !showAbout && !showDiagnostics && (
-              <button className="text-btn" disabled={saving} onClick={resetSection}>
+              <button className="text-btn" onClick={() => { setSearch(''); searchInput.current?.focus() }}><X />清除搜索</button>
+            ) : !overview && !showAbout && !showDiagnostics && (
+              <button className="text-btn" disabled={saving} onClick={resetSection}
+                title={detail ? '仅恢复「' + detail.title + '」的默认设置，保留文件进度' : undefined}>
                 <RotateCcw />
                 {section === 'directory' ? '恢复默认目录' : '恢复本页默认值'}
               </button>
@@ -1178,10 +919,22 @@ export function Settings({
           </div>
           <div className="settings-content" ref={content}>
             <div className="settings-width">
-              {!results.length && !showAbout && !showDiagnostics && <p>没有找到相关设置，请换个关键词。</p>}
-              {results.map((group) => (
-                <section key={group.title}>
-                  <h3>{query && <span>{group.category} / </span>}{group.title}</h3>
+              {overview && <ViewerOverview open={(id) => navigate('preview', id)} customized={customized} />}
+              {detail && <div className="viewer-description">
+                <detail.icon aria-hidden="true" />
+                <span>{detail.formats}</span>
+                <small>{selectedViewer && customized(selectedViewer) ? '已自定义' : '默认设置'}</small>
+              </div>}
+              {!overview && !results.length && !showAbout && !showDiagnostics && <p>没有找到相关设置，请换个关键词。</p>}
+              {results.map((group, index) => (
+                <section key={group.category + '/' + group.title}>
+                  <h3>{query && <span>{group.category} / </span>}{group.title}
+                    {query && group.viewer && results[index - 1]?.viewer !== group.viewer && (
+                      <button className="text-btn viewer-link" onClick={() => navigate('preview', group.viewer)}>
+                        查看{group.category}设置
+                      </button>
+                    )}
+                  </h3>
                   {group.layout === 'manager' ? group.rows[0].control : (
                     <div className={'pref-group' + (group.layout === 'pair' ? ' pref-pair' : '')}>
                       {group.rows.map((row) => (
@@ -1230,7 +983,7 @@ export function Settings({
           {confirm === 'reset' ? (
             <>
               <h2>恢复全部默认值？</h2>
-              <p className="settings-confirm">所有分类的偏好和缓存上限将在保存后重置。应用目录、收藏、共享和已有缓存会保留。</p>
+              <p className="settings-confirm">保存后将重置所有分类和预览器的设置，包括缓存上限。阅读和播放进度、应用目录、收藏、共享和已有缓存会保留。</p>
               <div className="form-actions">
                 <button className="btn" onClick={() => setConfirm(undefined)}>取消</button>
                 <button className="btn primary" onClick={reset}>恢复默认值</button>

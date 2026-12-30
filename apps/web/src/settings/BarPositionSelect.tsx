@@ -1,4 +1,5 @@
 import { GalleryThumbnails, PanelBottom, PanelLeft, PanelRight, PanelTop, EyeOff } from 'lucide-react'
+import { AppSelect } from '../AppSelect'
 import type { BarPosition, ChangeBar, FullscreenBar } from './preferences'
 
 const positions = {
@@ -21,8 +22,9 @@ export function BarPositionSelect({
   compact?: boolean
 }) {
   const label = bar === 'filmstrip' ? '全屏胶卷栏' : '全屏工具栏'
+  const Select = compact ? 'select' : AppSelect
   const select = (
-    <select
+    <Select
       name={bar}
       aria-label={label}
       value={value}
@@ -42,7 +44,7 @@ export function BarPositionSelect({
           {positions[position][0]}
         </option>
       ))}
-    </select>
+    </Select>
   )
   if (!compact) return select
   const Icon = bar === 'filmstrip' ? GalleryThumbnails : positions[value][1]

@@ -85,8 +85,9 @@ import { DavLogin } from './locations/DavLogin'
 import { closeDavSession, hasDavSession } from './sources/davSession'
 import { Sharing } from './locations/Sharing'
 import { Preview } from './viewers/Preview'
+import { PageCount } from './viewers/PageCount'
 import { Settings } from './settings/Settings'
-import type { ChangeBar } from './settings/preferences'
+import { setBar, type ViewerPreferences } from './settings/preferences'
 
 type Mode = 'static' | 'hosted' | 'desktop'
 type Crumb = Directory['trail'][number]
@@ -1298,19 +1299,16 @@ export default function App() {
       )}
     </>
   )
-  const changeBar: ChangeBar = (bar, position) => {
-    setPanePrefs((p) => ({ ...p, viewer: { ...p.viewer, [bar]: position } }))
+  function changeViewer(change: Partial<ViewerPreferences>) {
+    setPanePrefs((p) => ({ ...p, viewer: { ...p.viewer, ...change } }))
   }
   const inspector = !canPreview ? null : file ? (
     <Preview
       observed={observed}
       archiveSource={archiveSource(directory?.place, file)}
       preferences={panes.prefs.viewer}
-      onBarChange={changeBar}
+      onPreferences={changeViewer}
       remote={networkPlace(directory?.place)}
-      onCheckerboard={(checkerboard) =>
-        panes.set((p) => ({ ...p, viewer: { ...p.viewer, checkerboard } }))
-      }
       entry={file}
       entries={visibleEntries}
       directoryEntries={directoryEntries}
@@ -1373,6 +1371,10 @@ export default function App() {
     <div
       className="app-shell"
       data-no-hover={!panes.prefs.viewer.hoverVideo || undefined}
+      onKeyDown={(e) => {
+        // An open select focuses an option. Keep its keys out of the surrounding viewer.
+        if (e.target instanceof HTMLOptionElement) e.stopPropagation()
+      }}
       onDragOver={(e) => {
         if (!bridge && e.dataTransfer.types.includes('Files')) e.preventDefault()
       }}
@@ -1749,9 +1751,7 @@ export default function App() {
             {selected && <span className="selection" title={selected.name}>已选择 {selected.name}</span>}
           </div>
           {directory && reading !== null && (
-            <span>
-              读取文件信息 {reading} / {entries.length}
-            </span>
+            <PageCount prefix="读取文件信息 " first={reading} total={entries.length} />
           )}
           {build?.state === 'running' ? (
             <button
@@ -1770,8 +1770,9 @@ export default function App() {
               title="停止预生成"
               aria-label="停止预生成"
             >
-              {preparation.status.paused ? '预生成暂停' : '预生成'} {preparation.status.done}/
-              {preparation.status.total} <X size={13} />
+              <PageCount prefix={preparation.status.paused ? '预生成暂停 ' : '预生成 '}
+                first={preparation.status.done} total={preparation.status.total} compact />
+              <X size={13} />
             </button>
           )}
           {tree.scanning && (
@@ -1824,7 +1825,8 @@ export default function App() {
         <MediaFeed
           observed={observed}
           preferences={panes.prefs.viewer}
-          onBarChange={changeBar}
+          onBarChange={(bar, position) => changeViewer({ bars: setBar(panes.prefs.viewer.bars, 'feed', bar, position) })}
+          onOptionsChange={changeViewer}
           place={directory.place}
           root={feed.folder ?? current}
           entries={feed.items ?? entries}

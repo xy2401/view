@@ -2,17 +2,19 @@ import type { Entry } from './types'
 
 export const subtitleExtensions = '.srt,.vtt,.ass,.ssa,.lrc'
 const formats = new Set(subtitleExtensions.split(','))
-const languages: [RegExp, string][] = [
-  [/(?:^|[._ -])(?:zh[-_]?(?:tw|hk|hant)|cht|tc|繁体|繁中)(?:[._ -]|$)/i, '繁中'],
-  [/(?:^|[._ -])(?:zh(?:[-_]?(?:cn|hans))?|chs|sc|chinese|简中|简体)(?:[._ -]|$)/i, '中文'],
-  [/(?:^|[._ -])(?:en|eng|english|英文|英语)(?:[._ -]|$)/i, 'English'],
-  [/(?:^|[._ -])(?:ja|jp|jpn|japanese|日文|日语)(?:[._ -]|$)/i, '日本語'],
-  [/(?:^|[._ -])(?:ko|kor|korean|韩文|韩语)(?:[._ -]|$)/i, '한국어'],
-  [/(?:^|[._ -])(?:fr|fra|fre|french|法语)(?:[._ -]|$)/i, 'Français'],
-  [/(?:^|[._ -])(?:de|deu|ger|german|德语)(?:[._ -]|$)/i, 'Deutsch'],
-  [/(?:^|[._ -])(?:es|spa|spanish|西语)(?:[._ -]|$)/i, 'Español'],
-  [/(?:^|[._ -])(?:ru|rus|russian|俄语)(?:[._ -]|$)/i, 'Русский'],
+const languages: [RegExp, string, string][] = [
+  [/(?:^|[._ -])(?:zh[-_]?(?:tw|hk|hant)|cht|tc|繁体|繁中)(?:[._ -]|$)/i, 'zh-Hant', '繁中'],
+  [/(?:^|[._ -])(?:zh(?:[-_]?(?:cn|hans))?|chs|sc|chinese|简中|简体)(?:[._ -]|$)/i, 'zh-Hans', '中文'],
+  [/(?:^|[._ -])(?:en|eng|english|英文|英语)(?:[._ -]|$)/i, 'en', 'English'],
+  [/(?:^|[._ -])(?:ja|jp|jpn|japanese|日文|日语)(?:[._ -]|$)/i, 'ja', '日本語'],
+  [/(?:^|[._ -])(?:ko|kor|korean|韩文|韩语)(?:[._ -]|$)/i, 'ko', '한국어'],
+  [/(?:^|[._ -])(?:fr|fra|fre|french|法语)(?:[._ -]|$)/i, 'fr', 'Français'],
+  [/(?:^|[._ -])(?:de|deu|ger|german|德语)(?:[._ -]|$)/i, 'de', 'Deutsch'],
+  [/(?:^|[._ -])(?:es|spa|spanish|西语)(?:[._ -]|$)/i, 'es', 'Español'],
+  [/(?:^|[._ -])(?:ru|rus|russian|俄语)(?:[._ -]|$)/i, 'ru', 'Русский'],
 ]
+
+export const captionLanguages = languages.map(([, code, label]) => ({ code, label }))
 
 const stem = (name: string) =>
   name
@@ -32,17 +34,18 @@ export function subtitleChoices(name: string, entries: Entry[]) {
         return []
       const other = stem(entry.name)
       const suffix = other.startsWith(base) ? other.slice(base.length) : ''
-      const language = languages.find(([pattern]) => pattern.test(suffix || other))?.[1]
+      const match = languages.find(([pattern]) => pattern.test(suffix || other))
+      const language = match?.[1]
       // A separator matters here. Episode 1 must never pick Episode 10's subtitles.
       const rank =
         other === base
           ? 0
           : /^[._ \-[(]/.test(suffix)
-            ? language === '中文' || language === '繁中'
+            ? language?.startsWith('zh-')
               ? 1
               : 2
             : 3
-      return [{ ...entry, label: language ? language + ' · ' + entry.name : entry.name, rank }]
+      return [{ ...entry, language, label: match ? match[2] + ' · ' + entry.name : entry.name, rank }]
     })
     .sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name))
 }

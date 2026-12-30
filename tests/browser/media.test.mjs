@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { startSharing } from '../../apps/desktop/src/sharing/server.mjs'
 import { fixturePath, testDirectory } from '../paths.mjs'
+import { openViewerSettings } from './viewer-settings.mjs'
 
 const button = (parent, name) => parent.getByRole('button', { name, exact: true })
 
@@ -291,7 +292,7 @@ test('audio autoplay is independent of video and persists across reloads and man
   await checkPlayback(page, 'a.wav', false)
   await button(page, '返回列表').click()
   await button(page, '设置').click()
-  await button(settings, '视频与音频').click()
+  await openViewerSettings(page, '音频')
   assert.equal(await toggle.getAttribute('aria-checked'), 'true')
   await toggle.click()
   await button(settings, '保存设置').click()
@@ -311,7 +312,7 @@ test('audio autoplay is independent of video and persists across reloads and man
   await checkPlayback(page, 'b.wav', false)
   await button(page, '返回列表').click()
   await button(page, '设置').click()
-  await button(settings, '视频与音频').click()
+  await openViewerSettings(page, '音频')
   assert.equal(await toggle.getAttribute('aria-checked'), 'false')
   await button(settings, '恢复本页默认值').click()
   assert.equal(await toggle.getAttribute('aria-checked'), 'true')
@@ -333,7 +334,7 @@ test('video autoplay covers first open, persists when disabled and respects manu
   const toggle = settings.getByRole('switch', { name: '视频自动播放' })
   const openSettings = async () => {
     await button(page, '设置').click()
-    await button(settings, '视频与音频').click()
+    await openViewerSettings(page, '视频')
   }
   await file('a.webm').dblclick()
   await button(inspector, '返回列表').waitFor()
@@ -519,10 +520,25 @@ test('feed scans collapsed folders, filters, steps, stars and restores the close
   assert(controls.x + controls.width <= top.x)
   const body = await feed.locator('.feed-body').boundingBox()
   assert.equal(body.y + body.height, 780)
+  async function dismissPicker(name) {
+    const select = feed.getByRole('combobox', { name, exact: true })
+    await select.click()
+    const option = select.locator('option:checked')
+    await option.waitFor()
+    const box = await option.boundingBox()
+    assert(box.width > (await select.boundingBox()).width)
+    assert(box.x >= 0 && box.x + box.width <= page.viewportSize().width)
+    await page.keyboard.press('Escape')
+    await option.waitFor({ state: 'hidden' })
+    assert(await select.isVisible())
+  }
+  await dismissPicker('播放模式')
   await button(feed, '预览全屏').click()
   await page.waitForFunction(() => document.fullscreenElement?.classList.contains('feed'))
   await button(feed, '退出预览全屏').waitFor()
   assert(await feed.locator('.feed-bar').first().isHidden())
+  await dismissPicker('全屏工具栏')
+  assert(await page.evaluate(() => document.fullscreenElement?.classList.contains('feed')))
   await page.keyboard.press('Escape')
   await page.waitForFunction(() => !document.fullscreenElement)
   assert(await feed.isVisible())
@@ -557,7 +573,8 @@ test('feed scans collapsed folders, filters, steps, stars and restores the close
   await button(feed, '显示工具栏').waitFor()
   await page.keyboard.press('z')
   await button(feed, '视频 1').click()
-  await feed.getByLabel('幻灯片间隔').selectOption('1')
+  await button(feed, '幻灯片间隔').click()
+  await button(page, '1 秒').click()
   await feed.getByRole('img', { name: 'first.png' }).waitFor()
   await page.keyboard.press('Escape')
   await feed.waitFor({ state: 'hidden' })
@@ -574,6 +591,123 @@ test('feed scans collapsed folders, filters, steps, stars and restores the close
   await button(preview, '取消收藏').click()
   await button(page, '我的收藏').click()
   await page.getByRole('heading', { name: '还没有收藏' }).waitFor()
+})
+
+test('audio and video each inherit legacy playback values and remember their changes independently', async (t) => {
+  const page = await open(t, async (folder) => {
+    for (const name of ['first', 'second']) {
+      await writeFile(join(folder, name + '.wav'), silentWav())
+      await copyFile(fixturePath('video.webm'), join(folder, name + '.webm'))
+    }
+  })
+  await page.evaluate(() => {
+    localStorage.setItem('view.playback.v1', JSON.stringify({ volume: 0.6, rate: 1.25, previewMode: 'repeat' }))
+    const prefs = JSON.parse(localStorage.getItem('view.explorer.v1') ?? '{}')
+    prefs.viewer = { ...prefs.viewer, autoplayAudio: false, autoplayVideo: false }
+    localStorage.setItem('view.explorer.v1', JSON.stringify(prefs))
+  })
+  const reopen = async () => {
+    await page.reload()
+    await page.getByRole('main').getByRole('button', { name: /媒体样本/ }).click()
+  }
+  const preview = page.locator('.inspector')
+  const player = preview.locator('audio, video')
+  const mode = preview.getByLabel('播放模式')
+  const check = async (name, volume, rate, playbackMode, muted = false) => {
+    await page.locator('[data-entry-url$="/' + name + '"]').click()
+    await checkPlayback(page, name, false)
+    assert.deepEqual(await player.evaluate((el) => [el.volume, el.playbackRate, el.muted]), [volume, rate, muted])
+    assert.equal(await mode.inputValue(), playbackMode)
+  }
+  const configure = async (volume, rate, playbackMode) => {
+    await player.evaluate((el, value) => { el.volume = value }, volume)
+    await preview.getByLabel('播放倍速').selectOption(String(rate))
+    await mode.selectOption(playbackMode)
+  }
+  await reopen()
+  await check('first.wav', 0.6, 1.25, 'repeat')
+  await player.evaluate((el) => { el.muted = true })
+  await configure(0.25, 0.75, 'loop')
+  await check('first.webm', 0.6, 1.25, 'repeat')
+  await configure(0.8, 1.5, 'sequence')
+  await check('second.wav', 0.25, 0.75, 'loop', true)
+  await check('second.webm', 0.8, 1.5, 'sequence')
+  await reopen()
+  await check('first.wav', 0.25, 0.75, 'loop', true)
+  await check('first.webm', 0.8, 1.5, 'sequence')
+})
+
+test('viewer settings update a paused video in place and reset only video without losing progress', async (t) => {
+  const page = await open(t, (folder) => writeFile(join(folder, 'album', 'song.wav'), silentWav()))
+  const preview = page.locator('.inspector')
+  const settings = page.getByRole('dialog', { name: '设置', exact: true })
+  const save = async () => {
+    await button(settings, '保存设置').click()
+    await settings.waitFor({ state: 'hidden' })
+  }
+  await button(page, '展开 album').click()
+  await page.locator('[data-entry-url$="/clip.webm"]').click()
+  await checkPlayback(page, 'clip.webm', true)
+  const video = await preview.locator('video').elementHandle()
+  await video.evaluate((el) => { el.pause(); el.currentTime = 1.25 })
+  const checkVideo = async (rate, volume, mode) => {
+    await page.waitForFunction((el) => !el.seeking, video)
+    assert.deepEqual(await video.evaluate((el) => [el.isConnected, el.paused, el.playbackRate, el.volume]),
+      [true, true, rate, volume])
+    assert(Math.abs(await video.evaluate((el) => el.currentTime) - 1.25) < 0.1)
+    assert.equal(await preview.getByLabel('播放倍速').inputValue(), String(rate))
+    assert.equal(await preview.getByLabel('播放模式').inputValue(), mode)
+  }
+  await checkVideo(1, 1, 'stop')
+  await button(page, '设置').click()
+  await openViewerSettings(page, '视频')
+  await settings.getByLabel('视频播放倍速').selectOption('1.75')
+  await settings.getByLabel('视频音量').fill('40')
+  await settings.getByLabel('视频播放模式').selectOption('repeat')
+  await openViewerSettings(page, '音频')
+  assert.equal(await settings.getByLabel('音频播放倍速').inputValue(), '1')
+  await settings.getByLabel('音频播放倍速').selectOption('0.75')
+  await settings.getByLabel('音频音量').fill('65')
+  await save()
+  await checkVideo(1.75, 0.4, 'repeat')
+  await button(page, '设置').click()
+  await openViewerSettings(page, '视频')
+  await button(settings, '恢复本页默认值').click()
+  await save()
+  await checkVideo(1, 1, 'stop')
+  await page.locator('[data-entry-url$="/song.wav"]').click()
+  await checkPlayback(page, 'song.wav', true)
+  assert.deepEqual(await preview.locator('audio').evaluate((el) => [el.playbackRate, el.volume]), [0.75, 0.65])
+})
+
+test('subtitle preferences remember the language without reusing a path or affecting lyrics', async (t) => {
+  const page = await open(t, async (folder) => {
+    for (const name of ['next', 'without']) {
+      await copyFile(fixturePath('video.webm'), join(folder, 'album', name + '.webm'))
+      await writeFile(join(folder, 'album', name + '.zh.srt'), '1\n00:00:00,000 --> 00:00:03,000\n中文')
+    }
+    await writeFile(join(folder, 'album', 'next.en.vtt'), 'WEBVTT\n\n00:00.000 --> 00:03.000\nNext')
+    await writeFile(join(folder, 'album', 'song.wav'), silentWav())
+    await writeFile(join(folder, 'album', 'song.lrc'), '[00:00]歌词内容')
+  })
+  const show = async (file, label = '字幕') => {
+    await page.locator('[data-entry-url$="/' + file + '"]').click()
+    await button(page, label).click()
+    return page.getByRole('combobox', { name: label, exact: true })
+  }
+  await button(page, '展开 album').click()
+  const first = await show('clip.webm')
+  await first.selectOption({ label: 'English · clip.en.vtt' })
+  assert.match(await (await show('next.webm')).inputValue(), /next\.en\.vtt$/)
+  const fallback = await show('without.webm')
+  assert.match(await fallback.inputValue(), /without\.zh\.srt$/)
+  await fallback.selectOption('')
+  assert.match(await (await show('song.wav', '歌词')).inputValue(), /song\.lrc$/)
+  await page.reload()
+  await page.getByRole('main').getByRole('button', { name: /媒体样本/ }).click()
+  await button(page, '展开 album').click()
+  assert.equal(await (await show('clip.webm')).inputValue(), '')
+  assert(!await page.evaluate(() => localStorage.getItem('view.viewer.v1.video')?.includes('.vtt')))
 })
 
 test('volume, speed and disabled subtitles follow preview and feed without overriding feed mute', async (t) => {
@@ -716,16 +850,30 @@ test('preview subtitles stay inside the real parent, can switch language, load a
   const rate = page.getByRole('combobox', { name: '播放倍速' })
   const label = page.getByText('倍速', { exact: true })
   assert(await label.locator('svg').isVisible())
-  assert.equal(await rate.evaluate((el) => getComputedStyle(el).appearance), 'none')
+  assert.equal(await rate.evaluate((el) => getComputedStyle(el, '::picker-icon').display), 'none')
   assert(await select.isHidden())
   assert.equal(await page.locator('.preview-footer .view-controls').count(), 0)
   const size = await video.boundingBox()
   assert.deepEqual(size, await page.locator('.preview-stage').boundingBox())
   assert.equal(await rate.inputValue(), '1')
   const rateBox = await rate.boundingBox()
+  await rate.click({ position: { x: 12, y: 16 } })
+  const activeRate = rate.locator('option:checked')
+  await activeRate.waitFor()
+  assert((await activeRate.boundingBox()).width > rateBox.width)
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Escape')
+  await activeRate.waitFor({ state: 'hidden' })
+  assert.equal(await rate.inputValue(), '1')
+  await rate.press('Enter')
+  await activeRate.waitFor()
+  await page.keyboard.press('ArrowDown')
+  await page.keyboard.press('Enter')
+  assert.equal(await rate.inputValue(), '1.25')
   await rate.selectOption('1.75')
   await rate.press('ArrowUp')
   assert.equal(await rate.inputValue(), '1.5')
+  assert(await activeRate.isHidden())
   assert.deepEqual(await rate.boundingBox(), rateBox)
   assert.equal(await toggle.getAttribute('aria-expanded'), 'false')
   assert.equal(await video.evaluate((el) => el.playbackRate), 1.5)
@@ -735,6 +883,11 @@ test('preview subtitles stay inside the real parent, can switch language, load a
   assert.equal(await page.locator('.caption-tools select').count(), 1)
   assert.deepEqual(await video.boundingBox(), size)
   assert.equal(await select.locator('option').count(), 3)
+  await select.click()
+  await select.locator('option:checked').waitFor()
+  await page.keyboard.press('Escape')
+  await select.locator('option:checked').waitFor({ state: 'hidden' })
+  assert(await select.isVisible())
   await select.selectOption({ label: 'English · clip.en.vtt' })
   await cue('English')
   assert.equal(await rate.inputValue(), '1.5')

@@ -1,5 +1,6 @@
 import type { ReadingOptions, PageLayout } from './progress'
 import { columnCount } from './readingLayout'
+import type { SpreadPreferences } from './spreadPreferences'
 
 type Location = NonNullable<ReadingOptions['location']>
 export type TextPosition = { location?: Location; fraction: number }
@@ -82,7 +83,7 @@ export function textPages(
     const box = viewport.getBoundingClientRect()
     const edge = area.getBoundingClientRect().top
     const location = explicit ?? points.firstVisible((r) =>
-      columns ? r.right < box.left - 0.5 : r.bottom <= edge + 0.5,
+      columns ? r.right <= box.left + 0.5 : r.bottom <= edge + 0.5,
     )
     if (location && !columns) {
       const r = points.rect(location.node, location.offset)
@@ -109,14 +110,13 @@ export function textPages(
   }
   area.addEventListener('scroll', scroll)
 
-  function layout(mode: PageLayout | 'scroll', force = false) {
+  function layout(mode: PageLayout | 'scroll', { gap }: SpreadPreferences, force = false) {
     if (!area.clientWidth || !area.clientHeight || area.closest('[inert]')) return
     const css = getComputedStyle(area)
-    const next = [mode, area.clientWidth, area.clientHeight, css.font, css.lineHeight, css.fontFamily, css.fontSize].join('/')
+    const next = [mode, gap, area.clientWidth, area.clientHeight, css.font, css.lineHeight, css.fontFamily, css.fontSize].join('/')
     if (!force && next === signature) return
     signature = next
     area.dataset.flow = mode === 'scroll' ? 'scroll' : 'paged'
-    const gap = 24
     const width = Math.floor(area.clientWidth - parseFloat(css.paddingLeft) - parseFloat(css.paddingRight))
     const font = parseFloat(css.fontSize)
     columns = mode === 'scroll' ? 0 : columnCount(mode, width, font, gap)
@@ -127,6 +127,7 @@ export function textPages(
       viewport.style.width = columns * stride - gap + 'px'
       article.style.columnCount = String(columns)
       article.style.columnGap = gap + 'px'
+      article.style.columnRuleStyle = gap ? '' : 'none'
       article.style.setProperty('--column-height', viewport.clientHeight + 'px')
       // scrollWidth has at least the viewport width, even with a single short page.
       total = Math.max(1, Math.round((article.scrollWidth + gap) / stride))
@@ -139,6 +140,7 @@ export function textPages(
       viewport.style.removeProperty('width')
       article.style.removeProperty('column-count')
       article.style.removeProperty('column-gap')
+      article.style.removeProperty('column-rule-style')
       article.style.removeProperty('--column-height')
     }
     const link = fragment && [...article.querySelectorAll<HTMLElement>('[data-anchor]')]

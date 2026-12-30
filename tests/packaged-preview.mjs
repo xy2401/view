@@ -8,6 +8,7 @@ import { storeAudio, storeMovie } from './store-fixture.mjs'
 import { coverFixtures, rarFixture } from './cover-fixtures.mjs'
 import { createServer } from 'node:http'
 import { playlistFixture } from './browser/playlist-fixture.mjs'
+import { openViewerSettings } from './browser/viewer-settings.mjs'
 import { mkdir, rename, rm, copyFile, readFile, writeFile } from 'node:fs/promises'
 import { zipSync } from 'fflate'
 import { strict as assert } from 'node:assert'
@@ -59,6 +60,14 @@ const button = (name) => page.getByRole('button', { name, exact: true })
 const file = (name) => page.locator('[data-entry-url$="/' + name + '"]')
 const nativeVideo = () => page.locator('.inspector .native-video')
 const nativeAudio = () => page.locator('.inspector .native-player.audio-stage')
+async function verifyReadableScan(image) {
+  // A desktop image can display normally but taint the canvas used for cropping.
+  assert.equal(await image.evaluate((img) => {
+    const ctx = document.createElement('canvas').getContext('2d')
+    ctx.drawImage(img, 0, 0, 1, 1)
+    return ctx.getImageData(0, 0, 1, 1).data.length
+  }), 4)
+}
 const waitingFor = async (locator, seconds) => page.waitForFunction(([player, t]) =>
   player.dataset.paused === 'false' && Number(player.dataset.time) > t, [await locator.elementHandle(), seconds])
 async function seekNative(locator, time) {
@@ -72,6 +81,7 @@ try {
   await mkdir(addresses)
   await open('sample.png')
   await page.locator('.image-frame img').waitFor()
+  await verifyReadableScan(page.locator('.image-frame img'))
   await button('设置').click()
   await button('生成当前文件夹缓存').click()
   const build = page.locator('.cache-progress')
@@ -174,17 +184,28 @@ try {
   await button('媒体流').click()
   const feed = page.getByRole('dialog', { name: '媒体流' })
   const feedEngine = feed.getByLabel('视频播放引擎', { exact: true })
-  assert.equal(await feedEngine.inputValue(), 'auto')
+  assert.equal(await feedEngine.inputValue(), 'browser')
   await feedEngine.selectOption('software')
   await waitingFor(feed.locator('.native-video'), 0)
   await feed.getByRole('button', { name: '预览全屏', exact: true }).click()
   await feed.getByRole('toolbar', { name: '全屏操作' }).getByLabel('视频播放引擎').selectOption('auto')
   await page.waitForFunction(() => document.querySelector('.feed video')?.paused === false)
+  // Both views play the same file. Set a known position after the engine
+  // switch instead of relying on how fast the fullscreen transition is.
+  await feed.locator('video').evaluate((video) => {
+    video.pause()
+    video.currentTime = 1.25
+  })
+  await page.waitForFunction(() => {
+    const video = document.querySelector('.feed video')
+    return video?.paused && !video.seeking && Math.abs(video.currentTime - 1.25) < 0.05
+  })
   await feed.getByRole('button', { name: '退出预览全屏' }).click()
   await feed.getByRole('button', { name: '退出媒体流' }).click()
-  assert.equal(await engine.inputValue(), 'browser')
-  assert(await browserVideo.evaluate((video) => video.paused))
-  console.log('OK feed and fullscreen switch a playing video independently of the paused preview')
+  await page.waitForFunction(() => document.querySelector('.inspector .engine-control select')?.value === 'auto')
+  assert.equal(await engine.inputValue(), 'auto')
+  assert(await browserVideo.evaluate((video) => video.paused && Math.abs(video.currentTime - 1.25) < 0.15))
+  console.log('OK feed and fullscreen share the video engine and preserve the paused preview position')
   await button('预览全屏').click()
   await page.getByRole('toolbar', { name: '全屏操作' }).getByLabel('视频播放引擎').selectOption('hardware')
   await page.waitForFunction(() => /mpv (硬解|软解)|浏览器/.test(document.querySelector('.fullscreen-toolbar .engine-control span')?.textContent))
@@ -254,7 +275,7 @@ try {
   console.log('OK application icon selection persists per profile and rejects arbitrary paths')
   console.log('OK application directory selection, restart, isolation and reset')
   await button('设置').click()
-  await button('视频与音频').click()
+  await openViewerSettings(page, '视频')
   const videoOrder = () => page.getByRole('list', { name: '视频播放优先级' })
   const ranking = () => videoOrder().getByRole('listitem').evaluateAll((rows) => rows.map((row) => row.ariaLabel))
   assert.deepEqual(await ranking(), ['浏览器', 'mpv 硬解', 'mpv 软解'])
@@ -411,11 +432,12 @@ try {
   await expectPlaying('01a.webm')
   await expanded.getByRole('button', { name: '返回列表' }).click()
   await button('设置').click()
-  await button('视频与音频').click()
+  await openViewerSettings(page, '视频')
   const autoplay = page.getByRole('switch', { name: '视频自动播放' })
   const audioAutoplay = page.getByRole('switch', { name: '音频自动播放' })
   assert.equal(await autoplay.getAttribute('aria-checked'), 'true')
   await autoplay.click()
+  await openViewerSettings(page, '音频')
   assert.equal(await audioAutoplay.getAttribute('aria-checked'), 'true')
   await button('保存设置').click()
   await file('01b.webm').dblclick()
@@ -423,6 +445,12 @@ try {
   assert.equal(await nativeVideo().getAttribute('data-paused'), 'true')
   console.log('OK double-click video autoplay and manual playback when disabled')
   await expanded.getByRole('button', { name: '返回列表' }).click()
+  await button('设置').click()
+  await openViewerSettings(page, '压缩包和漫画')
+  const comicCover = page.getByRole('switch', { name: '漫画 封面独立显示' })
+  assert.equal(await comicCover.getAttribute('aria-checked'), 'true')
+  await comicCover.click()
+  await button('保存设置').click()
   const sample = await readFile(join(files, 'sample.png'))
   const volumes = { cbz: 'CBZ（ZIP）', zip: 'ZIP', rar: 'RAR', cbr: 'CBR（RAR）', '7z': '7z' }
   for (const [ext, label] of Object.entries(volumes)) {
@@ -447,7 +475,8 @@ try {
     const quick = page.locator('.inspector .package-view')
     if (ext === 'cbz' || ext === 'cbr') {
       await quick.locator('.image-frame img[alt="1.png"]').waitFor()
-      await button('下一页').click()
+      if (ext === 'cbz') await button('下一页').click()
+      else assert.equal(await button('双页阅读').getAttribute('aria-pressed'), 'true')
       await quick.locator('.image-frame img[alt="2.png"]').waitFor()
     } else {
       const cached = quick.locator('.package-list img[src*="/1.png?thumbnail=1&cached=1"]')
@@ -470,8 +499,11 @@ try {
     await menuAction('提取文件').waitFor()
     await menuAction('定位所在压缩包').click()
     await file('1.png').dblclick()
-    await expanded.getByRole('button', { name: '双页阅读' }).click()
+    const spread = expanded.getByRole('button', { name: '双页阅读' })
+    if (ext === 'cbz') await spread.click()
+    assert.equal(await spread.getAttribute('aria-pressed'), 'true')
     await expanded.locator('.image-frame img[alt="2.png"]').waitFor()
+    await verifyReadableScan(expanded.locator('.image-frame img[alt="2.png"]'))
     await expanded.locator('.image-frame img[alt="2.png"]').hover()
     await page.mouse.wheel(0, 120)
     await expanded.locator('.image-frame img[alt="10.png"]').waitFor()
@@ -509,7 +541,7 @@ try {
   await button('返回目录').click()
   await page.locator('.package-list').getByText('movie.mov').waitFor()
   await button('设置').click()
-  await button('视频与音频').click()
+  await openViewerSettings(page, '视频')
   await autoplay.click()
   await button('保存设置').click()
   await file('videos.zip').dblclick()
@@ -528,7 +560,7 @@ try {
   await waitingFor(sound, 351.1)
   await button('返回目录').click()
   await button('设置').click()
-  await button('视频与音频').click()
+  await openViewerSettings(page, '视频')
   await autoplay.click()
   await button('保存设置').click()
   await file('audio.cbz').dblclick()
@@ -649,8 +681,9 @@ try {
   await audioTrack('03.flac')
   await button('退出预览全屏').click()
   await button('设置').click()
-  await button('视频与音频').click()
+  await openViewerSettings(page, '视频')
   assert.equal(await autoplay.getAttribute('aria-checked'), 'false')
+  await openViewerSettings(page, '音频')
   await audioAutoplay.click()
   await button('保存设置').click()
   await file('01.flac').click()
@@ -716,7 +749,7 @@ try {
     await file('proxy.mov').hover()
     await file('proxy.mov').locator('.hover-clip[data-ready]').waitFor()
     await button('设置').click()
-    await button('视频与音频').click()
+    await openViewerSettings(page, '视频')
     await button('左移 浏览器').click()
     await button('左移 浏览器').click()
     await button('右移 mpv 硬解').click()
@@ -752,8 +785,9 @@ try {
   await rename(album, moved)
   await open('sample.png')
   await button('设置').click()
-  await button('视频与音频').click()
+  await openViewerSettings(page, '音频')
   assert.equal(await page.getByRole('switch', { name: '音频自动播放' }).getAttribute('aria-checked'), 'false')
+  await openViewerSettings(page, '视频')
   assert.deepEqual(await ranking(), ['浏览器', 'mpv 软解', 'mpv 硬解'])
   console.log('OK audio autoplay and video engine priority survive restart')
   await page.keyboard.press('Escape')
@@ -773,6 +807,23 @@ try {
   const photos = join(run, 'cameras')
   await mkdir(photos)
   const covers = await coverFixtures()
+  // A larger corrupt image can only be rejected during decoding. Ensure
+  // that path also falls back, independently of the tiny CBR/RAR entries.
+  covers['decode.cbz'] = zipSync({
+    '01.jpg': Buffer.alloc(512),
+    'book/p-cover.png': await readFile(join(files, 'sample.png')),
+  })
+  const coverRequests = []
+  const coverFailures = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.searchParams.has('thumbnail')) coverRequests.push(url.pathname)
+  })
+  page.on('response', (response) => {
+    const url = new URL(response.url())
+    if (url.searchParams.has('thumbnail') && response.status() >= 400)
+      coverFailures.push([url.pathname, response.status()])
+  })
   for (const [name, contents] of Object.entries(covers)) await writeFile(join(photos, name), contents)
   await page.keyboard.press('Control+l')
   await page.keyboard.insertText(photos)
@@ -780,7 +831,7 @@ try {
   await file('book.7z').waitFor()
   await button('网格视图').click()
   for (const name of Object.keys(covers)) {
-    const image = file(name).locator(/\.(?:rar|cbr|7z)$/.test(name) ? '.folder-art img' : '.thumbnail img[data-loaded]').first()
+    const image = file(name).locator(/\.(?:rar|cbr|cbz|7z)$/.test(name) ? '.folder-art img' : '.thumbnail img[data-loaded]').first()
     await image.waitFor()
     await page.waitForFunction((img) => img.naturalWidth > 0, await image.elementHandle())
     const [w, h] = await image.evaluate((img) => [img.naturalWidth, img.naturalHeight])
@@ -790,8 +841,19 @@ try {
   await button('设置').click()
   await button('布局与浏览').click()
   await page.getByLabel('封面匹配规则').fill('001')
+  const undecodable = page.waitForResponse((response) =>
+    new URL(response.url()).pathname.endsWith('/decode.cbz/01.jpg'))
   await button('保存设置').click()
+  assert.equal((await undecodable).status(), 204)
   await page.waitForFunction(() => document.querySelector('[data-entry-url$="/book.7z"] .folder-art img')?.naturalWidth === 112)
+  for (const name of ['comic.cbr', 'pages.rar', 'decode.cbz']) {
+    await page.waitForFunction((name) => {
+      const img = document.querySelector('[data-entry-url$="/' + name + '"] .folder-art img')
+      return img?.naturalWidth > 0 && img.src.includes('/book/p-cover.')
+    }, name)
+  }
+  assert.deepEqual(coverRequests.filter((path) => /\.(?:cbr|rar)\/01\.jpg$/.test(path)), [])
+  assert.deepEqual(coverFailures, [])
   console.log('OK native RAR / CBR / 7Z covers, cover rule change, RAW orientation and both HEIF paths')
   assert.deepEqual(errors, [])
 } catch (e) {

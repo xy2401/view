@@ -1,13 +1,31 @@
+import { useLayoutEffect, useState } from 'react'
 import { ArrowRightToLine, ListOrdered, Repeat, Repeat1, Shuffle } from 'lucide-react'
-import { rememberPlayback, type Mode } from './playback'
+import { readMode, type Mode } from './playback'
+import { onViewerSettingsApplied, saveViewerSettings } from './viewerSettings'
 
-const modes = {
+export const modes = {
   stop: ['播完停止', ArrowRightToLine],
   sequence: ['顺序播放', ListOrdered],
   loop: ['列表循环', Repeat],
   repeat: ['单个循环', Repeat1],
   shuffle: ['随机播放', Shuffle],
 } as const
+
+export function usePlaybackMode(kind: 'audio' | 'video' | 'feed') {
+  const [values, setValues] = useState(() => ({
+    audio: readMode('audio'), video: readMode('video'), feed: readMode('feed'),
+  }))
+  useLayoutEffect(() => onViewerSettingsApplied((viewer, changes) => {
+    if (!('mode' in changes) || (viewer !== 'audio' && viewer !== 'video' && viewer !== 'feed')) return
+    const mode = readMode(viewer)
+    setValues((previous) => ({ ...previous, [viewer]: mode }))
+  }), [])
+  function change(mode: Mode) {
+    setValues((previous) => ({ ...previous, [kind]: mode }))
+    saveViewerSettings(kind, { mode })
+  }
+  return [values[kind], change] as const
+}
 
 export function nextIndex(mode: Mode, current: number, count: number, more = false) {
   if (mode === 'stop' || !count) return -1
@@ -34,11 +52,7 @@ export function PlaybackMode({
       <select
         value={value}
         aria-label="播放模式"
-        onChange={(event) => {
-          const mode = event.target.value as Mode
-          change(mode)
-          rememberPlayback(feed ? { mode } : { previewMode: mode })
-        }}
+        onChange={(event) => change(event.target.value as Mode)}
       >
         {(Object.keys(modes) as Mode[]).map((id) =>
           feed && id === 'stop' ? null : (

@@ -27,6 +27,8 @@ export type ViewerProps = {
   onPlayMember?: (entry: Entry, siblings: Entry[], location: ArchiveLocation) => void
 }
 export type RegisteredProps = Omit<ViewerProps, 'file' | 'browsingPackage'> & {
+  imagePreferences: { checked: boolean; onCheckerboard: (value: boolean) => void }
+  mediaPreferences: (kind: 'audio' | 'video') => { autoplay: boolean; seek: number; suspended: boolean }
   archiveSource?: ArchiveSource
   documentMembers?: Member[]
 }
@@ -72,7 +74,7 @@ class ViewerBoundary extends Component<{ children: ReactNode }> {
 
 export function RegisteredView({
   entry, format, archiveSource, documentMembers, onPackageInfo, onDetails, resumeArchive, onPlayMember,
-  toolbarHost,
+  toolbarHost, imagePreferences, mediaPreferences,
 }: RegisteredProps) {
   const [file, setFile] = useState<File>()
   const [error, setError] = useState('')
@@ -102,7 +104,7 @@ export function RegisteredView({
         {isArchive ? (
           <Archive
             entry={entry} format={format} archiveSource={archiveSource} onPackageInfo={onPackageInfo}
-            toolbarHost={toolbarHost}
+            toolbarHost={toolbarHost} imagePreferences={imagePreferences} mediaPreferences={mediaPreferences}
             resumeArchive={resumeArchive} onPlayMember={onPlayMember}
           />
         ) : file && View ? (
@@ -123,7 +125,8 @@ export function RegisteredView({
       {documentMembers && (
         <ViewerBoundary>
           <Suspense fallback={<p className="stage-message" role="status">正在读取压缩包目录…</p>}>
-            <Archive entry={entry} format="archive" documentMembers={documentMembers} toolbarHost={toolbarHost} />
+            <Archive entry={entry} format="archive" documentMembers={documentMembers}
+              toolbarHost={toolbarHost} imagePreferences={imagePreferences} mediaPreferences={mediaPreferences} />
           </Suspense>
         </ViewerBoundary>
       )}

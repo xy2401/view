@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { AppSelect } from '../AppSelect'
 import {
   ArrowDown, ArrowUp, ChevronsUpDown, Folder, FolderOpen, FolderPlus, Images,
   RefreshCw, Search, Square, Trash2,
@@ -16,7 +17,7 @@ function capacity(mb: number) {
 export function CacheLimitOptions({ limits, fallback }: { limits: number[]; fallback?: number }) {
   return (
     <>
-      {fallback !== undefined && <option value="">默认 · {capacity(fallback)}</option>}
+      {fallback !== undefined && <option key={fallback} value="">默认 · {capacity(fallback)}</option>}
       {limits.map((mb) => (
         <option key={mb} value={mb}>
           {capacity(mb)}
@@ -225,7 +226,7 @@ export function CacheManager({
                       </div>
                     </td>
                     <td>
-                      <select
+                      <AppSelect
                         aria-label={name + ' 的缓存上限'}
                         value={settings.rootLimitsMB?.[root.id] ?? ''}
                         disabled={busy}
@@ -235,7 +236,7 @@ export function CacheManager({
                         }}
                       >
                         <CacheLimitOptions limits={limits} fallback={settings.cacheLimitMB} />
-                      </select>
+                      </AppSelect>
                     </td>
                     <td>
                       {build.supported && (

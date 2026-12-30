@@ -119,7 +119,10 @@ function decode(url: string, cors: 'anonymous' | undefined, signal: AbortSignal)
   const node = new Image()
   node.decoding = 'async'
   node.draggable = false
-  if (cors) node.crossOrigin = cors
+  // Desktop files, archive members and reduced previews are served from a
+  // separate scheme that grants view-app access. Opt in before decode so
+  // the same cached image is readable when white-margin cropping is enabled.
+  if (cors || url.startsWith('view-file:')) node.crossOrigin = 'anonymous'
   const stop = () => node.removeAttribute('src')
   signal.addEventListener('abort', stop, { once: true })
   node.src = url

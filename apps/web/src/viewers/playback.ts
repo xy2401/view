@@ -1,32 +1,44 @@
-// A shared player preference, separate from progress (which belongs to a file).
-// Never store paths, loaded caption files or the autoplay mute state here.
-const key = 'view.playback.v1'
+import { onViewerSettingsApplied, readViewerSettings, saveViewerSettings } from './viewerSettings'
+
+type MediaKind = 'audio' | 'video'
 export type Mode = 'stop' | 'sequence' | 'repeat' | 'loop' | 'shuffle'
-function readSettings() {
-  const defaults = { volume: 1, rate: 1, mode: 'loop' as Mode, previewMode: 'stop' as Mode }
-  try {
-    const data = JSON.parse(localStorage.getItem(key) ?? '{}')
-    if (Number.isFinite(data.volume) && data.volume >= 0 && data.volume <= 1)
-      defaults.volume = data.volume
-    if (Number.isFinite(data.rate) && data.rate >= 0.25 && data.rate <= 4) defaults.rate = data.rate
-    if (['sequence', 'repeat', 'loop', 'shuffle'].includes(data.mode)) defaults.mode = data.mode
-    if (['stop', 'sequence', 'repeat', 'loop', 'shuffle'].includes(data.previewMode))
-      defaults.previewMode = data.previewMode
-  } catch {
-    /* Private windows may block storage. */
-  }
-  return defaults
-}
+export const playbackRates = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
-export const playbackSettings = readSettings()
-export function rememberPlayback(change: Partial<typeof playbackSettings>) {
-  Object.assign(playbackSettings, change)
+// Seed each player from the former shared preferences until it has its own values.
+function readLegacy(): Record<string, unknown> {
   try {
-    localStorage.setItem(key, JSON.stringify(playbackSettings))
+    return JSON.parse(localStorage.getItem('view.playback.v1') ?? '{}') ?? {}
   } catch {
-    /* Keep session settings in memory. */
+    return {}
+  }
+}
+const legacy = readLegacy()
+
+export function readPlayback(kind: MediaKind) {
+  const saved = readViewerSettings(kind)
+  const volume = saved.volume ?? legacy.volume
+  const rate = saved.rate ?? legacy.rate
+  return {
+    volume: typeof volume === 'number' && volume >= 0 && volume <= 1 ? volume : 1,
+    rate: typeof rate === 'number' && rate >= 0.25 && rate <= 4 ? rate : 1,
+    muted: saved.muted === true,
   }
 }
 
-// Manual off applies to the rest of the session, independently for lyrics.
-export const captionsOff = { video: false, audio: false }
+export function readMode(kind: MediaKind | 'feed'): Mode {
+  const mode = readViewerSettings(kind).mode ?? (kind === 'feed' ? legacy.mode : legacy.previewMode)
+  if (mode === 'sequence' || mode === 'repeat' || mode === 'loop' || mode === 'shuffle') return mode
+  return kind === 'feed' ? 'loop' : 'stop'
+}
+
+// Preview and feed can be mounted together. Never include autoplay mute or
+// temporary hold-to-accelerate speed in the settings shared by both surfaces.
+export const playbackSettings = { audio: readPlayback('audio'), video: readPlayback('video') }
+onViewerSettingsApplied((kind) => {
+  if (kind === 'audio' || kind === 'video') Object.assign(playbackSettings[kind], readPlayback(kind))
+})
+
+export function rememberPlayback(kind: MediaKind, change: Partial<ReturnType<typeof readPlayback>>) {
+  Object.assign(playbackSettings[kind], change)
+  saveViewerSettings(kind, change)
+}

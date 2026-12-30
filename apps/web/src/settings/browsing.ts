@@ -28,10 +28,13 @@ export type Browsing = {
   coverRules: string
 }
 
+export const slideshowIntervals = [1, 1.5, 2, 3, 5, 10, 15, 30]
+export const defaultSlideshowSeconds = 3
+
 export const browsingDefaults: Browsing = {
   memoryMB: 0,
   ahead: 2,
-  seconds: 3,
+  seconds: defaultSlideshowSeconds,
   keys: defaultKeys,
   warm: 'smart',
   workers: 0,
@@ -50,7 +53,7 @@ export function readBrowsing(raw?: Partial<Browsing>): Browsing {
   const options = {
     memoryMB: [0, 64, 128, 256, 512, 1024],
     ahead: [0, 1, 2, 3],
-    seconds: [1, 2, 3, 5, 10, 15, 30],
+    seconds: slideshowIntervals,
     workers: [0, 1, 2, 3, 4],
     screens: [0, 1, 2, 3],
   }

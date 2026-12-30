@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from 'react'
 import { createPortal } from 'react-dom'
+import { AppSelect, selectWithKeys } from '../AppSelect'
 import { progressId, readProgress, saveProgress } from './progress'
 import { MediaFailure, useVideoGestures } from './MediaActions'
 import type { PlaybackInfo } from '../sources/fileDetails'
@@ -23,9 +24,9 @@ import { readSubtitles, subtitleChoices, subtitleExtensions } from '../sources/s
 import { NativePlayer, nativeSource, type PlaybackControl } from './NativePlayer'
 import { EnginePicker, usePlaybackEngine } from './PlaybackEngine'
 import { defaultVideoOrder, type VideoOrder } from '../settings/videoEngines'
-import { captionsOff, playbackSettings, rememberPlayback } from './playback'
-
-const playbackRates = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+import { playbackRates, playbackSettings, rememberPlayback } from './playback'
+import { readViewerSettings, saveViewerSettings } from './viewerSettings'
+import { useAppliedViewerSettings } from './useViewerSetting'
 
 function CaptionMenu({
   label,
@@ -98,6 +99,7 @@ export function MediaPlayer({
   controlsHost,
   engineHost,
   entry,
+  embedded,
   videoOrder = defaultVideoOrder,
   audioEngine = 'mpv',
   transportStream = entry.transportStream,
@@ -108,6 +110,7 @@ export function MediaPlayer({
   suspended,
   player,
   feedMuted,
+  onFeedMute,
   onEnded,
   autoplay,
   onMetadata,
@@ -118,6 +121,7 @@ export function MediaPlayer({
   controlsHost: HTMLDivElement | null
   engineHost?: HTMLDivElement | null
   entry: Entry
+  embedded?: boolean
   videoOrder?: VideoOrder
   audioEngine?: 'mpv' | 'browser'
   transportStream?: boolean
@@ -128,6 +132,7 @@ export function MediaPlayer({
   suspended?: boolean
   player?: RefObject<PlaybackControl | null>
   feedMuted?: RefObject<boolean>
+  onFeedMute?: (muted: boolean) => void
   onEnded?: (element: PlaybackControl) => void
   autoplay?: boolean
   seek?: number
@@ -141,7 +146,7 @@ export function MediaPlayer({
   const local = nativeSource(entry)
   const switchable = kind === 'video' && local
   const playback = usePlaybackEngine(switchable ? videoOrder
-    : local && audioEngine === 'mpv' ? ['software', 'browser'] : ['browser'], control)
+    : local && audioEngine === 'mpv' ? ['software', 'browser'] : ['browser'], control, switchable, suspended)
   const { id: attempt, error: failed, engine, fail, resume } = playback
   const native = engine !== 'browser'
   const pickerHost = engineHost ?? controlsHost
@@ -152,26 +157,55 @@ export function MediaPlayer({
   }, [native, control, attempt])
   const picker = useRef<HTMLInputElement>(null)
   const [manual, setManual] = useState<File | null>(null)
-  const [choice, setChoice] = useState<string | null>(() => (captionsOff[kind] ? '' : null))
+  const options = useMemo(() => subtitleChoices(entry.name, siblings), [entry.name, siblings])
+  const [captions, setCaptions] = useState(() => readViewerSettings(kind))
+  const [choice, setChoice] = useState<string | null>(null)
   function choose(value: string) {
-    captionsOff[kind] = value === ''
+    // Only a recognized language can follow another file, never the caption URL.
+    const track = options.find((option) => option.url === value)
+    const next = {
+      captionsOff: !value,
+      captionLanguage: track ? track.language ?? null : captions.captionLanguage,
+    }
+    saveViewerSettings(kind, next)
+    setCaptions(next)
     setChoice(value)
   }
   const [caption, setCaption] = useState('')
   const [error, setError] = useState('')
   const ts = kind === 'video' && transportStream
-  const hls = kind === 'video' && isPlaylist(entry)
+  const hls = kind === 'video' && !embedded && isPlaylist(entry)
   const mov = kind === 'video' && !ts && /\.mov$/i.test(entry.name)
   const [playlistReady, setPlaylistReady] = useState(false)
   const { boosting, badge } = useVideoGestures(media, suspended || native || failed !== undefined)
-  const [rate, setRate] = useState(playbackSettings.rate)
-  const options = useMemo(() => subtitleChoices(entry.name, siblings), [entry.name, siblings])
-  const selected = choice ?? (autoSubtitles && options[0]?.rank < 3 ? options[0].url : '')
+  const settings = playbackSettings[kind]
+  const [rate, setRate] = useState(settings.rate)
+  const preferred = captions.captionLanguage
+    ? options.find((item) => item.rank < 3 && item.language === captions.captionLanguage)
+    : undefined
+  const selected = choice ?? (autoSubtitles && captions.captionsOff !== true && options[0]?.rank < 3
+    ? (preferred ?? options[0]).url : '')
   const source = selected === 'manual' ? manual : siblings.find((e) => e.url === selected)
   const progress = progressId(entry, 'media')
   const captionLabel = kind === 'audio' ? '歌词' : '字幕'
   const selectId = useId()
   const restored = useRef(-1)
+
+  function refreshCaptions() {
+    const next = readViewerSettings(kind)
+    if ((next.captionsOff === true) !== (captions.captionsOff === true) ||
+        (next.captionLanguage ?? null) !== (captions.captionLanguage ?? null)) {
+      setChoice(null)
+      setCaptions(next)
+    }
+  }
+
+  // A feed can change the same viewer's settings while a preview is suspended.
+  useLayoutEffect(() => {
+    if (suspended) return
+    setRate(settings.rate)
+    refreshCaptions()
+  }, [kind, suspended, autoSubtitles])
 
   useEffect(() => {
     const element = media.current
@@ -250,6 +284,25 @@ export function MediaPlayer({
 
   // Returning from the media feed should respect a manual pause in the preview.
   const resumePlayback = useRef<boolean | null>(null)
+  const lastMuted = useRef(false)
+  useAppliedViewerSettings(kind, (changes) => {
+    if ('rate' in changes) setRate(settings.rate)
+    if ('captionsOff' in changes || 'captionLanguage' in changes) refreshCaptions()
+    const element = media.current
+    if (!element || suspended) return
+    if ('volume' in changes) element.volume = settings.volume
+    if ('rate' in changes) element.playbackRate = settings.rate
+    if ('muted' in changes && !feedMuted) {
+      lastMuted.current = settings.muted
+      element.muted = settings.muted
+    }
+  })
+  function rememberMute(muted: boolean) {
+    if (feedMuted) {
+      feedMuted.current = muted
+      onFeedMute?.(muted)
+    } else rememberPlayback(kind, { muted })
+  }
   useLayoutEffect(() => {
     if (native) return
     const element = media.current!
@@ -265,13 +318,11 @@ export function MediaPlayer({
       return
     }
     const transfer = resumePlayback.current === null ? resume : undefined
-    element.volume = transfer?.volume ?? playbackSettings.volume
-    element.playbackRate = playbackSettings.rate
+    element.volume = transfer?.volume ?? settings.volume
+    element.playbackRate = settings.rate
     setRate(element.playbackRate)
-    if (captionsOff[kind]) setChoice('')
-    else setChoice((old) => (old === '' ? null : old))
-    if (transfer) element.muted = transfer.muted
-    else if (feedMuted) element.muted = feedMuted.current
+    element.muted = transfer?.muted ?? feedMuted?.current ?? settings.muted
+    lastMuted.current = element.muted
     const shouldPlay = resumePlayback.current ?? (transfer ? !transfer.paused : feedMuted || autoplay)
     resumePlayback.current = null
     if (!shouldPlay) {
@@ -283,6 +334,8 @@ export function MediaPlayer({
       if (!active || error.name !== 'NotAllowedError' || element.muted) return
       // Keep the play button usable when the browser blocks audible playback.
       if (kind === 'audio' && !feedMuted) return
+      // A browser's autoplay restriction is not the user's mute preference.
+      lastMuted.current = true
       element.muted = true
       void element.play().catch(() => {})
     })
@@ -414,17 +467,24 @@ export function MediaPlayer({
     },
     onVolumeChange: () => {
       if (!media.current || suspended) return
-      if (feedMuted) feedMuted.current = media.current.muted
-      if (media.current.volume !== playbackSettings.volume)
-        rememberPlayback({ volume: media.current.volume })
+      if (lastMuted.current !== media.current.muted) {
+        lastMuted.current = media.current.muted
+        rememberMute(media.current.muted)
+      }
+      if (media.current.volume !== settings.volume)
+        rememberPlayback(kind, { volume: media.current.volume })
     },
     onRateChange: () => {
       if (!media.current || suspended || boosting.current) return
       setRate(media.current.playbackRate)
-      if (media.current.playbackRate !== playbackSettings.rate)
-        rememberPlayback({ rate: media.current.playbackRate })
+      if (media.current.playbackRate !== settings.rate)
+        rememberPlayback(kind, { rate: media.current.playbackRate })
     },
   }
+  const audio = <audio key={attempt} {...common} ref={media as RefObject<HTMLAudioElement | null>} />
+  // An extracted archive member has a temporary URL and no backing directory.
+  // Keep its inline controls without probing for artwork or playlist resources.
+  if (embedded && kind === 'audio') return audio
   return (
     <div className={'media-player ' + kind}>
       {/* Keep the player mounted while its tools live in the surrounding toolbar. */}
@@ -445,15 +505,15 @@ export function MediaPlayer({
                   加载{captionLabel}
                 </button>
               </div>
-              <select id={selectId} value={selected} onChange={(e) => choose(e.target.value)}>
+              <AppSelect id={selectId} value={selected} onChange={(e) => choose(e.target.value)}>
                 <option value="">关闭{captionLabel}</option>
                 {options.map((item) => (
                   <option key={item.url} value={item.url}>
                     {item.label}
                   </option>
                 ))}
-                {manual && <option value="manual">本地 · {manual.name}</option>}
-              </select>
+                {manual && <option key={manual.name} value="manual">本地 · {manual.name}</option>}
+              </AppSelect>
               <input
                 ref={picker}
                 type="file"
@@ -475,15 +535,16 @@ export function MediaPlayer({
                 <Gauge size={17} />
                 倍速
               </span>
-              <select
+              <AppSelect
                 className="playback-rate"
                 aria-label="播放倍速"
+                onKeyDown={selectWithKeys}
                 value={rate}
                 onChange={(e) => {
                   const nextRate = Number(e.target.value)
                   if (media.current) media.current.playbackRate = nextRate
                   setRate(nextRate)
-                  rememberPlayback({ rate: nextRate })
+                  rememberPlayback(kind, { rate: nextRate })
                 }}
               >
                 {!playbackRates.includes(rate) && <option value={rate}>{rate}×</option>}
@@ -492,7 +553,7 @@ export function MediaPlayer({
                     {v}×
                   </option>
                 ))}
-              </select>
+              </AppSelect>
             </label>
           </>,
           controlsHost,
@@ -506,14 +567,14 @@ export function MediaPlayer({
         <MediaFailure
           entry={entry}
           code={failed}
-          retry={() => playback.choose('auto')}
+          retry={playback.retry}
         />
       )}
       {native ? (
         failed === undefined && <NativePlayer key={attempt} hardware={engine === 'hardware'}
           {...{ entry, kind, siblings, source, onAudioInfo, onMetadata,
             onEnded, feedMuted, autoplay, suspended, rate, quiet, seek, resume }}
-          player={control} onDecoder={playback.reportDecoder}
+          player={control} onDecoder={playback.reportDecoder} onMute={rememberMute}
           onCaptionError={setError} onFailure={() => fail(3)}
         />
       ) : kind === 'video' ? (
@@ -527,7 +588,7 @@ export function MediaPlayer({
       ) : (
         <div className="audio-stage" hidden={failed !== undefined}>
           <AudioArtwork key={entry.url} entry={entry} siblings={siblings} caption={caption} lyrics={!!source} onInfo={onAudioInfo} />
-          <audio key={attempt} {...common} ref={media as RefObject<HTMLAudioElement | null>} />
+          {audio}
         </div>
       )}
     </div>

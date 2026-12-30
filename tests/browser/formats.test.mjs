@@ -12,6 +12,8 @@ import { fixturePath, testDirectory } from '../paths.mjs'
 import { rarFixture } from '../cover-fixtures.mjs'
 import { silentFlac, silentOpus } from '../audio-fixture.mjs'
 import { mediaSize, storeAudio, storeMovie } from '../store-fixture.mjs'
+import { mockMicrophone, turnBySound } from './sound-fixture.mjs'
+import { openViewerSettings } from './viewer-settings.mjs'
 
 const sharp = createRequire(new URL('../../apps/desktop/package.json', import.meta.url))('sharp')
 const png = await readFile(fixturePath('sample.png'))
@@ -27,6 +29,12 @@ const zip = (items) =>
 const button = (page, name) => page.getByRole('button', { name, exact: true })
 const file = (page, name) => page.locator('[data-entry-url$="/' + name + '"]')
 const fontFamily = (locator) => locator.evaluate((node) => getComputedStyle(node).fontFamily)
+
+// Off-center 300 × 500 artwork on a 400 × 600 white page.
+function borderedPage() {
+  return sharp({ create: { width: 300, height: 500, channels: 3, background: 'teal' } })
+    .extend({ left: 40, right: 60, top: 70, bottom: 30, background: 'white' }).png().toBuffer()
+}
 
 async function open(t, files, prepare) {
   const dir = await testDirectory('formats', t)
@@ -59,6 +67,36 @@ async function open(t, files, prepare) {
   await page.locator('.location-open').click()
   return page
 }
+
+test('preview mode follows the viewer across files, settings and manual switches', async (t) => {
+  const page = await open(t, {
+    'first.md': '# First', 'next.markdown': '# Next', 'sample.txt': 'Plain',
+    'one.pdf': await sample('pdf'), 'two.pdf': await sample('pdf'),
+  })
+  const pane = page.locator('.preview-content')
+  await file(page, 'first.md').click()
+  await button(pane, '源码').click()
+  await file(page, 'sample.txt').click()
+  await pane.getByText('Plain', { exact: true }).waitFor()
+  await file(page, 'next.markdown').click()
+  await pane.getByText('# Next', { exact: true }).waitFor()
+  await button(page, '设置').click()
+  await openViewerSettings(page, 'Markdown')
+  assert.equal(await page.getByLabel('Markdown 默认打开方式').inputValue(), 'source')
+  await openViewerSettings(page, 'PDF')
+  await page.getByLabel('PDF 默认打开方式').selectOption('hex')
+  await button(page, '保存设置').click()
+  await file(page, 'one.pdf').click()
+  await pane.getByText(/十六进制 · 最多/).waitFor()
+  await button(pane, '返回预览').click()
+  await file(page, 'two.pdf').click()
+  await pane.locator('.pdf-page canvas').first().waitFor()
+  await file(page, 'first.md').click()
+  await pane.getByText('# First', { exact: true }).waitFor()
+  await button(pane, '预览').click()
+  await file(page, 'next.markdown').click()
+  await pane.getByRole('heading', { name: 'Next' }).waitFor()
+})
 
 test('shared folders can refresh from empty space without offering desktop actions', async (t) => {
   let root
@@ -229,6 +267,87 @@ test('zip directories, search, individual extraction and comic pages work offlin
   assert.deepEqual(reads, ['book.cbz/chapter/2.png', 'unsafe.zip/?archive-index=1'])
 })
 
+test('sound page turns advance one comic spread and stop at the archive directory', async (t) => {
+  const scans = Object.fromEntries([1, 2, 3, 4, 5, 6].map((n) => [n + '.png', png]))
+  const page = await open(t, { 'album.cbz': zip(scans) })
+  await page.evaluate(mockMicrophone)
+  await file(page, 'album.cbz').click()
+  await button(page, '双页阅读').click()
+  await button(page, '下一页').click()
+  await page.locator('.package-view img[alt="3.png"]').waitFor()
+  await turnBySound(page)
+  await page.locator('.package-view img[alt="5.png"]').waitFor()
+  await page.locator('.member-tools').getByText('4–5 / 6', { exact: true }).waitFor()
+  await button(page, '返回目录').click()
+  await page.waitForFunction(() => window.track.readyState === 'ended')
+})
+
+test('CBZ quick preview honors comic spread settings, trims white borders and returns to the member list', async (t) => {
+  const image = await borderedPage()
+  const pages = Object.fromEntries([1, 2, 3, 4, 5].map((i) => [i + '.png', image]))
+  const page = await open(t, { 'album.cbz': zip(pages) })
+  await page.setViewportSize({ width: 2160, height: 960 })
+  const panel = page.getByRole('dialog', { name: '设置', exact: true })
+  const spread = panel.getByRole('switch', { name: '漫画 双页阅读' })
+  const gap = panel.getByLabel('漫画 双页面间距')
+  const cover = panel.getByRole('switch', { name: '漫画 封面独立显示' })
+  const crop = panel.getByRole('switch', { name: '漫画 自动裁剪白边' })
+  const openSettings = async () => {
+    await button(page, '设置').click()
+    await openViewerSettings(page, '压缩包和漫画')
+  }
+  // The outer canvas must contain only the visible part of each scan and the
+  // requested gap, regardless of how much the preview has scaled the images.
+  const expectPages = (numbers, gap = 0, aspect = 400 / 600) =>
+    page.waitForFunction(({ numbers, gap, aspect }) => {
+      const canvas = document.querySelector('.package-view .image-frame:not(.holding) .image-canvas')
+      if (!canvas) return false
+      const images = [...canvas.querySelectorAll('img')]
+        .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)
+      if (images.length !== numbers.length || !images.every((img, i) => img.alt === numbers[i] + '.png')) return false
+      const { width, height } = canvas.getBoundingClientRect()
+      return height > 0 && Math.abs(width - height * aspect * numbers.length - gap) < 0.1
+    }, { numbers, gap, aspect })
+
+  await file(page, 'album.cbz').click()
+  await expectPages([1])
+  await openSettings()
+  assert.equal(await spread.getAttribute('aria-checked'), 'false')
+  assert.equal(await gap.inputValue(), '0')
+  assert.equal(await cover.getAttribute('aria-checked'), 'true')
+  assert.equal(await crop.getAttribute('aria-checked'), 'false')
+  await spread.click()
+  await button(panel, '保存设置').click()
+  await expectPages([1])
+  await button(page, '下一页').click()
+  await expectPages([2, 3])
+
+  await openSettings()
+  await gap.fill('18')
+  await cover.click()
+  await crop.click()
+  await button(panel, '保存设置').click()
+  await expectPages([1, 2], 18, 300 / 500)
+  await page.locator('.member-tools').getByText('1–2 / 5', { exact: true }).waitFor()
+  await button(page, '下一页').click()
+  await expectPages([3, 4], 18, 300 / 500)
+  await page.locator('.package-view').focus()
+  await page.keyboard.press('ArrowLeft')
+  await expectPages([1, 2], 18, 300 / 500)
+  await button(page, '返回目录').click()
+  await page.locator('.package-list').getByText('3.png', { exact: true }).click()
+  await expectPages([3, 4], 18, 300 / 500)
+
+  await openSettings()
+  assert.equal(await spread.getAttribute('aria-checked'), 'true')
+  assert.equal(await gap.inputValue(), '18')
+  assert.equal(await cover.getAttribute('aria-checked'), 'false')
+  assert.equal(await crop.getAttribute('aria-checked'), 'true')
+  await button(panel, '恢复本页默认值').click()
+  await button(panel, '保存设置').click()
+  await expectPages([3])
+})
+
 test('switching quick previews aborts a pending archive index or page', async (t) => {
   const page = await open(t, {
     'pending.zip': zip({ 'note.txt': 'test' }),
@@ -381,6 +500,12 @@ test('ZIP, CBZ, RAR, CBR and solid 7z covers lead to the explorer, masonry and t
       Object.entries(pages).map(([name, data]) => ['卷 #1/' + name, data]),
     ) }),
   })
+  await button(page, '设置').click()
+  await openViewerSettings(page, '压缩包和漫画')
+  const coverSetting = page.getByRole('switch', { name: '漫画 封面独立显示' })
+  assert.equal(await coverSetting.getAttribute('aria-checked'), 'true')
+  await coverSetting.click()
+  await button(page, '保存设置').click()
   await button(page, '瀑布流视图').click()
   const display = (...names) => page.waitForFunction((names) => {
     const nodes = document.querySelectorAll('.image-frame:not(.holding) img')
@@ -413,9 +538,12 @@ test('ZIP, CBZ, RAR, CBR and solid 7z covers lead to the explorer, masonry and t
       ['1.png', '2.png', '3.png', '10.png'],
     )
     await file(page, '1.png').dblclick()
-    await display('1.png')
-    await button(page, '双页阅读').click()
+    if (name === '1.cbz') {
+      await display('1.png')
+      await button(page, '双页阅读').click()
+    }
     await display('1.png', '2.png')
+    assert.equal(await button(page, '双页阅读').getAttribute('aria-pressed'), 'true')
     await page.locator('.image-frame img[alt="2.png"]').hover()
     await page.mouse.wheel(0, 120)
     await display('3.png', '10.png')
@@ -466,6 +594,42 @@ test('the shared catalog reads 7z, RAR and CBR entries', async (t) => {
 })
 
 const sample = (ext) => readFile(fixturePath('sample.' + ext))
+
+test('compressed media members inherit their own player settings and return to the archive', async (t) => {
+  const page = await open(t, {
+    'mixed.zip': zip({
+      'clip.webm': await readFile(fixturePath('video.webm')),
+      'track.flac': silentFlac(png),
+      'code.ts': 'const title: string = "example"',
+    }),
+  })
+  const panel = page.getByRole('dialog', { name: '设置', exact: true })
+  await button(page, '设置').click()
+  for (const [name, rate] of [['视频', '1.75'], ['音频', '0.75']]) {
+    await openViewerSettings(page, name)
+    await panel.getByRole('switch', { name: name + '自动播放' }).click()
+    await panel.getByLabel(name + '播放倍速').selectOption(rate)
+  }
+  await button(panel, '保存设置').click()
+  await file(page, 'mixed.zip').click()
+  const member = (name) => page.locator('.package-list').getByText(name, { exact: true }).click()
+  for (const [name, kind, rate] of [['clip.webm', 'video', 1.75], ['track.flac', 'audio', 0.75]]) {
+    await member(name)
+    const media = page.locator('.package-view ' + kind)
+    await page.waitForFunction((el) => el.readyState > 0, await media.elementHandle())
+    assert.match(await media.getAttribute('src'), /^blob:/)
+    assert.deepEqual(await media.evaluate((el) => [el.paused, el.playbackRate]), [true, rate])
+    await button(page, '设置').click()
+    await openViewerSettings(page, kind === 'video' ? '视频' : '音频')
+    await button(panel, '恢复本页默认值').click()
+    await button(panel, '保存设置').click()
+    assert.equal(await media.evaluate((el) => el.playbackRate), 1)
+    await button(page, '返回目录').click()
+  }
+  await member('code.ts')
+  await page.locator('.package-view').getByText(/example/).first().waitFor()
+  assert.doesNotMatch(await page.evaluate(() => localStorage.getItem('view.reading.v1') ?? ''), /blob:/)
+})
 
 test('Store quick preview shares the folder player, tags and index across search, wheel and back', async (t) => {
   const page = await open(t, {
@@ -570,13 +734,16 @@ test('file details follow the current audio, video, picture, text and PDF withou
 })
 
 test('real Office, Photoshop and source previews stay local and untrusted links remain inert', async (t) => {
+  const psd = await sample('psd')
   const page = await open(t, {
     'sample.docx': zip({ ...unzipSync(await sample('docx')), 'word/media/photo.PNG': png }),
     'sample.pptx': await sample('pptx'),
     'sample.xlsx': await sample('xlsx'),
-    'design.psd': await sample('psd'),
+    'design.psd': psd, 'other.psd': psd,
     'code.ts': 'const title: string = "<img src=https://invalid.example/>"',
   })
+  const zoom = page.locator('.office-tools span')
+  let previousZoom
   for (const [name, expected] of [
     ['sample.docx', 'Introduction'],
     ['sample.pptx', 'This is a test for Magika!'],
@@ -584,6 +751,7 @@ test('real Office, Photoshop and source previews stay local and untrusted links 
     await file(page, name).click()
     await page.frameLocator('.office-frame').getByText(expected).first().waitFor()
     assert.equal(await page.locator('.office-frame').getAttribute('sandbox'), 'allow-scripts')
+    if (previousZoom) assert.equal(await zoom.innerText(), previousZoom)
     await button(page, '文件信息').click()
     const info = page.locator('.file-details')
     await info.getByText(name.endsWith('.pptx') ? '幻灯片数' : '正文段落').waitFor()
@@ -600,7 +768,10 @@ test('real Office, Photoshop and source previews stay local and untrusted links 
       await info.getByText('4 个 · 509.0 KB').waitFor()
     }
     await button(page, '文件信息').click()
+    const beforeZoom = await zoom.innerText()
     await button(page, '放大文档').click()
+    previousZoom = await zoom.innerText()
+    assert.notEqual(previousZoom, beforeZoom)
   }
   await file(page, 'sample.xlsx').click()
   await page.getByRole('cell', { name: 'Test3' }).waitFor()
@@ -618,10 +789,15 @@ test('real Office, Photoshop and source previews stay local and untrusted links 
   await page.locator('.file-details').getByText('图层数').waitFor()
   assert.equal(await page.locator('.package-summary').count(), 0)
   await button(page, '文件信息').click()
+  await button(page, '原始尺寸').click()
   await file(page, 'code.ts').click()
   await page.locator('.source-code .hljs-keyword').first().waitFor()
   assert.match(await fontFamily(page.locator('.source-code')), /\bmonospace$/)
   assert.equal(await page.locator('.source-code img').count(), 0)
+  await file(page, 'other.psd').click()
+  await page.locator('.psd-view canvas[width="1080"][data-fit=false]').waitFor()
+  await file(page, 'sample.docx').click()
+  assert.equal(await zoom.innerText(), previousZoom)
 })
 
 test('large sheets leave room for the file name and keep row and column navigation accessible', async (t) => {
@@ -647,6 +823,15 @@ test('large sheets leave room for the file name and keep row and column navigati
     const sheet = await page.locator('.sheet-view').boundingBox()
     assert.equal(sheet.y + sheet.height, 720)
   }
+  const sheetName = tools.getByLabel('工作表', { exact: true })
+  await sheetName.click()
+  const option = sheetName.locator('option:checked')
+  await option.waitFor()
+  const bounds = await option.boundingBox()
+  assert(bounds.width > (await sheetName.boundingBox()).width)
+  assert(bounds.x >= 0 && bounds.x + bounds.width <= page.viewportSize().width)
+  assert(await option.evaluate((el) => el.scrollWidth <= el.clientWidth))
+  await page.keyboard.press('Escape')
   await button(tools, '下一组行').click()
   await page.getByRole('cell', { name: 'R81C1', exact: true }).waitFor()
   await button(tools, '后 32 列').click()
@@ -692,6 +877,7 @@ test('workbook package details survive sheet changes and stay absent for binary 
 test('DOCX opens its existing ZIP tree, extracts media and returns to the same Word frame', async (t) => {
   const page = await open(t, {
     'photos.docx': zip({ ...unzipSync(await sample('docx')), 'word/media/photo.png': png }),
+    'slides.pptx': await sample('pptx'),
     'other.txt': 'Other file',
   })
   const reads = []
@@ -737,6 +923,13 @@ test('DOCX opens its existing ZIP tree, extracts media and returns to the same W
   await preview.getByText('Other file').waitFor()
   assert.equal(await button(preview, '返回预览').count(), 0)
   assert.equal(await preview.locator('.package-view, .office-frame').count(), 0)
+  await file(page, 'slides.pptx').click()
+  await list.getByText('ppt', { exact: true }).waitFor()
+  await button(preview, '返回预览').click()
+  await frame.waitFor()
+  await file(page, 'photos.docx').click()
+  await page.frameLocator('.office-frame').getByText('Introduction').first().waitFor()
+  assert.equal(await preview.locator('.package-view').count(), 0)
 })
 
 function readingBook(sections, resources = {}, metadata = '') {
@@ -753,6 +946,208 @@ function readingBook(sections, resources = {}, metadata = '') {
     ...Object.fromEntries(sections.map(({ body }, i) => [i + '.xhtml', '<html><body>' + body + '</body></html>'])),
   })
 }
+
+async function mockSpeech(page) {
+  await page.evaluate(() => {
+    const synth = new EventTarget()
+    Object.defineProperty(window, 'speechSynthesis', { value: synth })
+    window.SpeechSynthesisUtterance = class {
+      constructor(text) { this.text = text }
+    }
+    synth.voices = []
+    synth.spoken = []
+    synth.getVoices = () => synth.voices
+    synth.speak = (utterance) => synth.spoken.push(utterance)
+    synth.cancel = () => {}
+  })
+  return (notify = true) => page.evaluate((notify) => {
+    speechSynthesis.voices = [
+      { voiceURI: 'online', name: '在线', lang: 'zh-CN', localService: false },
+      { voiceURI: 'english', name: 'Alex', lang: 'en-US', localService: true },
+      { voiceURI: 'chinese', name: '小明', lang: 'zh-CN', localService: true },
+    ]
+    if (notify) speechSynthesis.dispatchEvent(new Event('voiceschanged'))
+  }, notify)
+}
+
+test('viewer catalog shows every file viewer, supports search and preserves the focused card on return', async (t) => {
+  const page = await open(t, { 'a.txt': 'text' })
+  await button(page, '设置').click()
+  const panel = page.getByRole('dialog', { name: '设置', exact: true })
+  const overview = button(panel, '预览器')
+  assert.equal(await overview.locator('.viewer-count').innerText(), '11')
+  await overview.click()
+  const files = panel.locator('section').filter({ hasText: '11 个文件预览器' })
+  const names = ['图片', '视频', '音频', 'PDF', 'EPUB', 'Word 和 PowerPoint', '电子表格', 'PSD',
+    '文本和代码', 'Markdown', '压缩包和漫画']
+  assert.deepEqual(await files.locator('strong').allInnerTexts(), names)
+  assert.deepEqual(await panel.locator('section').filter({ hasText: '相关设置' }).locator('strong').allInnerTexts(),
+    ['媒体流', '其他文件'])
+  await page.setViewportSize({ width: 380, height: 650 })
+  for (const name of [...names, '媒体流', '其他文件']) {
+    const card = button(panel, name)
+    await card.click()
+    await panel.getByRole('heading', { name, exact: true }).waitFor()
+    assert(await panel.locator('.pref-row').count() > 0)
+    assert(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth))
+    await button(panel, '恢复本页默认值').click()
+    assert.equal(await button(panel, '保存设置').count(), 0)
+    await button(panel, '返回预览器列表').click()
+    assert(await card.evaluate((el) => el === document.activeElement))
+  }
+  await page.keyboard.press('Control+f')
+  await page.keyboard.type('DOCX')
+  await button(panel, '查看Word 和 PowerPoint设置').first().click()
+  await panel.getByLabel('Office 文档缩放').waitFor()
+  await panel.getByLabel('查找设置').fill('EPUB 字号')
+  await button(panel, '查看EPUB设置').click()
+  await panel.getByLabel('EPUB 行距').waitFor()
+})
+
+test('EPUB settings apply in place and reset separately from PDF and file progress', async (t) => {
+  const book = readingBook([{ body: '<p>第一章</p>' }, { body: '<p>第二章</p>' }])
+  const page = await open(t, { 'a.epub': book, 'b.epub': book })
+  const load = await mockSpeech(page)
+  await page.evaluate(() => {
+    localStorage.setItem('view.reader.v1', JSON.stringify({ size: 20, theme: 'paper' }))
+    localStorage.setItem('view.reading.v1', JSON.stringify([{ id: 'other-file', value: 36 }]))
+  })
+  const settings = page.getByRole('dialog', { name: '设置', exact: true })
+  const openSettings = () => button(page, '设置').click()
+  const save = () => button(settings, '保存设置').click()
+  const chapter = page.getByLabel('章节目录')
+  const layout = page.getByLabel('页面布局', { exact: true })
+  const reader = page.locator('.reader-page')
+  const size = settings.getByLabel('EPUB 字号')
+  const fit = settings.getByLabel('PDF 缩放方式')
+  const voice = settings.getByLabel('EPUB 朗读语音')
+  await file(page, 'a.epub').click()
+  await chapter.selectOption('1')
+  await reader.getByText('第二章').waitFor()
+  await openSettings()
+  await openViewerSettings(page, 'EPUB')
+  assert.equal(await size.inputValue(), '20')
+  const closedVoice = voice.locator('selectedcontent')
+  assert.equal(await closedVoice.textContent(), '正在加载…')
+  await load()
+  await voice.locator('option[value=english]').waitFor({ state: 'attached' })
+  assert.equal(await closedVoice.textContent(), '自动选择')
+  await size.fill('23')
+  await settings.getByLabel('EPUB 页面布局').selectOption('single')
+  await voice.selectOption('english')
+  assert.match(await closedVoice.textContent(), /Alex/)
+  await openViewerSettings(page, 'PDF')
+  await fit.selectOption('page')
+  await save()
+  assert.equal(await layout.inputValue(), 'single')
+  assert.equal(await reader.evaluate((el) => el.style.fontSize), '23px')
+  assert.equal(await chapter.inputValue(), '1')
+  await file(page, 'b.epub').click()
+  await reader.getByText('第一章').waitFor()
+  assert.equal(await layout.inputValue(), 'single')
+  await button(page, '阅读设置').click()
+  assert.equal(await page.getByLabel('朗读语音', { exact: true }).inputValue(), 'english')
+  await openSettings()
+  await button(settings, '预览器').click()
+  for (const name of ['PDF', 'EPUB']) assert.match(await button(settings, name).innerText(), /已自定义/)
+  await button(settings, 'EPUB').click()
+  await button(settings, '恢复本页默认值').click()
+  assert.equal(await size.inputValue(), '18')
+  assert.equal(await voice.inputValue(), '')
+  assert.equal(await closedVoice.textContent(), '自动选择')
+  await button(settings, '取消').click()
+  assert.equal(await layout.inputValue(), 'single')
+  await openSettings()
+  await openViewerSettings(page, 'EPUB')
+  assert.equal(await size.inputValue(), '23')
+  await button(settings, '恢复本页默认值').click()
+  await save()
+  assert.equal(await layout.inputValue(), 'scroll')
+  assert.equal(await reader.evaluate((el) => el.style.fontSize), '18px')
+  await file(page, 'a.epub').click()
+  await reader.getByText('第二章').waitFor()
+  assert.equal(await chapter.inputValue(), '1')
+  await openSettings()
+  await button(settings, '预览器').click()
+  assert.doesNotMatch(await button(settings, 'EPUB').innerText(), /已自定义/)
+  await button(settings, 'PDF').click()
+  assert.equal(await fit.inputValue(), 'page')
+  await button(settings, '恢复全部默认值').click()
+  await button(page.getByRole('dialog', { name: '恢复全部默认值' }), '恢复默认值').click()
+  await save()
+  await openSettings()
+  await openViewerSettings(page, 'PDF')
+  assert.equal(await fit.inputValue(), 'auto')
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('view.reading.v1'))
+    .find((r) => r.id === 'other-file').value), 36)
+})
+
+test('EPUB waits for local voices on the first click and remembers the chosen voice across books', async (t) => {
+  const page = await open(t, {
+    'a.epub': readingBook([{ body: '<p>第一句。第二句。</p>' }]),
+    'b.epub': readingBook([{ body: '<p>另一本书。</p>' }]),
+  })
+  const loadVoices = await mockSpeech(page)
+  const voice = page.getByLabel('朗读语音', { exact: true })
+  await file(page, 'a.epub').click()
+  await button(page, '朗读本章').click()
+  assert.equal(await page.locator('.reader [role=alert]').count(), 0)
+  await loadVoices()
+  await page.waitForFunction(() => speechSynthesis.spoken.length === 1)
+  assert.equal(await page.evaluate(() => speechSynthesis.spoken[0].voice.voiceURI), 'chinese')
+  await button(page, '阅读设置').click()
+  assert.equal(await voice.inputValue(), '')
+  const choices = await voice.locator('option').evaluateAll((options) => options.map((o) => o.value))
+  assert.deepEqual(choices.sort(), ['', 'chinese', 'english'])
+  await voice.selectOption('english')
+  await page.evaluate(() => speechSynthesis.spoken[0].onend())
+  assert.deepEqual(await page.evaluate(() => speechSynthesis.spoken.map((u) => [u.text, u.voice.voiceURI])),
+    [['第一句。', 'chinese'], ['第二句。', 'english']])
+  await button(page, '停止朗读').click()
+  await file(page, 'b.epub').click()
+  await page.locator('.reader-page').getByText('另一本书。').waitFor()
+  await button(page, '阅读设置').click()
+  assert.equal(await voice.inputValue(), 'english')
+  await button(page, '朗读本章').click()
+  await page.waitForFunction(() => speechSynthesis.spoken.length === 3)
+  assert.equal(await page.evaluate(() => speechSynthesis.spoken[2].voice.voiceURI), 'english')
+})
+
+test('EPUB times out without local voices and retries even without a voiceschanged event', async (t) => {
+  const page = await open(t, { 'a.epub': readingBook([{ body: '<p>正文</p>' }]) })
+  const loadVoices = await mockSpeech(page)
+  await file(page, 'a.epub').click()
+  await page.locator('.reader-page').getByText('正文').waitFor()
+  await page.clock.install()
+  await button(page, '阅读设置').click()
+  const voiceLabel = page.getByLabel('朗读语音', { exact: true }).locator('selectedcontent')
+  assert.equal(await voiceLabel.textContent(), '正在加载…')
+  await button(page, '朗读本章').click()
+  await page.clock.runFor(5000)
+  const alert = page.locator('.reader [role=alert]')
+  assert.match(await alert.innerText(), /未找到本机朗读语音/)
+  assert.equal(await voiceLabel.textContent(), '暂无本机语音')
+  await button(page, '朗读本章').click()
+  await loadVoices(false)
+  await page.clock.runFor(500)
+  await page.waitForFunction(() => speechSynthesis.spoken.length === 1)
+  assert.equal(await alert.count(), 0)
+  assert.equal(await voiceLabel.textContent(), '自动选择')
+})
+
+test('EPUB discards pending speech when changing chapters before voices arrive', async (t) => {
+  const book = readingBook([{ body: '<p>第一章</p>' }, { body: '<p>第二章</p>' }])
+  const page = await open(t, { 'a.epub': book })
+  const loadVoices = await mockSpeech(page)
+  await file(page, 'a.epub').click()
+  await button(page, '朗读本章').click()
+  await button(page, '下一章').click()
+  await page.locator('.reader-page').getByText('第二章').waitFor()
+  await loadVoices()
+  await button(page, '朗读本章').click()
+  await page.waitForFunction(() => speechSynthesis.spoken.length > 0)
+  assert.deepEqual(await page.evaluate(() => speechSynthesis.spoken.map((u) => u.text)), ['第二章'])
+})
 
 test('EPUB keeps file and page controls above the text in wide and narrow previews', async (t) => {
   const book = readingBook([{ body: '<p>正文</p>'.repeat(300) }, { body: '<p>第二章</p>' }])
@@ -773,7 +1168,7 @@ test('EPUB keeps file and page controls above the text in wide and narrow previe
   await button(page, '放大预览').click()
   await header.getByText('文件 1 / 2', { exact: true }).waitFor()
   await pagination.filter({ hasText: '本章第 1–2' }).waitFor()
-  for (const width of [1280, 390, 268]) {
+  for (const width of [1280, 541, 401, 390, 268]) {
     await page.setViewportSize({ width, height: 800 })
     assert.equal(await page.locator('.preview-footer').count(), 0)
     for (const row of [header, tools]) {
@@ -791,7 +1186,44 @@ test('EPUB keeps file and page controls above the text in wide and narrow previe
   assert.equal(await page.locator('.reader-pagination, .preview-footer').count(), 0)
 })
 
-test('EPUB reflows long paragraphs, keeps visible text and remembers each book layout', async (t) => {
+test('EPUB navigation arrows stay put for one-, two- and three-digit counters', async (t) => {
+  const sections = Array.from({ length: 101 }, (_, i) => ({
+    body: '<p>正文</p>'.repeat(i === 9 ? 250 : i === 99 ? 2500 : 1),
+  }))
+  const page = await open(t, { 'numbers.epub': readingBook(sections) })
+  await file(page, 'numbers.epub').dblclick()
+  await page.getByLabel('页面布局', { exact: true }).selectOption('single')
+  const caption = page.locator('.reader-pagination')
+  const positions = () => page.locator('.reader-chapters button, .reader-pagination button')
+    .evaluateAll((buttons) => buttons.map((el) => el.getBoundingClientRect().left))
+  await caption.filter({ hasText: '本章第 1 / 1 页' }).waitFor()
+  const initial = await positions()
+  // Turn back from the following chapter to land on the last page directly.
+  for (const [chapter, lastPage] of [[10, /本章第 (\d{2}) \/ \1 页/], [100, /本章第 (\d{3}) \/ \1 页/]]) {
+    await page.getByLabel('章节目录').selectOption(String(chapter))
+    await button(page, '上一页').click()
+    await caption.filter({ hasText: lastPage }).waitFor()
+    assert.deepEqual(await positions(), initial)
+  }
+})
+
+test('sound page turns advance paged EPUB text and stop in scroll mode', async (t) => {
+  const story = readingBook([{ body: '<p>' + '山间的小路蜿蜒向前。'.repeat(800) + '</p>' }])
+  const page = await open(t, { 'story.epub': story })
+  await page.evaluate(mockMicrophone)
+  await file(page, 'story.epub').dblclick()
+  const layout = page.getByLabel('页面布局', { exact: true })
+  await layout.selectOption('single')
+  const caption = page.locator('.reader-pagination')
+  await caption.filter({ hasText: '本章第 1 /' }).waitFor()
+  await turnBySound(page)
+  await caption.filter({ hasText: '本章第 2 /' }).waitFor()
+  await layout.selectOption('scroll')
+  await page.waitForFunction(() => window.track.readyState === 'ended')
+  assert.equal(await button(page, '语音翻页').count(), 0)
+})
+
+test('EPUB shares layout and typography but keeps reading positions separate', async (t) => {
   const paragraph = Array.from({ length: 1300 }, (_, i) => '第' + i + '句，沿着河岸一直走到石桥。').join('')
   const book = readingBook([{ body: '<p>' + paragraph + '</p>' }, { body: 'End' }])
   const page = await open(t, { 'story.epub': book, 'manual.epub': book })
@@ -851,18 +1283,25 @@ test('EPUB reflows long paragraphs, keeps visible text and remembers each book l
   await page.waitForFunction(visibleOffset, offset)
   await file(page, 'manual.epub').click()
   await page.locator('.reader article').waitFor()
-  assert.equal(await layout.inputValue(), 'scroll')
+  assert.equal(await layout.inputValue(), 'double')
+  await caption.filter({ hasText: /本章第 1[– ]/ }).waitFor()
   assert.equal(await reader.evaluate((node) => getComputedStyle(node).fontSize), '24px')
   await layout.selectOption('single')
   await file(page, 'story.epub').click()
   await page.waitForFunction(visibleOffset, offset)
-  assert.equal(await layout.inputValue(), 'double')
+  assert.equal(await layout.inputValue(), 'single')
   await button(page, '预览全屏').click()
   await page.waitForFunction(visibleOffset, offset)
   await button(page, '退出预览全屏').click()
   await file(page, 'manual.epub').click()
   await page.locator('.reader article').waitFor()
   assert.equal(await layout.inputValue(), 'single')
+  await layout.selectOption('scroll')
+  await file(page, 'story.epub').click()
+  await page.waitForFunction(visibleOffset, offset)
+  assert.equal(await layout.inputValue(), 'scroll')
+  assert(await page.evaluate(() => JSON.parse(localStorage.getItem('view.reading.v1'))
+    .every((item) => !('layout' in item) && !('flow' in item))))
 })
 
 test('EPUB pages cover every character once, and old scroll progress and fragment links still work', async (t) => {
@@ -875,6 +1314,7 @@ test('EPUB pages cover every character once, and old scroll progress and fragmen
   await file(page, 'legacy.epub').click()
   const layout = page.getByLabel('页面布局', { exact: true })
   await layout.selectOption('single')
+  await layout.selectOption('scroll')
   await file(page, 'other.txt').click()
   await page.getByText('Other', { exact: true }).waitFor()
   await page.evaluate(() => {
@@ -963,26 +1403,129 @@ test('EPUB turns an odd chapter in both directions without repeating the penulti
     }, sheets)
   }
   const next = button(page, '下一页')
+  const previous = button(page, '上一页')
   await visible(1, 2)
+  const start = (await previous.boundingBox()).x
   await next.click()
   await visible(3, 4)
   await next.click()
   await visible(5)
+  assert.equal((await previous.boundingBox()).x, start)
   await next.click()
   await page.getByText('Next chapter').waitFor()
   assert(await next.isDisabled())
-  await button(page, '上一页').click()
+  await previous.click()
   await visible(5)
-  await button(page, '上一页').click()
+  await previous.click()
   await visible(3, 4)
   await button(page, '下一章').click()
   await page.getByRole('link', { name: 'Back' }).click()
   await visible(1, 2)
 })
 
+test('EPUB text columns use the saved gap immediately and across books without losing the current spread', async (t) => {
+  const book = readingBook([{ body: '<p>' + '沿着河岸一直走到石桥。'.repeat(1500) + '</p>' }])
+  const page = await open(t, { 'first.epub': book, 'next.epub': book })
+  await page.setViewportSize({ width: 2048, height: 760 })
+  const expectColumns = (gap, range) => page.waitForFunction(({ gap, range }) => {
+    const article = document.querySelector('.reader-viewport article')
+    const pages = document.querySelector('.reader-pagination [data-range]')
+    return article && pages?.textContent === range && getComputedStyle(article).columnCount === '2' &&
+      getComputedStyle(article).columnGap === gap + 'px'
+  }, { gap, range })
+  await file(page, 'first.epub').click()
+  await page.getByLabel('页面布局', { exact: true }).selectOption('double')
+  await expectColumns(0, '1–2')
+  await button(page, '下一页').click()
+  await expectColumns(0, '3–4')
+  await button(page, '设置').click()
+  await openViewerSettings(page, 'EPUB')
+  await page.getByLabel('EPUB 双页面间距').fill('32')
+  await button(page, '保存设置').click()
+  await expectColumns(32, '3–4')
+  await file(page, 'next.epub').click()
+  await expectColumns(32, '1–2')
+  await file(page, 'first.epub').click()
+  await expectColumns(32, '3–4')
+})
+
+test('EPUB spreads re-pair and crop in place, then reset independently of pictures, comics and PDF', async (t) => {
+  const image = await borderedPage()
+  const sections = Array.from({ length: 5 }, (_, i) => ({ body: '<img src="page.png" alt="图' + (i + 1) + '"/>' }))
+  const book = (n) => readingBook(sections.slice(0, n), { 'page.png': image },
+    '<meta property="rendition:layout">pre-paginated</meta>')
+  const page = await open(t, { 'art.epub': book(5), 'pair.epub': book(2) })
+  await page.setViewportSize({ width: 2160, height: 760 })
+  const settings = page.getByRole('dialog', { name: '设置', exact: true })
+  const cover = settings.getByRole('switch', { name: 'EPUB 封面独立显示' })
+  const crop = settings.getByRole('switch', { name: 'EPUB 自动裁剪白边' })
+  const gap = (name) => settings.getByLabel(name + ' 双页面间距')
+  const others = [['图片', '图片', '6'], ['压缩包和漫画', '漫画', '12'], ['PDF', 'PDF', '18']]
+  // Measure the visible boxes, not the natural sizes of the clipped images.
+  const spread = (pages, gap = 0, aspect = 2 / 3) => page.waitForFunction(({ pages, gap, aspect }) => {
+    const images = [...document.querySelectorAll('.picture-spread img')]
+    if (images.length !== pages.length || !images.every((img, i) => img.alt === '图' + pages[i])) return false
+    const boxes = [...document.querySelectorAll('.picture-spread > *')].map((el) => el.getBoundingClientRect())
+    return boxes.length === pages.length && boxes.every((r) => Math.abs(r.width / r.height - aspect) < 0.015) &&
+      (boxes.length === 1 || Math.abs(boxes[1].left - boxes[0].right - gap) < 0.1)
+  }, { pages, gap, aspect })
+  await file(page, 'art.epub').click()
+  await page.getByLabel('页面布局', { exact: true }).selectOption('double')
+  await spread([1])
+  await button(page, '下一页').click()
+  await spread([2, 3])
+  await button(page, '设置').click()
+  for (const [viewer, label, value] of others) {
+    await openViewerSettings(page, viewer)
+    assert.equal(await gap(label).inputValue(), '0')
+    await gap(label).fill(value)
+  }
+  await openViewerSettings(page, 'EPUB')
+  assert.equal(await gap('EPUB').inputValue(), '0')
+  assert.equal(await cover.getAttribute('aria-checked'), 'true')
+  assert.equal(await crop.getAttribute('aria-checked'), 'false')
+  await gap('EPUB').fill('24')
+  await cover.click()
+  await crop.click()
+  await button(settings, '保存设置').click()
+  await spread([1, 2], 24, 0.6)
+  assert.equal(await page.getByLabel('章节目录').inputValue(), '1')
+  await button(page, '下一页').click()
+  await spread([3, 4], 24, 0.6)
+  await button(page, '下一页').click()
+  await page.locator('.picture-spread img[alt="图5"]').waitFor()
+  await page.locator('.reader-pagination button[aria-label="下一页"]:disabled').waitFor()
+  assert.equal(await page.locator('.picture-spread img').count(), 1)
+  await button(page, '上一页').click()
+  await spread([3, 4], 24, 0.6)
+  await button(page, '设置').click()
+  await openViewerSettings(page, 'EPUB')
+  assert.equal(await gap('EPUB').inputValue(), '24')
+  assert.equal(await cover.getAttribute('aria-checked'), 'false')
+  assert.equal(await crop.getAttribute('aria-checked'), 'true')
+  await button(settings, '恢复本页默认值').click()
+  await button(settings, '保存设置').click()
+  await spread([4, 5])
+  assert.equal(await page.getByLabel('章节目录').inputValue(), '3')
+  await button(page, '设置').click()
+  for (const [viewer, label, value] of others) {
+    await openViewerSettings(page, viewer)
+    assert.equal(await gap(label).inputValue(), value)
+  }
+  await button(settings, '返回浏览').click()
+  // A two-page volume still opens as a pair with the standalone cover default.
+  await file(page, 'pair.epub').click()
+  await spread([1, 2])
+  await file(page, 'art.epub').click()
+  await spread([4, 5])
+})
+
 test('EPUB pairs fixed picture pages, honors reflow overrides and leaves complex pages readable', async (t) => {
   const img = await sharp({ create: { width: 400, height: 600, channels: 3, background: 'orange' } }).png().toBuffer()
   const pages = Array.from({ length: 3 }, (_, i) => ({ body: '<img src="page.png" alt="图' + i + '"/>' }))
+  // Author-specified sides override the default standalone cover.
+  pages[0].properties = 'page-spread-left'
+  pages[1].properties = 'page-spread-right'
   const book = readingBook([
     ...pages,
     { body: '<img src="page.png"/><span style="position:absolute">文字层</span>' },

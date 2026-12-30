@@ -35,6 +35,34 @@ async function trackReads(t, file) {
   }
 }
 
+test('archive covers skip truncated entries before ranking, keeping counts and member access', async (t) => {
+  const location = await archive(t, zipSync({
+    'vol/cover.jpg': Buffer.alloc(0),
+    'vol/01.png': Buffer.from('broken'),
+    'vol/02.webp': Buffer.alloc(3),
+    'vol/03.gif': Buffer.alloc(7),
+    'vol/04.jpg': page.subarray(0, 256),
+  }), 'vol')
+  assert.deepEqual(await archiveCover(location, 'cover, 01'), { images: 5, videos: 0, names: ['04.jpg'] })
+  assert.deepEqual((await archiveCover({ ...location, path: '' }, '001')).names, ['vol/04.jpg'])
+  assert.equal((await archiveEntries(location, '/')).length, 5)
+  assert.equal((await archiveBytes({ ...location, path: 'vol/01.png' })).toString(), 'broken')
+})
+
+test('an unavailable archive image thumbnail is empty only for an accessible member', async (t) => {
+  const location = await archive(t, zipSync({ 'bad.jpg': Buffer.alloc(512), 'note.txt': page.subarray(0, 40) }), '')
+  const get = (path, thumbnail, method = 'GET') => archiveResponse({ ...location, path },
+    new Request('https://view.test/album.cbz/' + path + '?thumbnail=1', { method }), {}, thumbnail)
+  for (const method of ['GET', 'HEAD']) {
+    const response = await get('bad.jpg', () => null, method)
+    assert.equal(response.status, 204)
+    assert.equal(response.body, null)
+    assert.equal((await get('missing.jpg', () => null, method)).status, 404)
+    assert.equal((await get('bad.jpg', undefined, method)).status, 404)
+    assert.equal((await get('note.txt', () => null, method)).status, 404)
+  }
+})
+
 test('documents inside ZIP use the existing catalog without turning books into comic pages', async (t) => {
   const location = await archive(t, zipSync({
     'paper.pdf': [page, { level: 0 }],

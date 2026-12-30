@@ -5,6 +5,8 @@ import { readRange } from '../sources/boundedFile'
 import { classifyPrefix, isTransportStream } from '../sources/detect'
 import { compareEntries, initialQuery } from '../sources/fileQuery'
 import { MediaPlayer } from './MediaPlayer'
+import { nextIndex } from './PlaybackMode'
+import { readMode } from './playback'
 import { mediaKind, readableSize } from '../browser/Files'
 import { archiveInfo, type Member, type Package } from './packages'
 import { openIndexedArchive, openRangeZip } from './archivePreview'
@@ -15,22 +17,25 @@ import { TextPreview } from './Preview'
 import { PreviewError, RecoveryActions } from './PreviewError'
 import { PreviewTools } from './PreviewTools'
 import { progressId, readProgress, saveProgress } from './progress'
+import { photoPages } from './readingLayout'
+import { PageCount } from './PageCount'
+import { SpreadButton, usePhotoSpread } from './usePhotoSpread'
+import { useSoundTurn } from './useSoundTurn'
 
 const Pdf = lazy(() => import('./Pdf'))
 const order = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' })
 
-function MemberView({ item, toolbarHost, back, children }: {
-  item: Member
-  toolbarHost?: HTMLElement | null
-  back: () => void
-  children: ReactNode
-}) {
-  const [data, setData] = useState<{ entry: Entry; bytes: Uint8Array }>()
-  const [error, setError] = useState('')
-  const [checked, setChecked] = useState(false)
-  const [tools, setTools] = useState<ImageToolState>({ percent: 100, mode: 'fit' })
-  const commands = useRef(null)
+// The selected member stays mounted when its facing page changes. Each read
+// owns its own URL so toggling the spread never invalidates the download.
+function useMember(item?: Member) {
+  const [state, setState] = useState<{
+    item?: Member
+    data?: { entry: Entry; bytes: Uint8Array }
+    error?: string
+  }>({ item })
+  if (state.item !== item) setState({ item })
   useEffect(() => {
+    if (!item) return
     const controller = new AbortController()
     let url: string | undefined
     void item
@@ -39,20 +44,39 @@ function MemberView({ item, toolbarHost, back, children }: {
         const bytes = new Uint8Array(await blob.slice(0, 4096).arrayBuffer())
         if (controller.signal.aborted) return
         url = URL.createObjectURL(blob)
-        setData({
-          entry: { name: item.path.split('/').at(-1)!, url, directory: false, archiveMember: true, size: blob.size },
-          bytes,
-        })
+        const entry = { name: item.path.split('/').at(-1)!, url, directory: false, archiveMember: true, size: blob.size }
+        setState({ item, data: { entry, bytes } })
       })
       .catch((err) => {
-        if (!controller.signal.aborted) setError(err.message || '读取失败')
+        if (!controller.signal.aborted) setState({ item, error: err.message || '读取失败' })
       })
     return () => {
       controller.abort()
       if (url) URL.revokeObjectURL(url)
     }
   }, [item])
-  const kind = data && (classifyPrefix(data.bytes) ?? mediaKind(data.entry.name))
+  return { ...state, fail: () => setState({ ...state, error: '无法解码图片' }) }
+}
+
+function MemberView({ item, companion, spread, toolbarHost, imagePreferences, mediaPreferences, back, children }: {
+  item: Member
+  companion?: Member
+  spread?: { gap: number; crop: boolean; companionFirst: boolean }
+  toolbarHost?: HTMLElement | null
+  imagePreferences: RegisteredProps['imagePreferences']
+  mediaPreferences: RegisteredProps['mediaPreferences']
+  back: () => void
+  children: ReactNode
+}) {
+  const current = useMember(item)
+  const other = useMember(companion)
+  const source = current.error && companion && !other.error ? other : current
+  const { data, error } = source
+  const [tools, setTools] = useState<ImageToolState>({ percent: 100, mode: 'fit' })
+  const commands = useRef(null)
+  // A fallback partner is only eligible for image display. Do not open a
+  // different viewer or start media playback for an unselected member.
+  const kind = data && (source === other ? 'image' : classifyPrefix(data.bytes) ?? mediaKind(data.entry.name))
   const memberTools = (
     <PreviewTools host={toolbarHost} className="member-tools">
       <button aria-label="返回目录" title="返回目录" onClick={back}>
@@ -60,21 +84,19 @@ function MemberView({ item, toolbarHost, back, children }: {
         <span>返回目录</span>
       </button>
       <span title={item.path}>{item.path}</span>
-      {data && <DownloadButton entry={data.entry} />}
+      {current.data && <DownloadButton entry={current.data.entry} />}
       {!error && kind === 'image' && (
         <ImageToolbar
           state={tools}
           coverAction={null}
-          onCheckerboard={setChecked}
-          checked={checked}
+          {...imagePreferences}
           commands={commands}
-          playing={false}
         />
       )}
       {children}
     </PreviewTools>
   )
-  if (error || !data) return (
+  if (error || !data || (companion && !other.data && !other.error)) return (
     <>
       {memberTools}
       <p className="stage-message" role={error ? 'alert' : 'status'}>{error || '正在读取…'}</p>
@@ -85,29 +107,42 @@ function MemberView({ item, toolbarHost, back, children }: {
   return (
     <>
       {memberTools}
+      {companion && (current.error || other.error) && (
+        <span className="speed-hint" role="status">
+          {(current.error ? item : companion).path} · {current.error || other.error}
+        </span>
+      )}
       {kind === 'image' ? (
         <ImagePreview
           entry={entry}
+          companion={current.error || other.error ? undefined : other.data?.entry}
+          spread={spread}
           fullscreen={false}
           onToolsChange={setTools}
-          checked={checked}
+          checked={imagePreferences.checked}
           previous={null}
           commands={commands}
           ready={() => {}}
-          onError={() => setError('无法解码图片')}
+          onError={source.fail}
         />
       ) : kind === 'text' ? (
         <TextPreview entry={entry} markdown={/\.(?:md|markdown)$/i.test(entry.name)} />
       ) : kind === 'pdf' ? (
         <Pdf url={entry.url} progressKey="" />
-      ) : kind === 'video' && isTransportStream(bytes) ? (
-        <MediaPlayer controlsHost={null} entry={entry} siblings={[]} kind="video" transportStream autoSubtitles={false} />
-      ) : kind === 'video' ? (
-        <video controls src={entry.url} playsInline />
-      ) : kind === 'audio' ? (
-        <audio controls src={entry.url} />
+      ) : kind === 'video' || kind === 'audio' ? (
+        <MediaPlayer
+          {...mediaPreferences(kind)}
+          entry={entry} kind={kind} transportStream={isTransportStream(bytes)}
+          embedded controlsHost={null} siblings={[]} autoSubtitles={false}
+          onEnded={(element) => {
+            // Only the selected member has been extracted. Never load its neighbors.
+            if (nextIndex(readMode(kind), 0, 1) !== 0) return
+            element.currentTime = 0
+            void element.play().catch(() => {})
+          }}
+        />
       ) : format && format !== 'archive' && format !== 'comic' ? (
-        <RegisteredView entry={entry} format={format} />
+        <RegisteredView entry={entry} format={format} imagePreferences={imagePreferences} mediaPreferences={mediaPreferences} />
       ) : (
         <p className="stage-message">可提取文件后查看。</p>
       )}
@@ -166,6 +201,7 @@ export default function ArchiveView(props: RegisteredProps) {
   const [limit, setLimit] = useState(resumeArchive?.limit ?? 100)
   // Undefined opens the saved comic page. Null explicitly shows the directory.
   const [selection, setSelection] = useState<Member | null | undefined>(resumeArchive ? null : undefined)
+  const { spread, gap, crop, cover, change } = usePhotoSpread('archive')
   const root = useRef<HTMLDivElement>(null)
   const id = progressId(entry, 'comic')
   const pages = useMemo(
@@ -211,6 +247,15 @@ export default function ArchiveView(props: RegisteredProps) {
     [active, items, prefix, query],
   )
   const index = active ? pages.indexOf(active) : -1
+  const canPair = !documentMembers && index >= 0 && pages.length > 1
+  const dual = canPair && spread
+  const { first, last, before, after, companion, companionFirst } = photoPages(pages, index, dual, cover)
+  const pageLabel = (first === last ? first : first + '–' + last) + ' / ' + pages.length
+  const previous = pages[before]
+  const next = pages[after]
+  const sound = useSoundTurn('archive', index >= 0 && pages.length > 1, () => {
+    if (next) show(next)
+  })
   const locationLabel = (query ? '搜索结果' : '/' + prefix) + ' · ' + list.length + ' 项'
   function show(item?: Member) {
     const selected = item?.entry
@@ -247,32 +292,41 @@ export default function ArchiveView(props: RegisteredProps) {
       ref={root}
       tabIndex={-1}
       onKeyDown={(e) => {
-        if (index < 0 || (e.target as HTMLElement).closest('select, input, video, audio')) return
-        const step = e.key === 'ArrowLeft' ? -1 : e.key === 'ArrowRight' ? 1 : 0
-        if (step) {
+        // React also bubbles keys from the portalled member toolbar here.
+        if (index < 0 || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey ||
+          e.nativeEvent.isComposing || (e.target as HTMLElement).closest('select, input, video, audio')) return
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
           e.preventDefault()
           e.stopPropagation()
-          if (pages[index + step]) show(pages[index + step])
+          const target = e.key === 'ArrowLeft' ? previous : next
+          if (target) show(target)
         }
       }}
     >
+      {sound.dialog}
       {active ? (
         <RecoveryActions value={null}>
-          <MemberView key={active.path} item={active} toolbarHost={props.toolbarHost} back={() => show()}>
+          <MemberView
+            key={active.path} item={active} toolbarHost={props.toolbarHost}
+            companion={companion} spread={dual ? { gap, crop, companionFirst } : undefined}
+            imagePreferences={props.imagePreferences} mediaPreferences={props.mediaPreferences} back={() => show()}
+          >
             {index >= 0 && (
               <div className="steps">
+                {canPair && <SpreadButton active={spread} onClick={() => change({ spread: !spread })} />}
+                {sound.button}
                 <button
                   aria-label="上一页"
-                  disabled={index === 0}
-                  onClick={() => show(pages[index - 1])}
+                  disabled={!previous}
+                  onClick={() => show(previous)}
                 >
                   <ChevronLeft />
                 </button>
-                <span title={index + 1 + ' / ' + pages.length}>{index + 1} / {pages.length}</span>
+                <PageCount title={pageLabel} first={first} last={last} total={pages.length} reserveRange={dual} />
                 <button
                   aria-label="下一页"
-                  disabled={index === pages.length - 1}
-                  onClick={() => show(pages[index + 1])}
+                  disabled={!next}
+                  onClick={() => show(next)}
                 >
                   <ChevronRight />
                 </button>

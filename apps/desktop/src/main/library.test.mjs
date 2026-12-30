@@ -92,13 +92,14 @@ test('archive covers match the leaf name across chapters without changing readin
 test('ZIP and CBZ are read-only folders below real directories with the same suffix', async (t) => {
   const { album, library } = await fixture(t)
   const folder = await library.select(album)
+  const png = await readFile(fixturePath('sample.png'))
   for (const ext of ['cbz', 'zip']) {
     const dir = path.join(album, 'Book!.' + ext)
     await mkdir(dir)
     const source = path.join(dir, '1.' + ext)
     const data = zipSync({
-      '卷 #1/10.png': strToU8('page 10'),
-      '卷 #1/2.png': strToU8('page 2'),
+      '卷 #1/10.png': png,
+      '卷 #1/2.png': png,
       '__MACOSX/._hidden.jpg': strToU8('resource'),
     })
     await writeFile(source, data)
@@ -117,11 +118,11 @@ test('ZIP and CBZ are read-only folders below real directories with the same suf
     assert.equal(index.status, 200)
     assert.match(index.headers.get('content-type'), /^application\/json/)
     const { items, stats } = await index.json()
-    assert.deepEqual(stats, { size: data.length, unpackedSize: 21, methods: [8] })
+    assert.deepEqual(stats, { size: data.length, unpackedSize: 2 * png.length + 8, methods: [8] })
     assert.deepEqual(items, [
       { path: '卷 #1', directory: true, size: 0 },
-      { path: '卷 #1/10.png', directory: false, size: 7, thumbnail: true },
-      { path: '卷 #1/2.png', directory: false, size: 6, thumbnail: true },
+      { path: '卷 #1/10.png', directory: false, size: png.length, thumbnail: true },
+      { path: '卷 #1/2.png', directory: false, size: png.length, thumbnail: true },
     ])
     const { members } = await library.index(root)
     assert.equal(members.length, 1)
@@ -129,16 +130,16 @@ test('ZIP and CBZ are read-only folders below real directories with the same suf
     const list = await library.list(members[0].url)
     const page = list.find((item) => item.name === '2.png')
     assert.equal(page.archiveMember, true)
-    assert.equal(page.size, 6)
+    assert.equal(page.size, png.length)
     assert.equal(page.thumbnailUrl, page.url + '?thumbnail=1')
     assert.equal(reads.mock.callCount(), initialReads, 'preview and folder must reuse the cover index')
     reads.mock.restore()
     const read = (url, range) => fileResponse(new Request(url, range ? { headers: { Range: range } } : {}), library)
     const bytes = await read(page.url, 'bytes=2-4')
     assert.equal(bytes.status, 206)
-    assert.equal(bytes.headers.get('content-range'), 'bytes 2-4/6')
-    assert.equal(await bytes.text(), 'ge ')
-    assert.equal((await read(page.url, 'bytes=100-')).status, 416)
+    assert.equal(bytes.headers.get('content-range'), 'bytes 2-4/' + png.length)
+    assert.deepEqual(Buffer.from(await bytes.arrayBuffer()), png.subarray(2, 5))
+    assert.equal((await read(page.url, 'bytes=' + png.length + '-')).status, 416)
     assert.equal((await read(root + 'missing.png')).status, 404)
     assert.equal((await read(root.replace(new URL(root).host, 'unknown') + '1.jpg')).status, 404)
     assert.equal((await read(root.replace(new URL(root).host, 'unknown') + '?archive-index=1')).status, 404)

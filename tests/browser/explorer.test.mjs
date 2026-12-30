@@ -5,6 +5,8 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { startSharing } from '../../apps/desktop/src/sharing/server.mjs'
+import { mockMicrophone, turnBySound } from './sound-fixture.mjs'
+import { openViewerSettings } from './viewer-settings.mjs'
 
 const webRoot = fileURLToPath(new URL('../../apps/web/dist/', import.meta.url))
 const locate = (page) => page.getByRole('button', { name: '定位当前目录', exact: true })
@@ -238,7 +240,11 @@ test('the address bar edits the path and navigates visible and collapsed parents
   await folder('十二月').waitFor()
   assert.equal(await parents.count(), 0)
   await page.setViewportSize({ width: 350, height: 740 })
-  await parents.selectOption('1')
+  await parents.click()
+  const parent = parents.locator('option[value="1"]')
+  await parent.waitFor()
+  assert((await parent.boundingBox()).width > (await parents.boundingBox()).width)
+  await parent.click()
   await folder('旅行').waitFor()
   assert.equal(await address.inputValue(), 'D:\\Documents\\旅行')
 })
@@ -927,6 +933,14 @@ test('fullscreen PDF fits facing pages, turns within the document and keeps the 
   await button('放大预览').click()
   await files.getByText('文件 1 / 2', { exact: true }).waitFor()
   assert.equal(await page.locator('.preview-footer').count(), 0)
+  const fit = page.getByLabel('缩放方式', { exact: true })
+  await fit.click()
+  const option = fit.locator('option:checked')
+  await option.waitFor()
+  assert((await option.boundingBox()).width > (await fit.boundingBox()).width)
+  await page.keyboard.press('Escape')
+  await option.waitFor({ state: 'hidden' })
+  assert.equal(await fit.inputValue(), 'width')
   await button('返回列表').click()
   await button('预览全屏').click()
   const bar = page.getByRole('toolbar', { name: '全屏操作' })
@@ -1002,7 +1016,10 @@ test('fullscreen PDF fits facing pages, turns within the document and keeps the 
   await page.waitForFunction(() => document.querySelector('.pdf-page').scrollHeight > innerHeight)
   await button('退出预览全屏').click()
   await page.locator('.pdf-pagination').getByText('第 3 / 76 页').waitFor()
+  assert.equal(await fit.inputValue(), 'page')
   await button('预览全屏').click()
+  await bar.getByText('125%').waitFor()
+  await bar.getByTitle('适应整页').click()
   await bar.getByText('整页').waitFor()
   await page.waitForFunction(
     () => document.querySelector('.pdf-page canvas').clientHeight === innerHeight,
@@ -1020,8 +1037,8 @@ function samplePdf(count = 2, width = 200, height = 200, sizes = []) {
       const content = sizes.length ? '/Contents ' + (count + 3 + i) + ' 0 R' : ''
       return `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${w} ${h}] /Rotate ${rotation} /Resources << >> ${content} >>`
     }),
-    ...sizes.map(([w, h], i) => {
-      const stream = `0.${i + 1} 0 0 rg 0 0 ${w} ${h} re f\n`
+    ...sizes.map(([w, h, , rect = [0, 0, w, h]], i) => {
+      const stream = `0.${i + 1} 0 0 rg ${rect.join(' ')} re f\n`
       return `<< /Length ${stream.length} >>\nstream\n${stream}endstream`
     }),
   ]
@@ -1041,6 +1058,164 @@ function samplePdf(count = 2, width = 200, height = 200, sizes = []) {
     '\n%%EOF\n'
   )
 }
+
+test('sound page turns advance one fullscreen PDF spread', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.list = async () => [{
+      name: 'book.pdf', directory: false, url: location.origin + '/docs/book.pdf',
+    }]
+  })
+  await page.evaluate(mockMicrophone)
+  await page.route('**/docs/book.pdf', (route) => route.fulfill({
+    contentType: 'application/pdf', body: samplePdf(6, 600, 840),
+  }))
+  await page.locator('[data-entry-url$="/book.pdf"]').click()
+  await page.getByRole('button', { name: '预览全屏', exact: true }).click()
+  await page.getByLabel('页面布局', { exact: true }).selectOption('double')
+  await page.locator('.pdf-page canvas[aria-label="第 1 页"]').waitFor()
+  await page.getByRole('button', { name: '下一页', exact: true }).click()
+  await page.locator('.pdf-page canvas[aria-label="第 3 页"]').waitFor()
+  await turnBySound(page)
+  await page.locator('.pdf-page canvas[aria-label="第 5 页"]').waitFor()
+  assert(await page.locator('.pdf-page canvas[aria-label="第 4 页"]').isVisible())
+})
+
+test('PDF spread gap and cover settings follow the viewer while each document keeps its target page', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.list = async () => ['a.pdf', 'b.pdf'].map((name) => ({
+      name, directory: false, url: location.origin + '/docs/' + name, fileId: name,
+    }))
+  })
+  await page.setViewportSize({ width: 1680, height: 760 })
+  await page.route('**/docs/*', (route) => route.fulfill({
+    contentType: 'application/pdf', body: samplePdf(5, 400, 1000),
+  }))
+  const button = (name) => page.getByRole('button', { name, exact: true })
+  const panel = page.getByRole('dialog', { name: '设置', exact: true })
+  const gap = panel.getByRole('slider', { name: 'PDF 双页面间距' })
+  const cover = panel.getByRole('switch', { name: 'PDF 封面独立显示' })
+  const openSettings = async () => {
+    await button('设置').click()
+    await openViewerSettings(page, 'PDF')
+  }
+  const expectSpread = (pages, gap = 0) => page.waitForFunction(({ pages, gap }) => {
+    const canvases = document.querySelectorAll('.pdf-page canvas')
+    if (canvases.length !== pages.length ||
+        pages.some((n, i) => canvases[i].getAttribute('aria-label') !== '第 ' + n + ' 页')) return false
+    if (pages.length === 1) return true
+    const [left, right] = Array.from(canvases, (canvas) => canvas.getBoundingClientRect())
+    return Math.abs(right.left - left.right - gap) < 0.1
+  }, { pages, gap })
+
+  await page.locator('[data-entry-url]').filter({ hasText: 'a.pdf' }).click()
+  await page.getByLabel('页面布局', { exact: true }).selectOption('double')
+  await expectSpread([1])
+  await button('下一页').click()
+  await expectSpread([2, 3])
+  await openSettings()
+  assert.equal(await gap.inputValue(), '0')
+  assert.equal(await cover.getAttribute('aria-checked'), 'true')
+  await gap.fill('12')
+  await cover.click()
+  await button('保存设置').click()
+  // The current target is still page 2, now on the right side of the first spread.
+  await expectSpread([1, 2], 12)
+  await button('下一页').click()
+  await expectSpread([3, 4], 12)
+  await button('下一页').click()
+  await expectSpread([5])
+  assert(await button('下一页').isDisabled())
+  await button('上一页').click()
+  await expectSpread([3, 4], 12)
+  await button('下一个').click()
+  await expectSpread([1, 2], 12)
+  await button('上一个').click()
+  await expectSpread([3, 4], 12)
+
+  await openSettings()
+  assert.equal(await gap.inputValue(), '12')
+  assert.equal(await cover.getAttribute('aria-checked'), 'false')
+  await button('恢复本页默认值').click()
+  await button('保存设置').click()
+  // Turning back from page 5 saved page 4 for a.pdf. The default pairs it with 5.
+  await expectSpread([4, 5])
+  await button('下一个').click()
+  await expectSpread([1])
+})
+
+test('PDF white-margin cropping follows each rotated page and full-bleed spreads have no seam', async (t) => {
+  const page = await explorer(t, () => {
+    window.viewDesktop.list = async () => [{
+      name: 'margins.pdf', directory: false, url: location.origin + '/docs/margins.pdf', fileId: 'margins',
+    }]
+  })
+  await page.setViewportSize({ width: 2048, height: 840 })
+  const sizes = [[600, 800, 0, [60, 220, 300, 500]], [800, 600, 90, [230, 100, 450, 270]],
+    [600, 800], [600, 800]]
+  await page.route('**/docs/*', (route) => route.fulfill({
+    contentType: 'application/pdf', body: samplePdf(4, 600, 800, sizes),
+  }))
+  const button = (name) => page.getByRole('button', { name, exact: true })
+  const panel = page.getByRole('dialog', { name: '设置', exact: true })
+  const toggle = panel.getByRole('switch', { name: 'PDF 自动裁剪白边' })
+  const settings = async () => {
+    await button('设置').click()
+    await openViewerSettings(page, 'PDF')
+  }
+  // Use pixel samples as well as canvas dimensions. The two illustrations
+  // have different asymmetric margins and the second PDF page is pre-rotated.
+  const expectPages = (first, count, ratio, filled) => page.waitForFunction(({ first, count, ratio, filled }) => {
+    const pages = [...document.querySelectorAll('.pdf-page canvas')]
+    if (pages.length !== count) return false
+    return pages.every((canvas, index) => {
+      const n = first + index
+      if (canvas.getAttribute('aria-label') !== '第 ' + n + ' 页' ||
+          Math.abs(canvas.width / canvas.height - ratio) > 0.025) return false
+      const ctx = canvas.getContext('2d')
+      const pixel = (x, y) => ctx.getImageData(x * canvas.width, y * canvas.height, 1, 1).data[0]
+      const ink = (x, y) => Math.abs(pixel(x, y) - 25.5 * n) < 2
+      if (!filled) return pixel(0.03, 0.03) === 255
+      return ink(0.04, 0.04) && ink(0.96, 0.04) && ink(0.04, 0.96) && ink(0.96, 0.96)
+    })
+  }, { first, count, ratio, filled })
+
+  async function expectSeamless(first) {
+    const [left, right] = await page.locator('.pdf-page canvas').evaluateAll((canvases) => canvases.map((el, i) => {
+      const x = i ? 0 : el.width - 1
+      const color = el.getContext('2d').getImageData(x, el.height / 2, 1, 1).data[0]
+      return { edge: i ? el.getBoundingClientRect().left : el.getBoundingClientRect().right,
+        color, shadow: getComputedStyle(el).boxShadow }
+    }))
+    assert.equal(left.edge, right.edge)
+    assert.equal(left.shadow, 'none')
+    assert.equal(right.shadow, 'none')
+    assert(Math.abs(left.color - 25.5 * first) < 2 && Math.abs(right.color - 25.5 * (first + 1)) < 2)
+  }
+  await page.locator('[data-entry-url]').filter({ hasText: 'margins.pdf' }).click()
+  await expectPages(1, 1, 0.75, false)
+  await settings()
+  assert.equal(await toggle.getAttribute('aria-checked'), 'false')
+  await panel.getByLabel('PDF 页面布局').selectOption('double')
+  await panel.getByRole('switch', { name: 'PDF 封面独立显示' }).click()
+  await toggle.click()
+  await button('保存设置').click()
+  await expectPages(1, 2, 0.6, true)
+  await expectSeamless(1)
+  for (const ratio of [1 / 0.6, 0.6, 1 / 0.6, 0.6]) {
+    await button('旋转 PDF').click()
+    await expectPages(1, 2, ratio, true)
+  }
+  await button('下一页').click()
+  await expectPages(3, 2, 0.75, true)
+  await expectSeamless(3)
+  await button('上一页').click()
+  await expectPages(1, 2, 0.6, true)
+  await settings()
+  assert.equal(await toggle.getAttribute('aria-checked'), 'true')
+  await toggle.click()
+  await button('保存设置').click()
+  await expectPages(1, 2, 0.75, false)
+})
 
 test('mixed PDF pages preserve pairing, target, fit and layout across resizes and reloads', async (t) => {
   const page = await explorer(t, () => {
@@ -1115,14 +1290,14 @@ test('mixed PDF pages preserve pairing, target, fit and layout across resizes an
   await expectSpread(1)
   await choose('independent.pdf')
   await expectSpread(1)
-  assert.equal(await layout.inputValue(), 'auto')
-  assert.equal(await page.getByLabel('缩放方式', { exact: true }).inputValue(), 'width')
+  assert.equal(await layout.inputValue(), 'single')
+  assert.equal(await page.getByLabel('缩放方式', { exact: true }).inputValue(), 'page')
   await layout.selectOption('double')
   await page.reload()
   await button('浏览历史').click()
   await page.locator('.location-open').filter({ hasText: 'marked.pdf' }).click()
   await expectSpread(1)
-  assert.equal(await layout.inputValue(), 'single')
+  assert.equal(await layout.inputValue(), 'double')
   await page.locator('.pdf-pagination').getByText('整页', { exact: true }).waitFor()
   await choose('independent.pdf')
   await expectSpread(1)
@@ -1131,6 +1306,45 @@ test('mixed PDF pages preserve pairing, target, fit and layout across resizes an
   await button('清除历史').click()
   await button('确认清除').click()
   assert.equal(await page.evaluate(() => localStorage.getItem('view.reading.v1')), null)
+  await button('所有位置').click()
+  await page.locator('.location-open').click()
+  await choose('marked.pdf')
+  await expectSpread(1)
+  assert.equal(await layout.inputValue(), 'double')
+  assert.equal(await page.getByLabel('缩放方式', { exact: true }).inputValue(), 'page')
+})
+
+test('PDF migrates reader preferences, shares zoom and rotation and restores separate pages', async (t) => {
+  const page = await explorer(t, () => {
+    const id = (type, name) => JSON.stringify([type, name, null, null])
+    localStorage.setItem('view.reading.v1', JSON.stringify([
+      { id: id('epub', 'novel'), value: 1.5, location: { node: 1, offset: 5 }, layout: 'double', flow: 'paged' },
+      { id: id('pdf', 'a.pdf'), value: 3, layout: 'single', fit: 'page' },
+      { id: id('pdf', 'b.pdf'), value: 2, layout: 'double', fit: 'width' },
+    ]))
+    window.viewDesktop.list = async () => ['a.pdf', 'b.pdf'].map((name) => ({
+      name, directory: false, url: location.origin + '/docs/' + name, fileId: name,
+    }))
+  })
+  await page.route('**/docs/*', (route) => route.fulfill({
+    contentType: 'application/pdf', body: samplePdf(3, 300, 600),
+  }))
+  const choose = (name) => page.locator('[data-entry-url]').filter({ hasText: name }).click()
+  const button = (name) => page.getByRole('button', { name, exact: true })
+  await choose('b.pdf')
+  await page.locator('canvas[aria-label="第 2 页"]').waitFor()
+  assert.equal(await page.getByLabel('页面布局', { exact: true }).inputValue(), 'single')
+  assert.equal(await page.getByLabel('缩放方式', { exact: true }).inputValue(), 'page')
+  await button('旋转 PDF').click()
+  await button('放大 PDF').click()
+  await choose('a.pdf')
+  const canvas = page.locator('canvas[aria-label="第 3 页"]')
+  await canvas.waitFor()
+  assert(await canvas.evaluate((el) => el.clientWidth > el.clientHeight))
+  assert.equal(await page.locator('.pdf-fit > span').innerText(), '125%')
+  const positions = await page.evaluate(() => JSON.parse(localStorage.getItem('view.reading.v1')))
+  assert(positions.every((entry) => !('layout' in entry) && !('fit' in entry) && !('flow' in entry)))
+  assert.deepEqual(positions.find((entry) => entry.id.includes('novel')).location, { node: 1, offset: 5 })
 })
 
 test('recent files reopen PDF pages and text/Markdown progress across refresh, and clear erases it', async (t) => {

@@ -13,6 +13,7 @@ import { archiveArtwork, archiveBytes, archiveCover, setArchiveBackend } from '.
 import { openLibrary } from './library.mjs'
 import { filesFromArgv } from './open-files.mjs'
 import { createAssetHandler, fileResponse } from './protocols.mjs'
+import { appUrl, registerUiPermissions } from './ui-permissions.mjs'
 import { createHlsSessions } from './hls.mjs'
 import { createThumbnailCache } from './thumbnail-cache.mjs'
 import { createDocumentThumbnails } from './document-thumbnails.mjs'
@@ -30,7 +31,6 @@ const storage = createAppDirectory(defaultAppDirectory(app))
 // Keep the single-instance lock stable even while a new directory is pending.
 app.setPath('userData', storage.defaultPath)
 
-const appUrl = 'view-app://app/index.html'
 const playlists = createHlsSessions()
 let media, diagnostics
 const preload = fileURLToPath(new URL('../preload/index.cjs', import.meta.url))
@@ -247,20 +247,7 @@ async function initialize() {
   protocol.handle('view-app', createAssetHandler(webRoot, net))
   protocol.handle('view-file', (request) => fileResponse(request, library, getThumbnail))
   protocol.handle('view-hls', playlists.handle)
-  function allowsUiPermission(contents, permission, url) {
-    return (
-      contents === window?.webContents &&
-      typeof url === 'string' &&
-      (url === 'view-app://app' || url.startsWith('view-app://app/')) &&
-      ['clipboard-sanitized-write', 'fullscreen'].includes(permission)
-    )
-  }
-  session.defaultSession.setPermissionRequestHandler((contents, permission, callback, details) =>
-    callback(
-      details.isMainFrame && allowsUiPermission(contents, permission, details.requestingUrl),
-    ),
-  )
-  session.defaultSession.setPermissionCheckHandler(allowsUiPermission)
+  registerUiPermissions(session.defaultSession, () => window?.webContents)
 
   function register(name, fn) {
     ipcMain.handle('view:' + name, (event, ...args) => {

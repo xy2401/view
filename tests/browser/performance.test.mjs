@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import { startSharing } from '../../apps/desktop/src/sharing/server.mjs'
 import { fixturePath } from '../paths.mjs'
+import { mockMicrophone, turnBySound } from './sound-fixture.mjs'
+import { openViewerSettings } from './viewer-settings.mjs'
 
 const png = await readFile(fixturePath('sample.png'))
 const button = (page, name) => page.getByRole('button', { name, exact: true })
@@ -195,16 +198,23 @@ test('local video follows the selected order, reports the actual decoder and sto
   await engine.selectOption('hardware')
   await label.getByText('mpv 硬解', { exact: true }).waitFor()
   assert.match(await page.locator('.engine-control').getAttribute('title'), /d3d11va-copy/)
+  for (const name of ['b.webm', 'a.webm']) {
+    await entry(page, name).click()
+    await label.getByText('mpv 硬解', { exact: true }).waitFor()
+    assert.equal(await engine.inputValue(), 'hardware')
+  }
   await page.evaluate(() => { window.decoder = 'fail'; window.attempts = [] })
   await engine.selectOption('software')
   await page.locator('.media-failure').waitFor()
   assert.deepEqual(await attempts(), ['software', 'browser', 'hardware'])
+  assert.equal(await engine.inputValue(), 'software')
   await page.evaluate(() => { window.decoder = 'no'; window.attempts = [] })
   await button(page, '重新加载').click()
   await label.getByText('mpv 软解', { exact: true }).waitFor()
   assert.deepEqual(await attempts(), ['browser', 'hardware'])
+  assert.equal(await engine.inputValue(), 'software')
   await button(page, '设置').click()
-  await button(page, '视频与音频').click()
+  await openViewerSettings(page, '视频')
   await button(page, '左移 mpv 硬解').click()
   await button(page, '保存设置').click()
   await label.getByText('mpv 软解', { exact: true }).waitFor()
@@ -227,7 +237,7 @@ test('video priority uses a separate horizontal row for dragging and arrow moves
   })
   const open = async () => {
     await button(page, '设置').click()
-    await button(page, '视频与音频').click()
+    await openViewerSettings(page, '视频')
   }
   const list = page.getByRole('list', { name: '视频播放优先级' })
   const ranking = () => list.getByRole('listitem').evaluateAll((rows) => rows.map((row) => row.ariaLabel))
@@ -320,7 +330,7 @@ test('desktop chrome stays compact and image navigation shares the toolbar in ev
   assert.equal(await height('.preview-heading'), 40)
   assert.equal(await height('.image-frame'), 976)
   assert.equal(await page.locator('.preview-footer').count(), 0)
-  assert.equal(await tools.locator('.steps span').innerText(), '1 / 4')
+  assert.equal(await tools.locator('.steps span').textContent(), '1 / 4')
   assert(await button(tools, '上一个').isDisabled())
   for (const width of [560, 430, 320, 268]) {
     const style = await page.addStyleTag({ content: '.inspector { width: ' + width + 'px }' })
@@ -335,7 +345,7 @@ test('desktop chrome stays compact and image navigation shares the toolbar in ev
   await frame(page, '02.png').waitFor()
   await button(page, '放大预览').click()
   assert.equal(await height('.image-frame'), 1040)
-  assert.equal(await tools.locator('.steps span').innerText(), '2 / 4')
+  assert.equal(await tools.locator('.steps span').textContent(), '2 / 4')
   await button(tools, '上一个').click()
   await frame(page, '01.png').waitFor()
 })
@@ -414,13 +424,11 @@ test('the fit button toggles 100% in the pane, expanded preview and fullscreen',
   await checkActual()
   await actual.click()
   await checkFit()
-  // An image smaller than the pane opens at 100% until the user asks to fit it.
+  // Explicit fit follows the viewer even when the next image could open at 100%.
   await entry(page, '02.png').dblclick()
   await page.getByRole('dialog', { name: '预览 02.png' }).waitFor()
   await frame(page, '02.png').waitFor()
-  await page.waitForFunction(() => document.querySelector('.image-canvas').offsetWidth === 960)
-  await checkActual()
-  await fit.click()
+  await page.waitForFunction(() => document.querySelector('.image-canvas').offsetWidth > 960)
   await checkFit()
   await fit.click()
   await checkActual()
@@ -435,6 +443,37 @@ test('the fit button toggles 100% in the pane, expanded preview and fullscreen',
   await button(page, '退出预览全屏').click()
   await button(page, '返回列表').waitFor()
   await checkActual()
+})
+
+test('photo rotation and independent pane and fullscreen zoom follow the viewer across files', async (t) => {
+  const page = await album(t)
+  async function check(name, percent) {
+    const image = frame(page, name)
+    await image.waitFor()
+    assert.match(await image.getAttribute('style'), /rotate\(90deg\)/)
+    assert.equal(await button(page, '原始尺寸').innerText(), percent + '%')
+    assert.equal((await image.boundingBox()).width, 540 * percent / 100)
+  }
+  await entry(page, '01.png').click()
+  await frame(page, '01.png').waitFor()
+  await button(page, '旋转 90°').click()
+  await button(page, '原始尺寸').click()
+  await button(page, '放大').click()
+  await entry(page, '02.png').click()
+  await check('02.png', 125)
+  await button(page, '预览全屏').click()
+  const bar = page.getByRole('toolbar', { name: '全屏操作' })
+  await button(bar, '原始尺寸').click()
+  await button(bar, '缩小').click()
+  await button(bar, '下一个').click()
+  await check('03.png', 80)
+  await button(bar, '退出预览全屏').click()
+  await button(page, '预览全屏').waitFor()
+  await check('03.png', 125)
+  await page.reload()
+  await page.locator('.location-open').click()
+  await entry(page, '04.png').click()
+  await check('04.png', 125)
 })
 
 test('image zoom anchors, touch pinch and fullscreen filmstrip navigate reliably', async (t) => {
@@ -541,10 +580,227 @@ test('expanded preview turns images over the photo or margin and scrolls a zoome
   await page.locator('.entry-row.selected[data-entry-url$="/03.png"]').waitFor()
 })
 
+test('picture navigation buttons stay put at 9, 10 and 100 of 300 in single and paired views', async (t) => {
+  const page = await album(t, {
+    browsing: { ahead: 0 },
+    init: () => {
+      window.viewDesktop.list = async (url) => Array.from({ length: 300 }, (_, index) => {
+        const name = String(index + 1).padStart(3, '0') + '.png'
+        return { name, url: url + name, directory: false }
+      })
+    },
+  })
+  const tools = page.getByRole('toolbar', { name: '图片工具' })
+  const counter = tools.locator('.steps span')
+  const previous = button(tools, '上一个')
+  const next = button(tools, '下一个')
+  const pair = button(tools, '双页阅读')
+  const positions = async (range) => {
+    for (const number of range.split('–')) await frame(page, number.padStart(3, '0') + '.png').waitFor()
+    assert.equal(await counter.textContent(), range + ' / 300')
+    assert(await counter.evaluate((node) => node.clientWidth > 0 && node.scrollWidth <= node.clientWidth))
+    return Promise.all([pair, previous, next].map((control) => control.boundingBox()))
+  }
+  await entry(page, '009.png').click()
+  const single = await positions('9')
+  await next.click()
+  assert.deepEqual(await positions('10'), single)
+  // Scroll the virtual list near the hundredth file without changing the order.
+  await page.locator('.file-scroll').evaluate((el) => {
+    el.scrollTop = el.querySelector('.file-bands').getBoundingClientRect().height * 0.3
+  })
+  await entry(page, '099.png').click()
+  assert.deepEqual(await positions('99'), single)
+  await next.click()
+  assert.deepEqual(await positions('100'), single)
+  await pair.click()
+  const paired = await positions('100–101')
+  await previous.click()
+  assert.deepEqual(await positions('98–99'), paired)
+  await page.locator('.file-scroll').evaluate((el) => { el.scrollTop = 0 })
+  await entry(page, '009.png').click()
+  assert.deepEqual(await positions('8–9'), paired)
+  await next.click()
+  assert.deepEqual(await positions('10–11'), paired)
+  for (const width of [860, 450, 390, 320, 268]) {
+    const style = await page.addStyleTag({ content: '.inspector { width: ' + width + 'px }' })
+    const boxes = await positions('10–11')
+    assert(await page.locator('.preview-heading').evaluate((el) => el.scrollWidth <= el.clientWidth))
+    await previous.click()
+    assert.deepEqual(await positions('8–9'), boxes)
+    await next.click()
+    await positions('10–11')
+    if (width === 268) {
+      const more = button(tools, '更多图片工具')
+      await more.click()
+      await button(tools, '透明背景棋盘格').click()
+      assert.equal(await more.getAttribute('aria-expanded'), 'false')
+      await more.click()
+      assert.equal(await button(tools, '透明背景棋盘格').getAttribute('aria-pressed'), 'true')
+      await page.keyboard.press('Escape')
+      assert.equal(await more.getAttribute('aria-expanded'), 'false')
+    }
+    await style.evaluate((el) => el.remove())
+  }
+})
+
+test('the image toolbar shares pairs across pane, expanded and fullscreen views independently of comics', async (t) => {
+  const page = await album(t, {
+    browsing: { ahead: 0 },
+    init: () => {
+      window.viewDesktop.list = async (url) => url === window.album
+        ? [
+            { name: 'Comic', url: url + 'Comic/', directory: true },
+            ...window.photos(url),
+            { name: '02a.webm', url: url + '02a.webm', directory: false },
+            { name: '05.png', url: url + '05.png', directory: false },
+          ]
+        : window.photos(url).map((photo) => ({ ...photo, archiveMember: true }))
+    },
+  })
+  const tools = page.getByRole('toolbar', { name: '图片工具' })
+  const pair = button(tools, '双页阅读')
+  const show = (...numbers) => page.waitForFunction((pages) => {
+    const images = [...document.querySelectorAll('.image-frame:not(.holding) img')]
+    return images.length === pages.length && images.every((img, i) => img.alt === '0' + pages[i] + '.png')
+  }, numbers)
+  await entry(page, '03.png').click()
+  await show(3)
+  assert.equal(await pair.getAttribute('aria-pressed'), 'false')
+  await pair.click()
+  await show(2, 3)
+  assert.equal(await tools.locator('.steps span').textContent(), '2–3 / 5')
+  await button(tools, '上一个').click()
+  await show(1)
+  await button(tools, '下一个').click()
+  await show(2, 3)
+  await button(tools, '下一个').click()
+  await show(4, 5)
+  assert(await button(tools, '下一个').isDisabled())
+
+  // Opening the right page directly must keep that file as the target.
+  await entry(page, '03.png').dblclick()
+  await button(page, '返回列表').waitFor()
+  await show(2, 3)
+  assert.equal(await pair.getAttribute('aria-pressed'), 'true')
+  await pair.click()
+  await show(3)
+  await pair.click()
+  await show(2, 3)
+  await button(page, '预览全屏').click()
+  await show(2, 3)
+  await button(page, '退出预览全屏').click()
+  await show(2, 3)
+  await button(page, '返回列表').click()
+  await show(2, 3)
+  await page.locator('.entry-row.selected[data-entry-url$="/03.png"]').waitFor()
+  await entry(page, 'Comic/').dblclick()
+  await entry(page, 'Comic/03.png').click()
+  await show(3)
+  assert.equal(await pair.getAttribute('aria-pressed'), 'false')
+  await button(page, '返回上一级').click()
+  await entry(page, '03.png').click()
+  await show(2, 3)
+  assert.equal(await pair.getAttribute('aria-pressed'), 'true')
+})
+
+test('image spreads keep the selected scan, crop asymmetrical borders and use a fixed gap across zooms', async (t) => {
+  const page = await album(t, { browsing: { ahead: 0 } })
+  const scan = await page.evaluate(() => {
+    const canvas = document.createElement('canvas')
+    canvas.width = 440
+    canvas.height = 620
+    const ctx = canvas.getContext('2d')
+    ctx.fillStyle = 'white'
+    ctx.fillRect(0, 0, 440, 620)
+    ctx.fillStyle = '#184d7f'
+    ctx.fillRect(48, 75, 240, 400)
+    return canvas.toDataURL().split(',')[1]
+  })
+  await page.route('**/album/*.png*', (route) =>
+    route.fulfill({ contentType: 'image/png', body: Buffer.from(scan, 'base64') }))
+  const panel = page.getByRole('dialog', { name: '设置', exact: true })
+  const openSettings = async () => {
+    await button(page, '设置').click()
+    await openViewerSettings(page, '图片')
+  }
+  const show = (...pages) => page.waitForFunction((numbers) => {
+    const images = [...document.querySelectorAll('.image-frame:not(.holding) img')]
+    return images.length === numbers.length && images.every((img, i) => img.alt === '0' + numbers[i] + '.png')
+  }, pages)
+  const checkGap = (gap, ratio) => page.waitForFunction(([gap, ratio]) => {
+    const clips = document.querySelectorAll('.image-frame:not(.holding) .photo-crop')
+    if (clips.length !== 2) return false
+    const [a, b] = [...clips].map((el) => el.getBoundingClientRect())
+    return a.width > 0 && Math.abs(a.width / a.height - ratio) < 0.001 &&
+      Math.abs(b.left - a.right - gap) < 0.05
+  }, [gap, ratio])
+  await entry(page, '03.png').click()
+  await show(3)
+  await openSettings()
+  const gap = panel.getByLabel('图片 双页面间距')
+  const toggle = (name) => panel.getByRole('switch', { name: '图片 ' + name, exact: true })
+  assert.equal(await gap.inputValue(), '0')
+  assert.equal(await toggle('封面独立显示').getAttribute('aria-checked'), 'true')
+  assert.equal(await toggle('自动裁剪白边').getAttribute('aria-checked'), 'false')
+  await toggle('双页阅读').click()
+  await toggle('自动裁剪白边').click()
+  await button(panel, '保存设置').click()
+  await show(2, 3)
+  await checkGap(0, 0.6)
+  await button(page, '预览全屏').click()
+  await show(2, 3)
+  await checkGap(0, 0.6)
+  // Both scans are solid blue inside their borders. A gap or a blended
+  // sample from either white margin would be visible at this boundary.
+  const sharp = createRequire(new URL('../../apps/desktop/package.json', import.meta.url))('sharp')
+  const clip = await page.locator('.photo-crop').first().boundingBox()
+  const seam = await page.screenshot({ clip: {
+    x: Math.floor(clip.x + clip.width) - 3, y: Math.floor(clip.y + clip.height / 2), width: 6, height: 1,
+  } })
+  const pixels = await sharp(seam).removeAlpha().raw().toBuffer()
+  assert(pixels.every((value, i) => Math.abs(value - [24, 77, 127][i % 3]) <= 2))
+  await button(page, '上一个').click()
+  await show(1)
+  await button(page, '下一个').click()
+  await show(2, 3)
+  await button(page, '退出预览全屏').click()
+  await show(2, 3)
+  await checkGap(0, 0.6)
+
+  await openSettings()
+  await gap.fill('14')
+  await toggle('封面独立显示').click()
+  await button(panel, '保存设置').click()
+  await show(1, 2)
+  await checkGap(14, 0.6)
+  await button(page, '预览全屏').click()
+  await show(1, 2)
+  await checkGap(14, 0.6)
+  await button(page, '旋转 90°').click()
+  await checkGap(14, 1 / 0.6)
+  await button(page, '放大').click()
+  await page.waitForFunction(() => document.querySelector('.image-frame').scrollWidth > innerWidth)
+  await checkGap(14, 1 / 0.6)
+  await button(page, '双页阅读').click()
+  await show(2)
+  assert.equal(await page.locator('.photo-crop').count(), 0)
+  await button(page, '退出预览全屏').click()
+  await show(2)
+  assert.equal(await page.locator('.photo-crop').count(), 0)
+  await openSettings()
+  assert.equal(await gap.inputValue(), '14')
+  await button(panel, '恢复本页默认值').click()
+  assert.equal(await gap.inputValue(), '0')
+  assert.equal(await toggle('封面独立显示').getAttribute('aria-checked'), 'true')
+  assert.equal(await toggle('自动裁剪白边').getAttribute('aria-checked'), 'false')
+})
+
 test('fullscreen wheel and facing scans share page boundaries, zoom and filmstrip alignment', async (t) => {
   const page = await album(t, {
     browsing: { ahead: 0 },
     init: () => {
+      localStorage.setItem('view.viewer.v1.image', JSON.stringify({ cover: false }))
       window.viewDesktop.list = async (url) =>
         ['01.png', '02.png', '02a.webm', '03.png', '04.png', '05.png'].map((name) => ({
           name,
@@ -589,7 +845,7 @@ test('fullscreen wheel and facing scans share page boundaries, zoom and filmstri
   const area = page.locator('.image-frame:not(.holding)')
   await entry(page, '01.png').click()
   await show(1)
-  assert.equal(await button(page, '双页阅读').count(), 0)
+  assert.equal(await button(page, '双页阅读').getAttribute('aria-pressed'), 'false')
   await button(page, '预览全屏').click()
   await pair.waitFor()
   await page.mouse.move(600, 310)
@@ -603,7 +859,7 @@ test('fullscreen wheel and facing scans share page boundaries, zoom and filmstri
   const right = await frame(page, '02.png').boundingBox()
   assert.equal(left.height, page.viewportSize().height)
   assert.equal(left.height, right.height)
-  assert(Math.abs(right.x - left.x - left.width - 4) < 1)
+  assert(Math.abs(right.x - left.x - left.width) < 0.1)
   assert.equal(await strip.locator('[data-facing]').getAttribute('title'), '02.png')
   assert.equal(await button(strip, '跳到 02a.webm').count(), 0)
   await page.mouse.move(640, 310)
@@ -659,8 +915,11 @@ test('fullscreen wheel and facing scans share page boundaries, zoom and filmstri
   await pair.click()
   await show(4, 5)
   await button(bar, '退出预览全屏').click()
-  await show(4)
+  await show(4, 5)
   await button(page, '预览全屏').click()
+  await show(4, 5)
+  assert.equal(await pair.getAttribute('aria-pressed'), 'true')
+  await pair.click()
   assert.equal(await pair.getAttribute('aria-pressed'), 'false')
   await button(strip, '跳到 05.png').click()
   await show(5)
@@ -672,6 +931,7 @@ test('turning a spread waits for the right page and slideshow advances by two', 
   const blocked = Promise.withResolvers()
   const page = await album(t, {
     browsing: { ahead: 0, seconds: 2 },
+    init: () => localStorage.setItem('view.viewer.v1.image', JSON.stringify({ cover: false })),
     handle: async (url, range) => {
       if (url.pathname.endsWith('/04.png') && !url.search && !range) await blocked.promise
     },
@@ -707,6 +967,7 @@ test('turning a spread waits for the right page and slideshow advances by two', 
 test('a broken facing page leaves the left scan and next spread available', async (t) => {
   const page = await album(t, {
     browsing: { ahead: 0 },
+    init: () => localStorage.setItem('view.viewer.v1.image', JSON.stringify({ cover: false })),
     handle: (url) => {
       if (url.pathname.endsWith('/02.png') && !url.search) return { status: 404, body: 'broken' }
     },
@@ -724,7 +985,7 @@ test('a broken facing page leaves the left scan and next spread available', asyn
   assert.equal(await page.getByText('右页加载失败').count(), 0)
 })
 
-test('fullscreen filmstrip can scroll vertically, hide and restore across viewers', async (t) => {
+test('fullscreen filmstrip and toolbar positions persist separately for each viewer', async (t) => {
   const page = await album(t, {
     init: () => {
       window.viewDesktop.list = async (url) =>
@@ -762,20 +1023,31 @@ test('fullscreen filmstrip can scroll vertically, hide and restore across viewer
   await button(page, '退出预览全屏').click()
   await page.reload()
   await button(page, '设置').click()
-  await button(page, '媒体流与字幕').click()
+  await openViewerSettings(page, '媒体流')
   await button(page, '恢复本页默认值').click()
-  await button(page, '图片与阅读').click()
+  await openViewerSettings(page, '图片')
   assert.equal(await picker.inputValue(), 'hidden')
   await button(page, '恢复本页默认值').click()
   assert.equal(await picker.inputValue(), 'bottom')
   await picker.selectOption('right')
+  const toolbar = page.getByLabel('全屏工具栏', { exact: true })
+  await openViewerSettings(page, '视频')
+  assert.equal(await picker.inputValue(), 'bottom')
+  await toolbar.selectOption('top')
+  await openViewerSettings(page, 'PDF')
+  assert.equal(await picker.count(), 0)
+  assert.equal(await toolbar.inputValue(), 'bottom')
+  await openViewerSettings(page, '图片')
+  assert.equal(await toolbar.inputValue(), 'bottom')
+  assert.equal(await picker.inputValue(), 'right')
   await button(page, '保存设置').click()
 
   await page.locator('.location-open').click()
   await button(page, '媒体流').click()
   const feed = page.getByRole('dialog', { name: '媒体流' })
   await button(feed, '预览全屏').click()
-  assert.equal(await picker.inputValue(), 'right')
+  assert.equal(await picker.inputValue(), 'bottom')
+  assert.equal(await toolbar.inputValue(), 'bottom')
   await button(feed, '跳到 photo-04.png').click()
   await feed.locator('.feed-slide[aria-hidden=false] img[alt="photo-04.png"]').waitFor()
   await picker.selectOption('hidden')
@@ -783,6 +1055,11 @@ test('fullscreen filmstrip can scroll vertically, hide and restore across viewer
   await picker.selectOption('bottom')
   await strip.locator('[aria-current=true][title="photo-04.png"]').waitFor()
   assert.deepEqual(await strip.boundingBox(), horizontal)
+  await button(feed, '退出预览全屏').click()
+  await button(feed, '退出媒体流').click()
+  await entry(page, 'photo-01.png').click()
+  await button(page, '预览全屏').click()
+  assert.equal(await picker.inputValue(), 'right')
 })
 
 test('one fullscreen toolbar supports four edges, hiding and temporary access', async (t) => {
@@ -843,12 +1120,237 @@ test('one fullscreen toolbar supports four edges, hiding and temporary access', 
 
   await page.reload()
   await button(page, '设置').click()
-  await button(page, '图片与阅读').click()
+  await openViewerSettings(page, '图片')
   assert.equal(await toolbar.inputValue(), 'top')
   assert.equal(await filmstrip.inputValue(), 'hidden')
   await button(page, '恢复本页默认值').click()
   assert.equal(await toolbar.inputValue(), 'bottom')
   assert.equal(await filmstrip.inputValue(), 'bottom')
+})
+
+test('sound page turns require a new sound, survive fullscreen and release the microphone', async (t) => {
+  const page = await album(t, { init: mockMicrophone })
+  await entry(page, '01.png').click()
+  await frame(page, '01.png').waitFor()
+  const settings = page.getByRole('dialog', { name: '语音翻页' })
+  await button(page, '语音翻页').click()
+  const threshold = settings.getByRole('slider', { name: '触发阈值' })
+  await threshold.fill('70')
+  assert.equal(await page.evaluate(() => window.micRequests.length), 0)
+  await button(settings, '开启麦克风').click()
+  await button(settings, '开始翻页').waitFor()
+  await page.evaluate(() => window.sound(0.8))
+  await settings.locator('progress[data-reached]').waitFor()
+  assert(await frame(page, '01.png').isVisible(), 'testing the threshold should not advance')
+  await page.evaluate(() => window.sound(0))
+  await button(settings, '开始翻页').click()
+  await page.waitForTimeout(550)
+  assert(await frame(page, '01.png').isVisible())
+  await page.evaluate(() => window.sound(0.8))
+  await frame(page, '02.png').waitFor()
+  await page.waitForTimeout(1400)
+  assert(await frame(page, '02.png').isVisible(), 'a sustained sound must not repeat after cooldown')
+  await page.evaluate(() => window.sound(0))
+  await button(page, '预览全屏').click()
+  const bar = page.getByRole('toolbar', { name: '全屏操作' })
+  const mic = button(bar, '语音翻页')
+  assert.equal(await mic.getAttribute('aria-pressed'), 'true')
+  await page.waitForTimeout(550)
+  await page.evaluate(() => window.sound(0.8))
+  await frame(page, '03.png').waitFor()
+  await mic.click()
+  assert.equal(await threshold.inputValue(), '70')
+  await button(settings, '关闭麦克风').click()
+  await page.waitForFunction(() => window.track.readyState === 'ended')
+  const requests = await page.evaluate(() => window.micRequests)
+  assert.equal(requests.length, 1)
+  assert(requests[0].audio && !requests[0].video)
+})
+
+test('sound page turns show denied access and remember only the threshold', async (t) => {
+  const page = await album(t, {
+    init: () => {
+      navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('Blocked', 'NotAllowedError') }
+    },
+  })
+  await entry(page, '01.png').click()
+  const dialog = page.getByRole('dialog', { name: '语音翻页' })
+  await button(page, '语音翻页').click()
+  await dialog.getByLabel('触发阈值').fill('63')
+  await button(dialog, '开启麦克风').click()
+  await dialog.getByRole('alert').filter({ hasText: '允许麦克风访问' }).waitFor()
+  await button(dialog, '取消').click()
+  await button(page, '设置').click()
+  await openViewerSettings(page, '图片')
+  const threshold = page.getByRole('slider', { name: '图片 语音翻页触发阈值' })
+  assert.equal(await threshold.inputValue(), '63')
+  await threshold.fill('42')
+  await button(page, '保存设置').click()
+  await button(page, '语音翻页').click()
+  assert.equal(await dialog.getByLabel('触发阈值').inputValue(), '42')
+  await dialog.getByText('麦克风已关闭').waitFor()
+})
+
+test('sound page turns advance feed images and stop listening on exit', async (t) => {
+  const page = await album(t, { init: mockMicrophone })
+  await button(page, '媒体流').click()
+  const feed = page.getByRole('dialog', { name: '媒体流' })
+  await feed.getByRole('img', { name: '01.png' }).waitFor()
+  await turnBySound(page, feed)
+  await feed.getByRole('img', { name: '02.png' }).waitFor()
+  await button(feed, '退出媒体流').click()
+  await page.waitForFunction(() => window.track.readyState === 'ended')
+})
+
+test('canceling sound page turns releases a microphone stream granted after dismissal', async (t) => {
+  const page = await album(t, {
+    init: () => {
+      navigator.mediaDevices.getUserMedia = () => new Promise((resolve) => {
+        const output = new AudioContext().createMediaStreamDestination()
+        window.track = output.stream.getAudioTracks()[0]
+        window.grant = () => resolve(output.stream)
+      })
+    },
+  })
+  await entry(page, '01.png').click()
+  await frame(page, '01.png').waitFor()
+  const mic = button(page, '语音翻页')
+  await mic.click()
+  const settings = page.getByRole('dialog', { name: '语音翻页' })
+  await button(settings, '开启麦克风').click()
+  await page.waitForFunction(() => !!window.grant)
+  await page.keyboard.press('Escape')
+  await settings.waitFor({ state: 'hidden' })
+  await page.evaluate(() => window.grant())
+  await page.waitForFunction(() => window.track.readyState === 'ended')
+  assert.equal(await mic.getAttribute('aria-pressed'), 'false')
+})
+
+test('image and feed slideshows share interval choices but remember their own seconds', async (t) => {
+  const page = await album(t, {
+    init: () => {
+      // Before the feed had a separate on/off setting, a nonzero interval enabled it.
+      const prefs = JSON.parse(localStorage.getItem('view.explorer.v1'))
+      if (prefs.viewer.interval === undefined) {
+        prefs.viewer.interval = 5
+        localStorage.setItem('view.explorer.v1', JSON.stringify(prefs))
+      }
+    },
+  })
+  const image = page.getByRole('toolbar', { name: '图片工具' })
+  const fullscreen = page.getByRole('toolbar', { name: '全屏操作' })
+  const feed = page.getByRole('dialog', { name: '媒体流' })
+  const interval = (scope) => button(scope, '幻灯片间隔')
+  const slider = page.getByRole('slider', { name: '幻灯片间隔', exact: true })
+  const choices = [1, 1.5, 2, 3, 5, 10, 15, 30]
+  async function openInterval(scope, seconds) {
+    const trigger = interval(scope)
+    const play = scope.getByRole('button', { name: /^(播放|暂停)幻灯片$/ })
+    const a = await play.boundingBox()
+    const b = await trigger.boundingBox()
+    assert(a && b && Math.abs(a.y + a.height / 2 - b.y - b.height / 2) < 2)
+    assert(b.x >= a.x + a.width && b.x - a.x - a.width <= 10)
+    assert.equal(await trigger.innerText(), seconds + ' 秒')
+    await trigger.click()
+    await slider.waitFor()
+    assert.equal(await trigger.getAttribute('aria-expanded'), 'true')
+    assert.equal(await slider.getAttribute('aria-valuetext'), seconds + ' 秒')
+    assert.equal(await slider.inputValue(), String(choices.indexOf(seconds)))
+    const labels = page.getByRole('button', { name: /^\d+(?:\.\d+)? 秒$/ })
+    assert.deepEqual(await labels.evaluateAll((nodes) => nodes.map((el) => el.getAttribute('aria-label'))),
+      choices.map((s) => s + ' 秒'))
+  }
+
+  await entry(page, '01.png').click()
+  await frame(page, '01.png').waitFor()
+  await openInterval(image, 3)
+  await slider.press('ArrowRight')
+  assert.equal(await slider.getAttribute('aria-valuetext'), '5 秒')
+  await slider.press('End')
+  await slider.press('Enter')
+  await slider.waitFor({ state: 'hidden' })
+  assert(await button(image, '播放幻灯片').isVisible())
+  await button(page, '预览全屏').click()
+  await openInterval(fullscreen, 30)
+  await page.keyboard.press('Escape')
+  await slider.waitFor({ state: 'hidden' })
+  assert(await fullscreen.isVisible())
+  await button(fullscreen, '播放幻灯片').click()
+  await interval(fullscreen).click()
+  await button(page, '1.5 秒').click()
+  await frame(page, '02.png').waitFor()
+  await button(fullscreen, '暂停幻灯片').click()
+  await button(fullscreen, '退出预览全屏').click()
+  assert.equal(await interval(image).innerText(), '1.5 秒')
+
+  await button(page, '媒体流').click()
+  await button(feed, '暂停幻灯片').waitFor()
+  await openInterval(feed, 5)
+  await button(page, '15 秒').click()
+  await button(feed, '预览全屏').click()
+  await openInterval(fullscreen, 15)
+  const box = await slider.boundingBox()
+  const y = box.y + box.height / 2
+  await page.mouse.move(box.x + box.width * choices.indexOf(15) / (choices.length - 1), y)
+  await page.mouse.down()
+  await page.mouse.move(box.x + box.width - 1, y, { steps: 5 })
+  await page.mouse.up()
+  await slider.waitFor({ state: 'hidden' })
+  assert.equal(await interval(fullscreen).innerText(), '30 秒')
+  await button(fullscreen, '暂停幻灯片').click()
+  await button(fullscreen, '退出预览全屏').click()
+  assert.equal(await interval(feed).innerText(), '30 秒')
+  await button(feed, '退出媒体流').click()
+
+  await page.reload()
+  await page.locator('.location-open').click()
+  await entry(page, '01.png').click()
+  assert.equal(await interval(image).innerText(), '1.5 秒')
+  await button(page, '媒体流').click()
+  assert.equal(await interval(feed).innerText(), '30 秒')
+  assert(await button(feed, '播放幻灯片').isVisible())
+})
+
+test('the slideshow slider fits a phone and accepts a tap on the track', async (t) => {
+  const page = await album(t, { hasTouch: true })
+  await entry(page, '01.png').dblclick()
+  await frame(page, '01.png').waitFor()
+  await page.setViewportSize({ width: 268, height: 720 })
+  await button(page, '更多图片工具').tap()
+  const trigger = button(page, '幻灯片间隔')
+  await trigger.tap()
+  const panel = await page.locator('.interval-panel').boundingBox()
+  assert(panel.x >= 0 && panel.x + panel.width <= page.viewportSize().width)
+  const track = await page.getByRole('slider', { name: '幻灯片间隔' }).boundingBox()
+  await page.touchscreen.tap(track.x + track.width - 8, track.y + track.height / 2)
+  assert.equal(await trigger.innerText(), '30 秒')
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+})
+
+test('a narrow slideshow keeps its slider open across a tick and returns shortcuts after choosing', async (t) => {
+  const page = await album(t, { browsing: { seconds: 1 } })
+  await page.clock.install()
+  await page.addStyleTag({ content: '.inspector { width: 268px }' })
+  await entry(page, '01.png').click()
+  await frame(page, '01.png').waitFor()
+  const tools = page.getByRole('toolbar', { name: '图片工具' })
+  const more = button(tools, '更多图片工具')
+  await more.click()
+  await button(tools, '播放幻灯片').click()
+  await more.click()
+  const trigger = button(tools, '幻灯片间隔')
+  await trigger.click()
+  const slider = page.getByRole('slider', { name: '幻灯片间隔' })
+  await slider.waitFor()
+  await page.clock.fastForward(1100)
+  assert(await frame(page, '01.png').isVisible())
+  assert(await slider.isVisible())
+  await button(page, '1.5 秒').click()
+  await slider.waitFor({ state: 'hidden' })
+  assert.equal(await trigger.getAttribute('aria-expanded'), 'false')
+  await page.keyboard.press('s')
+  await button(tools, '播放幻灯片').waitFor()
+  assert.equal(await trigger.innerText(), '1.5 秒')
 })
 
 test('fullscreen slideshow keeps both bars mounted and never wakes idle controls', async (t) => {
@@ -1474,8 +1976,8 @@ test('full-window settings preserve the masonry scroll position and zoomed photo
   const before = await state()
   assert(before.top > 0)
   await button(page, '设置').click()
-  await button(page, '图片与阅读').click()
-  await page.getByLabel('幻灯片间隔').selectOption('10')
+  await openViewerSettings(page, '图片')
+  await page.getByRole('dialog', { name: '设置' }).getByLabel('幻灯片间隔').selectOption('10')
   await button(page, '保存设置').click()
   await page.getByRole('dialog', { name: '设置' }).waitFor({ state: 'hidden' })
   assert.deepEqual(await state(), before)

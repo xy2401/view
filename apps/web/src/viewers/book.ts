@@ -38,8 +38,28 @@ export type Chapter = {
   title: string
   fixed: boolean
   partner?: number
+  partnerWithCover?: number
   landscape?: boolean
 }
+
+type Placement = 'single' | 'first' | 'last' | 'auto'
+
+// Resolve the two cover choices once in spine order, including forced pages
+// and breaks in mixed-layout books. Explicit sides take priority over a cover.
+function pairChapters(chapters: Chapter[], sides: Placement[]) {
+  const cover = chapters.length > 2 && sides[0] === 'auto' && sides[1] !== 'last'
+  for (const key of ['partner', 'partnerWithCover'] as const) {
+    const start = cover && key === 'partnerWithCover' ? 1 : 0
+    for (let i = start; i + 1 < chapters.length; i++) {
+      if (sides[i] === 'single' || sides[i] === 'last' ||
+          sides[i + 1] === 'single' || sides[i + 1] === 'first') continue
+      chapters[i][key] = i + 1
+      chapters[i + 1][key] = i
+      i++
+    }
+  }
+}
+
 export type ChapterContent = {
   content: HTMLElement
   release: () => void
@@ -130,7 +150,7 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
     const spread = meta('rendition:spread')
     const rtl = children(opf, 'spine')[0]?.getAttribute('page-progression-direction') === 'rtl'
     const chapters: Chapter[] = []
-    let pending: Chapter | undefined
+    const sides: Placement[] = []
     for (const ref of children(opf, 'itemref')) {
       const target = names.get(ref.getAttribute('idref') || '')
       if (!target) continue
@@ -144,17 +164,14 @@ export async function openBook(entry: Entry, file: File, signal: AbortSignal): P
         fixed: page,
         landscape: pairing === 'landscape',
       }
-      // Decide pairs once, independent of window width and the current page.
       const side = props.find((p) => p.includes('page-spread-'))?.split('-').at(-1)
-      if (!page || pairing === 'none' || side === 'center') pending = undefined
-      else if (pending && side !== (rtl ? 'right' : 'left')) {
-        pending.partner = chapters.length
-        item.partner = chapters.length - 1
-        pending = undefined
-      } else pending = side === (rtl ? 'left' : 'right') ? undefined : item
+      if (!page || pairing === 'none' || side === 'center') sides.push('single')
+      else if (side === 'left' || side === 'right') sides.push(side === (rtl ? 'right' : 'left') ? 'first' : 'last')
+      else sides.push('auto')
       chapters.push(item)
     }
     if (!chapters.length) throw new Error('这本电子书没有可阅读的章节。')
+    pairChapters(chapters, sides)
     const tags = new Set(
       'p div article section blockquote h1 h2 h3 h4 h5 h6 span b em i u strong small sub sup ul ol li figure figcaption table tr th td tbody thead ruby rt br pre code hr aside'.split(
         ' ',

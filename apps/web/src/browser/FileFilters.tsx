@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, FolderTree, Search, Square, X } from 'lucide-react'
+import { AppSelect } from '../AppSelect'
 import { listEntries, type Entry, type Place } from '../sources'
 import {
   compareEntries,
@@ -181,7 +182,7 @@ export function FileFilters({
             <FolderTree />
           </button>
         </div>
-        <select
+        <AppSelect
           aria-label="筛选文件类型"
           title={types[query.kind]}
           value={query.kind}
@@ -192,9 +193,9 @@ export function FileFilters({
               {name}
             </option>
           ))}
-        </select>
+        </AppSelect>
         <div className="file-sort">
-          <select
+          <AppSelect
             aria-label="排序依据"
             title={fields[query.sort]}
             value={query.sort}
@@ -205,7 +206,7 @@ export function FileFilters({
                 {name}
               </option>
             ))}
-          </select>
+          </AppSelect>
           <button
             aria-label={query.descending ? '切换为升序' : '切换为降序'}
             title={query.descending ? '当前降序' : '当前升序'}

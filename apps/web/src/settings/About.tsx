@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { AppSelect } from '../AppSelect'
 import { ChevronRight, ExternalLink, Search } from 'lucide-react'
 import type catalog from 'virtual:view-licenses'
 import type { Library, LicenseInfo } from 'virtual:view-licenses'
@@ -132,10 +133,10 @@ export function About({ desktop, hosted, icon }: { desktop: DesktopState | null;
             onChange={(event) => setSearch(event.target.value)}
           />
         </label>
-        <select aria-label="组件类别" value={kind} onChange={(event) => setKind(event.target.value)}>
+        <AppSelect aria-label="组件类别" value={kind} onChange={(event) => setKind(event.target.value)}>
           <option value="">全部类别</option>
           {Object.entries(kinds).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
-        </select>
+        </AppSelect>
       </div>
       {components.length ? (
         <div className="pref-group">

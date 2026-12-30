@@ -3,6 +3,7 @@ import type { ViewerProps } from './registry'
 import { dimensions } from '../sources/fileDetails'
 import { PreviewError } from './PreviewError'
 import { PreviewTools } from './PreviewTools'
+import { useViewerSetting } from './useViewerSetting'
 
 export default function PsdView({ file, onDetails, toolbarHost }: ViewerProps) {
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -13,7 +14,7 @@ export default function PsdView({ file, onDetails, toolbarHost }: ViewerProps) {
     layers: string[]
   }>()
   const [error, setError] = useState('')
-  const [original, setOriginal] = useState(false)
+  const [original, setOriginal] = useViewerSetting('psd', 'original', (v) => v === true)
   useEffect(() => {
     const w = new Worker(new URL('./psd.worker.ts', import.meta.url), { type: 'module' })
     let closed = false

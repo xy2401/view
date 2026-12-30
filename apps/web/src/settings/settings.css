@@ -41,6 +41,8 @@ dialog.settings-page {
 }
 .settings-rail .reset-all { flex: none; font-size: 13px; margin-top: 8px; }
 .settings-jump { display: none; }
+.settings-jump optgroup { font-size: 12px; font-weight: 600; color: var(--muted); }
+.settings-jump option { font-weight: 400; color: var(--ink); }
 .settings-main {
   --content-width: 1040px; --inset-x: clamp(24px, 3.4vw, 64px);
   padding-top: env(safe-area-inset-top);
@@ -90,6 +92,39 @@ dialog.settings-page {
 .cover-rules input { flex: 1 1 240px; }
 .cover-rules .text-btn { font-size: 12px; }
 .pref-note { margin: 8px 2px 0; }
+.viewer-count {
+  margin-left: auto; padding: 1px 7px; background: var(--inset); color: var(--muted);
+  font-size: 12px; border-radius: 10px; font-variant-numeric: tabular-nums;
+}
+[aria-current=page] .viewer-count { background: var(--surface); color: inherit; }
+.viewer-overview { container: viewer-list / inline-size; }
+.viewer-list {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+}
+.viewer-list button {
+  gap: 12px; padding: 12px 14px; min-height: 68px;
+  border: 1px solid var(--line); border-radius: 8px;
+}
+.viewer-list button:hover { background: var(--panel); border-color: var(--blue); }
+.viewer-list button > svg:first-child {
+  flex: none; width: 34px; height: 34px; padding: 7px; color: var(--blue);
+  border-radius: 8px; background: var(--selected);
+}
+.viewer-list button > svg:last-child { color: var(--muted); width: 15px; height: 15px; }
+.viewer-list button > span { display: grid; min-width: 0; flex: 1; gap: 2px; }
+.viewer-list strong { font-weight: 550; }
+.viewer-list .viewer-custom { flex: none; color: var(--blue); }
+.viewer-breadcrumb, .viewer-description { display: flex; min-width: 0; align-items: center; gap: 8px; }
+.viewer-description {
+  margin-bottom: 20px; font-size: 13px; color: var(--muted);
+}
+.viewer-description svg { flex: none; width: 18px; height: 18px; color: var(--blue); }
+.viewer-description small { margin-left: auto; white-space: nowrap; }
+.settings-content .viewer-link { font-weight: 400; font-size: 12px; margin-left: 8px; padding: 1px 4px; }
+@container viewer-list (max-width: 625px) {
+  .viewer-list { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .viewer-list button { gap: 9px; padding: 9px 10px; min-height: 58px; }
+}
 .app-directory { display: grid; gap: 12px; margin-top: 12px; }
 .app-directory-path, .app-directory-actions { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .app-directory-path { background: var(--panel); padding: 8px 12px; border-radius: 6px; }
@@ -185,7 +220,10 @@ dialog.settings-page {
   .settings-rail .reset-all { margin: 0; padding: 8px; }
   .settings-main { --inset-x: 14px; padding-top: 0; }
   .settings-section-title { min-height: 60px; }
-  .settings-jump { display: block; font-size: 15px; font-weight: 600; width: auto; max-width: 57%; padding: 6px 2px; border: 0; }
+  .settings-jump { display: flex; font-size: 15px; font-weight: 600; width: auto; max-width: 57%; padding: 6px 2px; border: 0; }
+  .settings-section-title .viewer-breadcrumb h2 { display: block; font-size: 16px; overflow-wrap: anywhere; }
+  .viewer-breadcrumb { gap: 2px; }
+  .viewer-breadcrumb .icon-btn { padding-inline: 4px; }
   .settings-section-title .text-btn { font-size: 12px; padding-inline: 4px; }
   .settings-content section + section { margin-top: 18px; }
   .settings-footer .settings-width { gap: 6px; }

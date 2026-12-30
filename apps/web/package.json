@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types --test src/sources/*.test.mjs"
+    "test": "node --experimental-strip-types --test src/sources/*.test.mjs src/viewers/*.test.mjs"
   },
   "dependencies": {
     "7z-wasm": "1.2.0",

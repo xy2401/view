@@ -5,11 +5,14 @@ import type { DetailFields } from '../sources/fileDetails'
 import type { ViewerProps } from './registry'
 import { PreviewError } from './PreviewError'
 import { PreviewTools } from './PreviewTools'
+import { useViewerSetting } from './useViewerSetting'
 
 export default function OfficeView({ file, format, onDetails, onPackageInfo, toolbarHost }: ViewerProps) {
   const frame = useRef<HTMLIFrameElement>(null)
   const sent = useRef(false)
-  const [zoom, setZoom] = useState<number | null>(null)
+  const [zoom, setZoom] = useViewerSetting('office', 'zoom', (z) =>
+    typeof z === 'number' && z >= 0.2 && z <= 3 ? z : null,
+  )
   const [width, setWidth] = useState(0)
   const [src, setSrc] = useState('')
   const [error, setError] = useState('')
@@ -81,7 +84,7 @@ export default function OfficeView({ file, format, onDetails, onPackageInfo, too
         <button aria-label="缩小文档" onClick={() => setZoom(Math.max(0.2, scale - 0.1))}>
           <Minus />
         </button>
-        <span>{Math.round(scale * 100)}%</span>
+        <span className="count-percent">{Math.round(scale * 100)}%</span>
         <button aria-label="放大文档" onClick={() => setZoom(Math.min(3, scale + 0.1))}>
           <Plus />
         </button>

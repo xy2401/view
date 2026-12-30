@@ -1,5 +1,4 @@
 import {
-  Fragment,
   lazy,
   Suspense,
   useCallback,
@@ -12,7 +11,6 @@ import {
 } from 'react'
 import {
   Binary,
-  BookOpen,
   ChevronLeft,
   ChevronRight,
   CornerUpLeft,
@@ -52,13 +50,17 @@ import {
 } from './ImagePreview'
 import { cachedPhoto, focusPhoto, photoKey, prefetchPhotos, rememberPhotoPrefix } from './photoCache'
 import { commandNames, type Command } from '../settings/browsing'
+import { SlideshowControls, startSlideshow } from './SlideshowControls'
+import { SoundTurnSuspended, useSoundTurn } from './useSoundTurn'
 import { FullscreenButton, FullscreenControls, useFullscreen } from './FullscreenButton'
-import { PlaybackMode, nextIndex } from './PlaybackMode'
-import { playbackSettings } from './playback'
+import { PlaybackMode, nextIndex, usePlaybackMode } from './PlaybackMode'
+import { SpreadButton, usePhotoSpread } from './usePhotoSpread'
+import { photoPages } from './readingLayout'
+import { PageCount } from './PageCount'
 import { MediaPlayer } from './MediaPlayer'
 import { mediaStep, useMediaWheel } from './mediaNavigation'
 import { progressId, readProgress, saveProgress } from './progress'
-import type { ChangeBar, OpenMode, ViewerPreferences } from '../settings/preferences'
+import { setBar, setOpenMode, type ChangeBar, type OpenMode, type ViewerPreferences } from '../settings/preferences'
 
 const Code = lazy(() => import('./Code'))
 const Pdf = lazy(() => import('./Pdf'))
@@ -212,8 +214,7 @@ interface Props {
   archiveSource?: ArchiveSource
   observed: ObservedKinds
   preferences: ViewerPreferences
-  onBarChange: ChangeBar
-  onCheckerboard: (value: boolean) => void
+  onPreferences: (change: Partial<ViewerPreferences>) => void
   entry: Entry
   entries: Entry[]
   directoryEntries: Entry[]
@@ -234,7 +235,7 @@ interface FileState {
   registered?: Format
   mediaCrossOrigin?: 'anonymous'
   transportStream?: boolean
-  override?: OpenMode | 'package'
+  override?: 'preview'
   playback?: PlaybackInfo
   audio?: Omit<AudioInfo, 'image'>
   fields?: DetailFields
@@ -289,7 +290,7 @@ export function Preview(props: Props) {
   const root = photoKey(props.entry)
   if (inside && inside.root !== root) setInside(undefined)
   const {
-    remote, preferences, onBarChange, onCheckerboard, suspended, onClose, expanded, onExpand, observed,
+    remote, preferences, onPreferences, suspended, onClose, expanded, onExpand, observed,
   } = props
   const entry = inside?.current ?? props.entry
   const archiveSource = inside?.current ? undefined : props.archiveSource
@@ -332,8 +333,7 @@ export function Preview(props: Props) {
     autoplay.current = null
   }, [entry.url])
   const previous = useRef<PhotoFrame | null>(null)
-  // null = single page. A scan set may or may not start with a standalone cover.
-  const [cover, setCover] = useState<boolean | null>(null)
+  const { spread, gap, crop, cover, change: changeSpread } = usePhotoSpread(entry.archiveMember ? 'archive' : 'image')
   const [playing, setPlaying] = useState(false)
   const direction = useRef(1)
   useLayoutEffect(() => () => focusPhoto(), [])
@@ -351,7 +351,7 @@ export function Preview(props: Props) {
       direction.current = Math.sign(position - lastIndex.current)
     lastIndex.current = position
   }, [position])
-  const [playMode, setPlayMode] = useState(playbackSettings.previewMode)
+  const [playMode, setPlayMode] = usePlaybackMode(kind === 'audio' ? 'audio' : 'video')
   const [imageTools, setImageTools] = useState<ImageToolState>({ percent: 100, mode: 'fit' })
   const [playbackSlot, setPlaybackSlot] = useState<HTMLDivElement | null>(null)
   const [toolbarHost, setToolbarHost] = useState<HTMLDivElement | null>(null)
@@ -362,8 +362,7 @@ export function Preview(props: Props) {
   useLayoutEffect(() => {
     // The header that held focus is hidden on entering fullscreen.
     if (fullscreen) frame.current?.focus({ preventScroll: true })
-    else if (!entry.archiveMember) setCover(null)
-  }, [fullscreen, entry.archiveMember])
+  }, [fullscreen])
   useLayoutEffect(() => {
     // Keep focus on the current control when an automatic advance replaces the picture.
     if (stepping.current) {
@@ -450,23 +449,21 @@ export function Preview(props: Props) {
   const extraPhoto = position < 0 && navigationKind === 'image' ? entry.url : null
   const pictures = useMemo(
     () =>
-      (fullscreen || entry.archiveMember) && navigationKind === 'image'
+      navigationKind === 'image'
         ? candidates.filter(
             (e) => e.url === extraPhoto || (observed.get(e) ?? mediaKind(e)) === 'image',
           )
         : [],
-    [fullscreen, entry.archiveMember, navigationKind, candidates, observed, extraPhoto],
+    [navigationKind, candidates, observed, extraPhoto],
   )
-  const dual = cover !== null && pictures.length > 1
+  const dual = spread && pictures.length > 1
   let siblings = dual ? pictures : candidates
   let index = siblings === neighbors ? position : siblings.findIndex((e) => e.url === entry.url)
   if (index < 0) {
     index = siblings.length
     siblings = [...siblings, entry]
   }
-  const companion = dual && !(cover && index === 0) ? siblings[index + 1] : undefined
-  const before = dual && index > 0 ? Math.max(index - 2, 0) : index - 1
-  const after = index + (companion ? 2 : 1)
+  const { first, last, before, after, companion, companionFirst } = photoPages(siblings, index, dual, cover)
   useLayoutEffect(() => {
     focusPhoto(entry, companion)
   }, [entry, companion])
@@ -485,35 +482,35 @@ export function Preview(props: Props) {
     choose(delta < 0 ? before : after)
   }
   function pickPage(n: number) {
-    // A filmstrip pick starts a new pair, so a stray cover can be realigned.
-    setCover(n % 2 === 1)
+    // Picking an interior page in the filmstrip explicitly aligns it on the left.
+    if (n > 0 && n < siblings.length - 1) changeSpread({ cover: n % 2 === 1 })
     choose(n)
   }
   function toggleSpread() {
     commands.current?.('fit')
-    if (dual) {
-      setCover(null)
-      return
-    }
-    const current = pictures.findIndex((e) => e.url === entry.url)
-    // Opening the book at the very end should still show two pages.
-    const start = Math.min(current, pictures.length - 2)
-    setCover(start % 2 === 1)
-    if (current !== start) choose(siblings.indexOf(pictures[start]))
+    changeSpread({ spread: !dual })
   }
 
   const format = kind === 'other' ? registered : undefined
   const zip = packageInfo && 'zip' in packageInfo ? packageInfo.zip : undefined
-  const activeZip = override === 'package' ? zip : undefined
+  const isMarkdown = /\.(md|markdown)$/i.test(entry.name)
+  const type = format === 'word' || format === 'slides' ? 'office'
+    : format === 'comic' ? 'archive'
+    : format ?? (kind === 'text' && isMarkdown ? 'markdown' : kind)
+  const switchable = type !== 'psd' && type !== null && type !== 'image' && type !== 'video'
+  const preferred = switchable && !entry.bookRoot ? preferences.openAs[type] : undefined
+  // Only ZIP-based documents can open the package browser. Keep the preference
+  // when a workbook is binary or when the EPUB is already an unpacked folder.
+  const mode = override ?? (preferred === 'package' && !zip ? 'preview' : preferred) ?? 'preview'
+  const activeZip = mode === 'package' ? zip : undefined
   const typeLabel = activeZip ? 'ZIP' : format ? formats[format].label : kind ? labels[kind] : '文件'
   const sizeLabel = entry.size !== undefined ? readableSize(entry.size) : ''
   const summary = [typeLabel, sizeLabel, metadata].filter(Boolean).join(' · ')
-  const isMarkdown = /\.(md|markdown)$/i.test(entry.name)
-  const type = kind === 'text' && isMarkdown ? 'markdown' : kind
-  const switchable = format !== 'psd' && type !== null && type !== 'image' && type !== 'video'
-  const mode = switchable
-    ? (override ?? (format ? 'preview' : preferences.openAs[type]) ?? 'preview')
-    : 'preview'
+  const barViewer = navigationKind === 'video' ? 'video' : navigationKind === 'pdf' ? 'pdf' : 'image'
+  const bars = preferences.bars[barViewer]
+  const onBarChange: ChangeBar = (bar, position) =>
+    onPreferences({ bars: setBar(preferences.bars, barViewer, bar, position) })
+  const onCheckerboard = (checkerboard: boolean) => onPreferences({ checkerboard })
   const failed = () => update({ error: '当前设备无法预览此文件。' })
   const expandTitle = expanded ? '返回列表' : '放大预览'
   // The album layout keeps its own lyrics and playback controls in fullscreen.
@@ -537,35 +534,35 @@ export function Preview(props: Props) {
     return () => controller.abort()
   }, [showInfo, kind, file.extra, file.prefix, file.transportStream, entry, update])
   const showPlayback = mode === 'preview' && (kind === 'video' || kind === 'audio')
+  function mediaPreferences(kind: 'video' | 'audio', playNow = false) {
+    return {
+      autoplay: playNow || (kind === 'video' ? preferences.autoplayVideo : preferences.autoplayAudio),
+      seek: kind === 'video' ? preferences.seek : preferences.audioSeek,
+      suspended,
+    }
+  }
   const showMarkdownSwitch = type === 'markdown' && mode !== 'hex'
   const canStep = siblings.length > 1
   const showImageToolbar = photoMode && !fullscreen
   const headerSteps = !showImageToolbar && !showPlayback
   const spreadButton = photoMode && pictures.length > 1 && (
-    <button
-      className="icon-btn"
-      aria-label="双页阅读"
-      aria-pressed={dual}
-      title={dual ? '切换为单页阅读' : '双页阅读'}
-      onClick={toggleSpread}
-    >
-      <BookOpen />
-    </button>
+    <SpreadButton active={dual} onClick={toggleSpread} />
   )
-  const pageNumber = companion ? (index + 1) + '–' + (index + 2) : String(index + 1)
+  const pageNumber = companion ? first + '–' + last : String(first)
   const positionLabel = (headerSteps ? '文件 ' : '') + pageNumber + ' / ' + siblings.length
   const steps = canStep && !immersive && (
     <div className="steps" title={headerSteps ? positionLabel : undefined}>
       {spreadButton}
       <button
-        disabled={index <= 0}
+        disabled={before < 0}
         className="icon-btn"
         aria-label="上一个"
         onClick={() => turn(-1)}
       >
         <ChevronLeft />
       </button>
-      <span title={positionLabel}>{positionLabel}</span>
+      <PageCount title={positionLabel} prefix={headerSteps ? '文件 ' : undefined}
+        first={first} last={last} total={siblings.length} reserveRange={dual} />
       <button
         disabled={after >= siblings.length}
         className="icon-btn"
@@ -576,9 +573,12 @@ export function Preview(props: Props) {
       </button>
     </div>
   )
-  function inspectAs(next: OpenMode | 'package') {
+  function inspectAs(next: OpenMode) {
     setDetails(false)
-    update({ override: next, packageInfo: next === 'hex' || next === 'source' ? undefined : packageInfo })
+    if (switchable && !entry.bookRoot) {
+      onPreferences({ openAs: setOpenMode(preferences.openAs, type, next) })
+    }
+    update({ override: undefined, packageInfo: next === 'hex' || next === 'source' ? undefined : packageInfo })
     frame.current?.focus({ preventScroll: true })
   }
   const audioFormat = audio?.container === 'MPEG' && /Layer 3$/i.test(audio.codec ?? '')
@@ -620,13 +620,30 @@ export function Preview(props: Props) {
   )
   // A decoder may fail inside the viewer even when the extension and signature agree.
   const recoveryActions = showInfo && needsCheck ? null : checks
-  const togglePlay = () => setPlaying(!playing)
+  const sound = useSoundTurn(entry.archiveMember ? 'archive' : 'image',
+    photoMode && pictures.length > 1 && !suspended, () => {
+      if (!displayed) return
+      if (dual) turn(1)
+      else {
+        const current = pictures.findIndex((item) => item.url === entry.url)
+        if (current >= 0 && pictures[current + 1]) selectNext(pictures[current + 1])
+      }
+    }, () => setPlaying(false))
+  function togglePlay() {
+    if (!playing) sound.stop()
+    setPlaying(!playing)
+  }
   const toolProps = {
     commands,
     checked: preferences.checkerboard,
     onCheckerboard,
-    playing,
-    togglePlay,
+    slideshow: (
+      <>
+        <SlideshowControls playing={playing} toggle={togglePlay} seconds={browsing.seconds}
+          change={(seconds) => onPreferences({ browsing: { ...browsing, seconds } })} />
+        {sound.button}
+      </>
+    ),
     coverAction,
   }
   const jump = useEffectEvent(turn)
@@ -694,17 +711,17 @@ export function Preview(props: Props) {
     const targets: Entry[] = []
     for (let distance = 1; distance <= browsing.ahead; distance++) {
       for (const sign of [direction.current, -direction.current]) {
-        const other = siblings[sign === 1 ? after + distance - 1 : index - distance]
+        const other = siblings[sign === 1 ? after + distance - 1 : first - 1 - distance]
         if (other && (observed.get(other) ?? mediaKind(other)) === 'image') targets.push(other)
       }
     }
     return prefetchPhotos(targets)
-  }, [displayed, suspended, browsing, remote, photoMode, playing, neighbors, index, after, dual])
+  }, [displayed, suspended, browsing, remote, photoMode, playing, neighbors, first, after, dual])
   const advance = useEffectEvent(() => {
     if (document.hidden || document.querySelector('dialog[open]')) return
     if (dual) {
       const target = after < siblings.length ? after : 0
-      if (target === index) setPlaying(false)
+      if (target === first - 1) setPlaying(false)
       else choose(target)
       return
     }
@@ -720,8 +737,7 @@ export function Preview(props: Props) {
   })
   useEffect(() => {
     if (!displayed || !playing || !photoMode || suspended) return
-    const timer = setInterval(advance, browsing.seconds * 1000)
-    return () => clearInterval(timer)
+    return startSlideshow(browsing.seconds, advance)
   }, [displayed, playing, photoMode, suspended, browsing.seconds, key, dual])
   return (
     <div
@@ -746,7 +762,7 @@ export function Preview(props: Props) {
         turn(step)
       }}
     >
-      <Fragment key={key}>
+      <SoundTurnSuspended key={key} value={suspended}>
         <header className="pane-heading preview-heading">
           {inside?.current ? (
             <button
@@ -769,7 +785,7 @@ export function Preview(props: Props) {
           {showMarkdownSwitch ? (
             <button
               className="text-btn preview-mode"
-              onClick={() => update({ override: mode === 'preview' ? 'source' : 'preview' })}
+              onClick={() => inspectAs(mode === 'preview' ? 'source' : 'preview')}
             >
               {mode === 'preview' ? '源码' : '预览'}
             </button>
@@ -872,6 +888,8 @@ export function Preview(props: Props) {
                 entry={entry}
                 toolbarHost={toolbarHost}
                 format={format}
+                imagePreferences={{ checked: preferences.checkerboard, onCheckerboard }}
+                mediaPreferences={mediaPreferences}
                 archiveSource={archiveSource}
                 documentMembers={activeZip?.members}
                 resumeArchive={inside?.location}
@@ -890,6 +908,7 @@ export function Preview(props: Props) {
                 onToolsChange={setImageTools}
                 entry={entry}
                 companion={companion}
+                spread={dual ? { gap, crop, companionFirst } : undefined}
                 previous={previous.current}
                 ready={(photo, size) => {
                   previous.current = photo
@@ -906,13 +925,9 @@ export function Preview(props: Props) {
               <MediaPlayer
                 transportStream={file.transportStream}
                 controlsHost={playbackSlot}
-                autoplay={
-                  playOnLoad ||
-                  (kind === 'video' ? preferences.autoplayVideo : preferences.autoplayAudio)
-                }
+                {...mediaPreferences(kind, playOnLoad)}
                 onMetadata={(playback) => update({ playback })}
                 onAudioInfo={onAudioInfo}
-                seek={preferences.seek}
                 onEnded={(element) => {
                   const playlist = siblings.filter(
                     (item) =>
@@ -930,12 +945,11 @@ export function Preview(props: Props) {
                 engineHost={engineSlot}
                 videoOrder={preferences.videoOrder}
                 audioEngine={preferences.audioEngine}
-                autoSubtitles={preferences.subtitles}
+                autoSubtitles={kind === 'audio' ? preferences.lyrics : preferences.subtitles}
                 entry={entry}
                 siblings={directoryEntries}
                 kind={kind}
                 crossOrigin={mediaCrossOrigin}
-                suspended={suspended}
               />
             ) : kind === 'pdf' ? (
               <Suspense fallback={<p role="status">正在读取 PDF…</p>}>
@@ -943,7 +957,7 @@ export function Preview(props: Props) {
                   url={entry.url}
                   onDetails={onDetails}
                   progressKey={progressId(entry, 'pdf')}
-                  fullscreen={pdfFullscreen ? { preferences, onBarChange } : undefined}
+                  fullscreen={pdfFullscreen ? { preferences: bars, onBarChange } : undefined}
                 />
               </Suspense>
             ) : kind === 'text' ? (
@@ -957,15 +971,16 @@ export function Preview(props: Props) {
             )}
           </div>
         </RecoveryActions>
-      </Fragment>
+      </SoundTurnSuspended>
+      {sound.dialog}
       {immersive && visual && (
         <FullscreenControls
           scope="preview"
-          preferences={preferences}
+          preferences={bars}
           onBarChange={onBarChange}
           navigation={{
             entries: siblings,
-            index,
+            index: first - 1,
             choose,
             spread: dual ? { before, after, pick: pickPage } : undefined,
           }}

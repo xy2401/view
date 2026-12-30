@@ -58,6 +58,7 @@ try {
     electronVersion,
     appBundleId: 'io.github.xy2401.view',
     extendInfo: {
+      NSMicrophoneUsageDescription: '开启声音翻页后，View 在本机检测声音大小，达到设定音量时自动翻页。',
       CFBundleDocumentTypes: [
         {
           CFBundleTypeName: 'View documents and media',

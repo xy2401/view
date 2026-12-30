@@ -98,7 +98,7 @@ export function Recent({
       <div className="history-tools">
         <span>
           {confirming
-            ? '清除本机浏览历史、目录位置和阅读进度？'
+              ? '清除本机浏览历史、目录位置、阅读和播放进度？查看器设置会保留。'
             : '最近打开的文件和目录 · 仅保存在本机'}
         </span>
         {confirming && (

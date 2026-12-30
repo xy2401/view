@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { AppSelect } from '../AppSelect'
 import { CircleAlert, Download, FolderOpen, RefreshCw, ShieldCheck } from 'lucide-react'
 import { readableSize } from '../browser/Files'
 import type { DiagnosticBridge, DiagnosticSnapshot } from '../sources/types'
@@ -105,11 +106,11 @@ export function Diagnostics({ api }: { api: DiagnosticBridge }) {
           ) : <p className="diag-empty">尚未发现崩溃转储。</p>}
           <div className="diag-heading">
             <h3>运行日志 <span>· 更新于 {stamps.format(new Date(data.at))}</span></h3>
-            <select aria-label="筛选日志" value={filter} onChange={(e) => setFilter(e.target.value)}>
+            <AppSelect aria-label="筛选日志" value={filter} onChange={(e) => setFilter(e.target.value)}>
               <option value="all">全部事件</option>
               <option value="current">本次运行</option>
               <option value="errors">仅异常</option>
-            </select>
+            </AppSelect>
           </div>
           {entries?.length ? (
             <div className="diag-list" aria-label="最近的运行日志" role="list">

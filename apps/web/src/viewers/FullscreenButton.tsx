@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { ChevronLeft, ChevronRight, Fullscreen, Maximize, Minimize, Shrink } from 'lucide-react'
 import { BarPositionSelect } from '../settings/BarPositionSelect'
-import type { ChangeBar, FullscreenBar, ViewerPreferences } from '../settings/preferences'
+import type { BarPositions, ChangeBar, FullscreenBar } from '../settings/preferences'
 import type { Entry } from '../sources'
 import { Filmstrip } from './Filmstrip'
 
@@ -102,7 +102,7 @@ export function FullscreenControls({
   children,
 }: {
   scope: 'preview' | 'feed'
-  preferences: Pick<ViewerPreferences, FullscreenBar>
+  preferences: BarPositions
   onBarChange: ChangeBar
   navigation?: {
     entries: Entry[]
@@ -132,6 +132,7 @@ export function FullscreenControls({
       delete surface.dataset.idle
       clearTimeout(timer)
       timer = window.setTimeout(() => {
+        if (node.querySelector('option:focus, .interval-panel')) return reveal()
         surface.dataset.idle = ''
         if (!node.querySelector(':focus-visible')) setPeek(false)
       }, 2200)

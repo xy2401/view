@@ -1,12 +1,15 @@
 import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type RefObject } from 'react'
-import { Grid2X2, Maximize, Pause, Play, RotateCw, ZoomIn, ZoomOut } from 'lucide-react'
+import { Ellipsis, Grid2X2, Maximize, RotateCw, ZoomIn, ZoomOut } from 'lucide-react'
 
 import type { Entry } from '../sources'
 import { cachedPhoto, photoKey, requestPhoto, type Photo } from './photoCache'
 import type { Command } from '../settings/browsing'
+import { useViewerSetting } from './useViewerSetting'
+import { imageBounds, placeImage } from './imageCrop'
+import { fullPage, type Bounds } from './contentBounds'
 
 export type PhotoFrame = {
-  nodes: HTMLImageElement[]
+  nodes: HTMLElement[]
   display?: {
     width: number
     height: number
@@ -55,6 +58,12 @@ export function PhotoPlaceholder({
 
 export type ImageCommand = Command | 'zoomIn' | 'zoomOut'
 type Zoom = 'auto' | 'fit' | number
+
+function readZoom(value: unknown, fallback: Zoom): Zoom {
+  if (value === 'fit' || (typeof value === 'number' && value > 0 && value <= 8)) return value
+  return fallback
+}
+
 export type ImageToolState = {
   percent: number
   mode: 'fit' | 'actual' | 'custom'
@@ -66,8 +75,7 @@ interface ImageToolProps {
   state: ImageToolState
   coverAction: React.ReactNode
   commands: RefObject<((cmd: ImageCommand) => void) | null>
-  playing: boolean
-  togglePlay?: () => void
+  slideshow?: React.ReactNode
   checked: boolean
   onCheckerboard: (value: boolean) => void
 }
@@ -82,13 +90,45 @@ export function ImageToolbar({ children, ...tools }: ImageToolProps & { children
   )
 }
 
+// Keep the zoom and page controls on one line in a narrow split pane.
+// At normal widths the same actions remain directly on the toolbar.
+function ImageActions({ children }: { children: React.ReactNode }) {
+  const [open, setOpen] = useState(false)
+  const toggle = useRef<HTMLButtonElement>(null)
+  function close() {
+    if (!open) return
+    setOpen(false)
+    toggle.current?.focus({ preventScroll: true })
+  }
+  return (
+    <div className="image-actions"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+      }}
+      onKeyDown={(event) => {
+        if (open && event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          close()
+        }
+      }}>
+      <button ref={toggle} className="icon-btn image-more" aria-label="更多图片工具" title="更多图片工具"
+        aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Ellipsis />
+      </button>
+      <div className="image-actions-list" onClick={(event) => {
+        if (!(event.target as Element).closest('.slideshow-interval')) close()
+      }}>{children}</div>
+    </div>
+  )
+}
+
 export function ImageTools({
   state,
   commands,
   checked,
   onCheckerboard,
-  playing,
-  togglePlay,
+  slideshow,
   coverAction,
 }: ImageToolProps) {
   const fitted = state.mode === 'fit'
@@ -110,7 +150,7 @@ export function ImageTools({
         aria-pressed={actual}
         onClick={() => commands.current?.(actual ? 'fit' : 'actual')}
       >
-        {state.percent}%
+        <bdi className="count-percent">{state.percent}%</bdi>
       </button>
       <button
         className="icon-btn"
@@ -120,45 +160,28 @@ export function ImageTools({
       >
         <ZoomIn />
       </button>
-      <button
-        className="icon-btn"
-        title={fitted ? '切换到原始尺寸（100%）' : '适应窗口'}
-        aria-label="适应窗口"
-        aria-pressed={fitted}
-        onClick={() => commands.current?.(fitted ? 'actual' : 'fit')}
-      >
-        <Maximize />
-      </button>
-      <button
-        className="icon-btn"
-        title="旋转 90°"
-        aria-label="旋转 90°"
-        onClick={() => commands.current?.('rotate')}
-      >
-        <RotateCw />
-      </button>
-      <button
-        className="icon-btn"
-        title="透明背景棋盘格"
-        aria-label="透明背景棋盘格"
-        aria-pressed={checked}
-        onClick={() => onCheckerboard(!checked)}
-      >
-        <Grid2X2 />
-      </button>
-      {togglePlay && (
+      <ImageActions>
         <button
           className="icon-btn"
-          aria-label={playing ? '暂停幻灯片' : '播放幻灯片'}
-          title={playing ? '暂停幻灯片' : '播放幻灯片'}
-          aria-pressed={playing}
-          onClick={togglePlay}
+          title={fitted ? '切换到原始尺寸（100%）' : '适应窗口'}
+          aria-label="适应窗口"
+          aria-pressed={fitted}
+          onClick={() => commands.current?.(fitted ? 'actual' : 'fit')}
         >
-          {playing ? <Pause /> : <Play />}
+          <Maximize />
         </button>
-      )}
+        <button className="icon-btn" title="旋转 90°" aria-label="旋转 90°"
+          onClick={() => commands.current?.('rotate')}>
+          <RotateCw />
+        </button>
+        <button className="icon-btn" title="透明背景棋盘格" aria-label="透明背景棋盘格"
+          aria-pressed={checked} onClick={() => onCheckerboard(!checked)}>
+          <Grid2X2 />
+        </button>
+        {slideshow}
+        {coverAction}
+      </ImageActions>
       {state.upgradeFailed && <span role="status">原图加载失败，保留预览</span>}
-      {coverAction}
     </>
   )
 }
@@ -215,13 +238,30 @@ function useOriginal(
   }, [state, scale, entry, crossOrigin, setState])
 }
 
-function placePhoto(photo: Photo, scale: number, rotation: number, center: number) {
-  Object.assign(photo.node.style, {
-    left: center + 'px',
-    width: photo.width * scale + 'px',
-    height: photo.height * scale + 'px',
-    transform: 'translate(-50%, -50%) rotate(' + rotation + 'deg)',
-  })
+function pageSize(photo: Photo | undefined, bounds: Bounds, rotation: number) {
+  const width = (photo?.width ?? 0) * (bounds.right - bounds.left)
+  const height = (photo?.height ?? 0) * (bounds.bottom - bounds.top)
+  return rotation % 180 ? [height, width] : [width, height]
+}
+
+function mountPhoto(photo: Photo, name: string, bounds: Bounds) {
+  const img = photo.node
+  img.alt = name
+  if (bounds === fullPage) return img
+  const clip = document.createElement('div')
+  clip.className = 'photo-crop'
+  clip.append(img)
+  return clip
+}
+
+function placePhoto(photo: Photo, bounds: Bounds, rotation: number, x: number, width: number, height: number) {
+  if (bounds !== fullPage) {
+    const clip = photo.node.parentElement!
+    clip.style.left = x + 'px'
+    clip.style.width = width + 'px'
+    x = 0
+  }
+  placeImage(photo.node, bounds, width, height, rotation, x)
 }
 
 export function ImagePreview({
@@ -229,6 +269,7 @@ export function ImagePreview({
   onToolsChange,
   entry,
   companion,
+  spread,
   previous,
   commands,
   ready,
@@ -242,6 +283,7 @@ export function ImagePreview({
   onToolsChange: (state: ImageToolState) => void
   entry: Entry
   companion?: Entry
+  spread?: { gap: number; crop: boolean; companionFirst?: boolean }
   previous: PhotoFrame | null
   ready: (photo: PhotoFrame, size: Pick<Photo, 'width' | 'height'>) => void
   crossOrigin?: 'anonymous'
@@ -254,22 +296,26 @@ export function ImagePreview({
   const right = usePagePhoto(companion, crossOrigin)
   const photo = left.state.photo
   const other = right.state.photo
-  const size = photo ? [photo.width, photo.height] : [0, 0]
+  const companionFirst = !!spread?.companionFirst
+  const bounds = photo ? imageBounds(photo.node, !!spread?.crop) : fullPage
+  const facingBounds = other ? imageBounds(other.node, !!spread?.crop) : fullPage
   const host = useRef<HTMLDivElement>(null)
   const failed = useEffectEvent(onError)
   const shown = useEffectEvent(ready)
   // Keep the outgoing spread until both new pages have decoded. Toggling the
   // book button on an already visible page should never clear that page.
   const visible =
-    !!photo && (!companion || !!other || !!right.state.failed || previous?.nodes[0] === photo.node)
+    !!photo && (!companion || !!other || !!right.state.failed || previous?.nodes.some((node) => node.contains(photo.node)))
   useLayoutEffect(() => {
     if (left.state.failed) failed()
   }, [left.state.failed])
   const [viewport, setViewport] = useState([0, 0])
-  const [rotation, setRotation] = useState(0)
-  // Enter fullscreen fitted to the display and keep the pane's zoom for the return trip.
-  const paneZoom = useState<Zoom>('auto')
-  const screenZoom = useState<Zoom>('fit')
+  const [rotation, setRotation] = useViewerSetting<number>('image', 'rotation', (n) =>
+    n === 90 || n === 180 || n === 270 ? n : 0,
+  )
+  // Save the user's zoom mode, not the computed size of a fitted photo.
+  const paneZoom = useViewerSetting('image', 'paneZoom', (z) => readZoom(z, 'auto'), 150)
+  const screenZoom = useViewerSetting('image', 'screenZoom', (z) => readZoom(z, 'fit'), 150)
   const [zoom, setZoom] = fullscreen ? screenZoom : paneZoom
   const anchor = useRef<{ x: number; y: number; u: number; v: number } | null>(null)
   useLayoutEffect(() => {
@@ -287,25 +333,26 @@ export function ImagePreview({
     return () => observer.disconnect()
   }, [visible])
   // Match the height of each scan after rotation, keeping the original aspect ratios.
-  const [w, h] = rotation % 180 ? [size[1], size[0]] : size
-  const ratio = other ? h / (rotation % 180 ? other.width : other.height) : 0
-  const facingWidth = other ? (rotation % 180 ? other.height : other.width) * ratio : 0
-  const gap = other ? 4 : 0
+  const [w, h] = pageSize(photo, bounds, rotation)
+  const [otherWidth, otherHeight] = pageSize(other, facingBounds, rotation)
+  const ratio = otherHeight ? h / otherHeight : 0
+  const facingWidth = otherWidth * ratio
+  const gap = other ? spread?.gap ?? 0 : 0
   const fit = w && h ? Math.min((viewport[0] - gap) / (w + facingWidth), viewport[1] / h) : 1
   // Leave small images at native size on opening. An explicit fit can enlarge them.
   const fitted = zoom === 'fit' || (zoom === 'auto' && fit <= 1)
-  const scale = typeof zoom === 'number' ? zoom : fitted ? Math.max(0, fit) : 1
+  const minimumZoom = 1 / (w || 100)
+  const scale = typeof zoom === 'number' ? Math.max(minimumZoom, zoom) : fitted ? Math.max(0, fit) : 1
   const mode = fitted ? 'fit' : scale === 1 ? 'actual' : 'custom'
   useOriginal(left, scale)
   useOriginal(right, scale * ratio)
   const upgradeFailed = left.state.upgradeFailed || right.state.upgradeFailed
   useLayoutEffect(() => {
     if (!visible || !photo || !host.current) return
-    const nodes = [photo.node]
-    photo.node.alt = entry.name
+    const nodes = [mountPhoto(photo, entry.name, bounds)]
     if (other && companion) {
-      other.node.alt = companion.name
-      nodes.push(other.node)
+      nodes.push(mountPhoto(other, companion.name, facingBounds))
+      if (companionFirst) nodes.reverse()
     }
     host.current.replaceChildren(...nodes)
     const current: PhotoFrame = { nodes }
@@ -313,20 +360,23 @@ export function ImagePreview({
     const node = frame.current!
     const canvas = host.current.parentElement!
     return () => {
+      // Rounding a fractional spread size shifts the outgoing image while
+      // the next page decodes, especially at non-integer display scales.
+      const { width, height } = canvas.getBoundingClientRect()
       current.display = {
-        width: canvas.offsetWidth,
-        height: canvas.offsetHeight,
+        width,
+        height,
         left: node.scrollLeft,
         top: node.scrollTop,
         checked: canvas.classList.contains('checkerboard'),
       }
     }
-  }, [visible, entry, photo, other, companion])
+  }, [visible, entry, photo, other, companion, bounds, facingBounds, companionFirst])
   useLayoutEffect(() => {
     if (!visible || !photo) return
-    placePhoto(photo, scale, rotation, (w * scale) / 2)
-    if (other) placePhoto(other, scale * ratio, rotation, (w + facingWidth / 2) * scale + gap)
-  }, [visible, scale, photo, other, rotation, w, facingWidth, ratio, gap])
+    placePhoto(photo, bounds, rotation, companionFirst && other ? facingWidth * scale + gap : 0, w * scale, h * scale)
+    if (other) placePhoto(other, facingBounds, rotation, companionFirst ? 0 : w * scale + gap, facingWidth * scale, h * scale)
+  }, [visible, scale, photo, other, rotation, w, h, facingWidth, gap, bounds, facingBounds, companionFirst, entry, companion])
   useLayoutEffect(() => {
     if (!visible) return
     commands.current = (cmd) => {
@@ -359,8 +409,8 @@ export function ImagePreview({
     }
     if (factor === 'actual') setZoom(1)
     else setZoom((previous) => {
-      const current = typeof previous === 'number' ? previous : scale
-      return Math.min(8, Math.max(1 / (w || 100), current * factor))
+      const current = typeof previous === 'number' ? Math.max(minimumZoom, previous) : scale
+      return Math.min(8, Math.max(minimumZoom, current * factor))
     })
   }
   useLayoutEffect(() => {
@@ -470,7 +520,7 @@ export function ImagePreview({
       </div>
       {right.state.failed && (
         <span className="speed-hint" role="status">
-          右页加载失败
+          {companionFirst ? '左页加载失败' : '右页加载失败'}
         </span>
       )}
     </div>

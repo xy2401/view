@@ -12,6 +12,7 @@ import { AudioArtwork } from './AudioArtwork'
 import { toggleFullscreen } from './FullscreenButton'
 import { progressId, readProgress, saveProgress } from './progress'
 import { playbackSettings, rememberPlayback } from './playback'
+import { useAppliedViewerSettings } from './useViewerSetting'
 import type { PlaybackResume } from './PlaybackEngine'
 
 export type PlaybackControl = Pick<HTMLMediaElement, 'play' | 'pause' | 'paused' | 'currentTime' | 'muted' | 'volume'>
@@ -126,7 +127,7 @@ function HoverSession({ entry, canvas, failed }: {
 
 export function NativePlayer({
   entry, kind, hardware, siblings, source, player, feedMuted, suspended, quiet, autoplay, rate,
-  seek, onMetadata, onAudioInfo, onEnded, onCaptionError, onFailure, resume, onDecoder,
+  seek, onMetadata, onAudioInfo, onEnded, onCaptionError, onFailure, resume, onDecoder, onMute,
 }: {
   entry: Entry
   kind: 'video' | 'audio'
@@ -137,6 +138,7 @@ export function NativePlayer({
   source?: Entry | File | null
   player?: RefObject<PlaybackControl | null>
   feedMuted?: RefObject<boolean>
+  onMute: (muted: boolean) => void
   suspended?: boolean
   quiet?: boolean
   autoplay?: boolean
@@ -152,8 +154,13 @@ export function NativePlayer({
   const canvas = useRef<HTMLCanvasElement>(null)
   const progress = progressId(entry, 'media')
   const [paused, setPaused] = useState(resume?.paused ?? !(autoplay || feedMuted))
-  const [volume, setVolume] = useState(resume?.volume ?? playbackSettings.volume)
-  const [muted, setMuted] = useState(resume?.muted ?? feedMuted?.current ?? false)
+  const [volume, setVolume] = useState(resume?.volume ?? playbackSettings[kind].volume)
+  const wasSuspended = useRef(suspended)
+  const [muted, setMuted] = useState(resume?.muted ?? feedMuted?.current ?? playbackSettings[kind].muted)
+  useAppliedViewerSettings(kind, (changes) => {
+    if ('volume' in changes) setVolume(playbackSettings[kind].volume)
+    if ('muted' in changes && !feedMuted) setMuted(playbackSettings[kind].muted)
+  })
   const [duration, setDuration] = useState(0)
   const [time, setTime] = useState(() => resume?.currentTime ?? readProgress(progress))
   const [boost, setBoost] = useState(false)
@@ -177,7 +184,7 @@ export function NativePlayer({
     set('seek', t)
   }
   function toggleMute(value: boolean) {
-    if (feedMuted) feedMuted.current = value
+    onMute(value)
     setMuted(value)
   }
   const playback: PlaybackControl = {
@@ -235,6 +242,10 @@ export function NativePlayer({
     } else if (!frame.ended) ended.current = false
   }, onFailure)
 
+  useEffect(() => {
+    if (wasSuspended.current && !suspended) setVolume(playbackSettings[kind].volume)
+    wasSuspended.current = suspended
+  }, [kind, suspended])
   useEffect(() => { set('volume', volume * 100) }, [volume])
   useEffect(() => { set('mute', +muted) }, [muted])
   useEffect(() => { set('speed', boost ? Math.min(4, rate * 2) : rate) }, [boost, rate])
@@ -321,7 +332,10 @@ export function NativePlayer({
           <button className="icon-btn" title={paused ? '播放' : '暂停'} onClick={toggle}>
             {paused ? <Play /> : <Pause />}
           </button>
-          <span>{clock(time)} / {clock(duration)}</span>
+          <span className="native-clock">
+            <bdi style={{ minWidth: Math.max(6, clock(duration).length) + 'ch' }}>{clock(time)}</bdi>
+            {' / '}<bdi>{clock(duration)}</bdi>
+          </span>
           <input className="native-seek" type="range" aria-label="播放进度" min={0} step={0.01}
             max={duration} value={time} disabled={!duration} onChange={(event) => seekTo(event.target.valueAsNumber)} />
           <button className="icon-btn" title={muted ? '取消静音' : '静音'} onClick={() => toggleMute(!muted)}>
@@ -332,7 +346,7 @@ export function NativePlayer({
               const volume = event.target.valueAsNumber
               setVolume(volume)
               toggleMute(false)
-              rememberPlayback({ volume })
+              rememberPlayback(kind, { volume })
             }} />
         </div>
       )}

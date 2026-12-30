@@ -18,6 +18,7 @@ import {
   Settings,
   X,
 } from 'lucide-react'
+import { AppSelect } from '../AppSelect'
 import { FolderOverview } from './FolderOverview'
 import type { Entry, Place } from '../sources'
 import { FullscreenButton } from '../viewers/FullscreenButton'
@@ -70,7 +71,7 @@ function AddressTrail({
             value=""
             onChange={(e) => onCrumb(Number(e.target.value))}
           >
-            <option disabled value="">
+            <option hidden disabled value="">
               上级目录
             </option>
             {names.slice(0, first).map((name, i) => (
@@ -449,7 +450,7 @@ export function FolderPreview({
         </button>
       ) : (
         <>
-          <select
+          <AppSelect
             aria-label="展开深度"
             value={depth}
             onChange={(e) => setDepth(Number(e.target.value))}
@@ -458,7 +459,7 @@ export function FolderPreview({
             <option value={2}>2 层</option>
             <option value={3}>3 层</option>
             <option value={Infinity}>全部层级</option>
-          </select>
+          </AppSelect>
           <button className="btn" onClick={() => onExpand(depth)}>
             展开子目录
           </button>

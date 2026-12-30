@@ -1,28 +1,20 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Minus, Plus, Square, Volume2, Settings2 } from 'lucide-react'
+import { AppSelect } from '../AppSelect'
 import type { ViewerProps } from './registry'
 import { PreviewError } from './PreviewError'
 import { openBook, type Book } from './book'
 import { progressId, readBookProgress, saveProgress } from './progress'
+import { readEpubPreferences } from './readerPreferences'
+import { useAppliedViewerSettings } from './useViewerSetting'
+import { saveViewerSettings } from './viewerSettings'
 import { LayoutSelect, useReaderNavigation } from './ReadingControls'
 import { textPages, type PageInfo, type TextPosition } from './textPages'
 import { loadSection, picturePages } from './picturePages'
-
-const key = 'view.reader.v1'
-function preferences() {
-  let value
-  try {
-    value = JSON.parse(localStorage.getItem(key) || '{}')
-  } catch {
-    /* optional */
-  }
-  return {
-    size: Number.isInteger(value?.size) ? Math.max(13, Math.min(32, value.size)) : 18,
-    theme: ['paper', 'sepia', 'night'].includes(value?.theme) ? String(value.theme) : 'auto',
-    serif: value?.serif !== false,
-    spacing: value?.spacing === 1.5 || value?.spacing === 2.1 ? Number(value.spacing) : 1.8,
-  }
-}
+import { useReadAloud } from './useReadAloud'
+import { useSoundTurn } from './useSoundTurn'
+import { VoiceSelect } from './VoiceSelect'
+import { PageCount } from './PageCount'
 
 export default function EpubView({ entry, file, onDetails, onPackageInfo, browsingPackage }: ViewerProps) {
   const [book, setBook] = useState<Book>()
@@ -31,21 +23,26 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
   const [position, move] = useState<TextPosition & { index: number; fragment?: string; end?: boolean }>({
     index: 0, fraction: 0,
   })
-  const [layout, setLayout] = useState(saved.layout ?? 'auto')
-  const [flow, setFlow] = useState(saved.flow ?? 'scroll')
+  const [style, updateStyle] = useState(readEpubPreferences)
+  useAppliedViewerSettings('epub', () => updateStyle(readEpubPreferences()))
+  function setStyle(next: typeof style) {
+    updateStyle(next)
+    saveViewerSettings('epub', next)
+  }
   const [pictures, setPictures] = useState(false)
   const [pages, setPages] = useState<PageInfo>()
   const view = useRef<ReturnType<typeof textPages> | ReturnType<typeof picturePages> | null>(null)
   const progress = useRef({ ...saved })
-  const paged = pictures || flow === 'paged'
-  const mode = paged ? layout : 'scroll'
-  const currentMode = useRef<typeof mode>(mode)
-  const [style, setStyle] = useState(preferences)
+  const paged = pictures || style.flow === 'paged'
+  const mode = paged ? style.layout : 'scroll'
+  const refresh = useEffectEvent((force = false) => {
+    if (!browsingPackage) view.current?.layout(mode, style, force)
+  })
   const [settings, setSettings] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(true)
-  const [speaking, setSpeaking] = useState(false)
-  const reading = useRef(false)
+  const speech = useReadAloud(style.voiceURI, settings && !pictures)
+  const canRead = !pictures && speech.supported
   const area = useRef<HTMLDivElement>(null)
   const { index } = position
   const count = book?.chapters.length || 0
@@ -59,35 +56,18 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
       : index + direction
     jump(target, '', direction < 0 && paged)
   }
-  function save() {
-    const { value, ...options } = progress.current
-    saveProgress(id, value, options)
-  }
   useReaderNavigation(area, !!book && !browsingPackage, paged, turn)
+  const nextDisabled = loading || ((!pages || pages.last === pages.total) && (pictures || index === count - 1))
+  const sound = useSoundTurn('epub', !!book && paged && !browsingPackage && !error, () => {
+    if (pages && !nextDisabled) turn(1)
+  }, speech.stop)
   // Measure once the reading toolbar and the loading indicator have settled.
   useLayoutEffect(() => {
-    currentMode.current = mode
-    if (!browsingPackage) view.current?.layout(mode)
+    refresh()
   }, [mode, style, browsingPackage, settings, loading])
   function changeMode(next: typeof mode) {
-    if (!pictures) {
-      const flow = next === 'scroll' ? 'scroll' : 'paged'
-      progress.current.flow = flow
-      setFlow(flow)
-    }
-    if (next !== 'scroll') {
-      progress.current.layout = next
-      setLayout(next)
-    }
-    save()
+    setStyle(next === 'scroll' ? { ...style, flow: 'scroll' } : { ...style, flow: 'paged', layout: next })
   }
-  useEffect(() => {
-    try {
-      localStorage.setItem(key, JSON.stringify(style))
-    } catch {
-      /* optional */
-    }
-  }, [style])
   useEffect(() => {
     const controller = new AbortController()
     let current: Book | undefined
@@ -112,15 +92,8 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
       current?.close()
     }
   }, [entry.url, file, saved, onDetails, onPackageInfo])
-  function stop() {
-    if (reading.current) {
-      reading.current = false
-      speechSynthesis.cancel()
-      setSpeaking(false)
-    }
-  }
   useEffect(() => {
-    if (browsingPackage) stop()
+    if (browsingPackage) speech.stop()
   }, [browsingPackage])
   useEffect(() => {
     if (!book) return
@@ -133,7 +106,7 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
     setLoading(true)
     setPages(undefined)
     function record({ fraction, location }: TextPosition) {
-      progress.current = { ...progress.current, value: index + fraction, location }
+      progress.current = { value: index + fraction, location }
       clearTimeout(timer)
       timer = window.setTimeout(flush, 200)
     }
@@ -141,14 +114,11 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
       if (timer === undefined) return
       clearTimeout(timer)
       timer = undefined
-      save()
+      saveProgress(id, progress.current.value, { location: progress.current.location })
     }
-    function refresh() {
-      view.current?.layout(currentMode.current)
-    }
-    const observer = new ResizeObserver(refresh)
+    const observer = new ResizeObserver(() => refresh())
     function fontsChanged() {
-      view.current?.layout(currentMode.current, true)
+      refresh(true)
     }
     void loadSection(book, index, controller.signal)
       .then((result) => {
@@ -157,7 +127,7 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
         const picture = item.fixed && result.picture
         setPictures(!!picture)
         if (picture) {
-          view.current = picturePages(node, book, index, picture, setPages)
+          view.current = picturePages(node, book, index, picture, setPages, refresh)
           record({ fraction: 0 })
         } else {
           view.current = textPages(node, result.content, position, (at, info) => {
@@ -179,7 +149,7 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
     window.addEventListener('pagehide', flush)
     return () => {
       flush()
-      stop()
+      speech.stop()
       observer.disconnect()
       document.fonts.removeEventListener('loadingdone', fontsChanged)
       window.removeEventListener('pagehide', flush)
@@ -189,35 +159,6 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
       release?.()
     }
   }, [book, position, id, index])
-  function readAloud() {
-    if (reading.current) return stop()
-    const lines =
-      area
-        .current!.innerText.match(/[^。！？\n.!?]{1,180}[。！？.!?]?/gu)
-        ?.filter((s) => s.trim()) ?? []
-    const local = speechSynthesis.getVoices().filter((voice) => voice.localService)
-    if (!local.length) {
-      setError('未找到本机朗读语音，请检查系统语音设置。')
-      return
-    }
-    const voice =
-      local.find((voice) =>
-        voice.lang.startsWith(/[\u4e00-\u9fff]/.test(lines.slice(0, 6).join('')) ? 'zh' : 'en'),
-      ) ?? local[0]
-    setError('')
-    reading.current = true
-    setSpeaking(true)
-    let line = 0
-    function speak() {
-      if (!reading.current || line >= lines.length) return stop()
-      const speech = new SpeechSynthesisUtterance(lines[line++])
-      speech.voice = voice
-      speech.onend = speak
-      speech.onerror = stop
-      speechSynthesis.speak(speech)
-    }
-    speak()
-  }
   function follow(target: HTMLElement) {
     const link = target.closest<HTMLElement>('[data-chapter]')
     if (link && book)
@@ -239,7 +180,7 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
     >
       {book && (
         <div className="media-tools reader-tools">
-          <select
+          <AppSelect
             aria-label="章节目录"
             title={book.title}
             value={index}
@@ -250,12 +191,12 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
                 {i + 1} · {c.title}
               </option>
             ))}
-          </select>
+          </AppSelect>
           <div className="reader-chapters">
             <button aria-label="上一章" title="上一章" disabled={!index} onClick={() => jump(index - 1)}>
               <ChevronsLeft />
             </button>
-            <span className="chapter-count">{index + 1} / {count}</span>
+            <PageCount className="chapter-count" first={index + 1} total={count} />
             <button
               aria-label="下一章" title="下一章"
               disabled={index + 1 === count}
@@ -274,23 +215,25 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
                 <ChevronLeft />
               </button>
               <span aria-live="polite">
-                {pages ? (
-                  <>
-                    <span>{pictures ? '第 ' : '本章第 '}</span>
-                    {pages.first}{pages.last !== pages.first && '–' + pages.last} / {pages.total}
-                    <span> 页</span>
-                  </>
-                ) : '—'}
+                <span className="reader-unit">{pictures ? '第 ' : '本章第 '}</span>
+                <PageCount
+                  first={pages?.first}
+                  last={pages?.last}
+                  total={pages?.total}
+                  reserveRange={style.layout !== 'single'}
+                />
+                <span className="reader-unit"> 页</span>
               </span>
               <button
                 aria-label="下一页" title="下一页"
-                disabled={loading || ((!pages || pages.last === pages.total) && (pictures || index === count - 1))}
+                disabled={nextDisabled}
                 onClick={() => turn(1)}
               >
                 <ChevronRight />
               </button>
             </div>
           )}
+          {sound.button}
           <LayoutSelect value={mode} change={changeMode} reflow={!pictures} paired={!!pages && pages.last > pages.first} />
           <button
             aria-label="阅读设置"
@@ -300,21 +243,25 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
           >
             <Settings2 />
           </button>
-          {!pictures && 'speechSynthesis' in window && (
+          {canRead && (
             <button
               disabled={loading}
-              aria-label={speaking ? '停止朗读' : '朗读本章'}
-              title={speaking ? '停止朗读' : '朗读本章'}
-              onClick={readAloud}
+              aria-label={speech.speaking ? '停止朗读' : '朗读本章'}
+              title={speech.speaking ? '停止朗读' : '朗读本章'}
+              onClick={() => {
+                if (speech.speaking) return speech.stop()
+                sound.stop()
+                speech.start(area.current!.innerText)
+              }}
             >
-              {speaking ? <Square /> : <Volume2 />}
+              {speech.speaking ? <Square /> : <Volume2 />}
             </button>
           )}
         </div>
       )}
       {settings && (
-        <div className="media-tools">
-          <select
+        <div className="media-tools reader-settings">
+          <AppSelect
             aria-label="阅读背景"
             value={style.theme}
             onChange={(e) => setStyle({ ...style, theme: e.target.value })}
@@ -323,7 +270,7 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
             <option value="paper">白纸</option>
             <option value="sepia">暖纸</option>
             <option value="night">夜间</option>
-          </select>
+          </AppSelect>
           <button onClick={() => setStyle({ ...style, serif: !style.serif })}>
             {style.serif ? '衬线' : '无衬线'}
           </button>
@@ -334,7 +281,7 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
           >
             <Minus />
           </button>
-          {style.size}
+          <span className="count-value">{style.size}</span>
           <button
             aria-label="增大字号"
             disabled={style.size >= 32}
@@ -342,7 +289,7 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
           >
             <Plus />
           </button>
-          <select
+          <AppSelect
             aria-label="行距"
             value={style.spacing}
             onChange={(e) => setStyle({ ...style, spacing: Number(e.target.value) })}
@@ -352,16 +299,23 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
                 {n} 倍行距
               </option>
             ))}
-          </select>
+          </AppSelect>
+          {canRead && (
+            <label className="reader-voice">
+              朗读语音
+              <VoiceSelect label="朗读语音" value={style.voiceURI} voices={speech.voices}
+                supported={speech.supported} change={(voiceURI) => setStyle({ ...style, voiceURI })} />
+            </label>
+          )}
         </div>
       )}
-      {error ? (
+      {error || speech.unavailable ? (
         <p role="alert" className="error">
-          {error}
+          {error || '未找到本机朗读语音，请检查系统语音设置。'}
         </p>
-      ) : (
-        loading && <small role="status">正在读取电子书…</small>
-      )}
+      ) : loading || speech.waiting ? (
+        <small role="status">{loading ? '正在读取电子书…' : '正在加载本机朗读语音…'}</small>
+      ) : null}
       <div
         className="reader-page"
         ref={area}
@@ -373,6 +327,7 @@ export default function EpubView({ entry, file, onDetails, onPackageInfo, browsi
         }}
         onClick={(e) => follow(e.target as HTMLElement)}
       />
+      {sound.dialog}
     </div>
   )
 }

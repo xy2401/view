@@ -237,7 +237,10 @@ export async function archiveEntries({ file, path }, base, thumbnails = true) {
 // A comic may have a wrapper directory or several chapters. Use the first
 // natural page(s) across those chapters without extracting any image here.
 export async function archiveImages({ file, path }, recursive, includeMedia = false) {
-  const { items, folders } = await catalog(file)
+  return listImages(await catalog(file), path, recursive, includeMedia)
+}
+
+function listImages({ items, folders }, path, recursive, includeMedia = false) {
   if (!folders.has(path)) throw new Error('压缩包内没有此目录')
   const prefix = path ? path + '/' : ''
   const names = []
@@ -260,11 +263,17 @@ export async function archiveImages({ file, path }, recursive, includeMedia = fa
 }
 
 export async function archiveCover(location, rules) {
-  const { names, videos, documents } = await archiveImages(location, true)
+  const index = await catalog(location.file)
+  const { names, videos, documents } = listImages(index, location.path, true)
+  // Even the smallest supported raster needs at least eight bytes. Don't
+  // spend a cover slot or decode a truncated member. Keep it in page counts
+  // and the directory, where the user can still open or extract the file.
+  const candidates = names.filter((name) =>
+    !archiveImage(name) || index.items.get(name).item.uncompressedSize >= 8)
   const offset = location.path ? location.path.length + 1 : 0
   return {
     images: names.length, videos, ...(documents.length ? { documents: documents.length } : {}),
-    names: coverCandidates(names.length ? names : documents, rules).map((name) => name.slice(offset)),
+    names: coverCandidates(candidates.length ? candidates : documents, rules).map((name) => name.slice(offset)),
   }
 }
 
@@ -516,7 +525,18 @@ export async function archiveResponse(location, request, types, getThumbnail) {
     const thumb = supported && await getThumbnail?.(file, request.signal, {
       ...thumbnailOptions(request.url, path), member: path, cachedOnly,
     })
-    if (!thumb) return new Response(null, { status: cachedOnly ? 204 : 404, headers })
+    if (!thumb) {
+      // An existing image may be corrupt or undecodable. An empty thumbnail
+      // lets the cover picker try the next candidate. A suffix alone does not
+      // prove the member exists or is accessible.
+      if (getThumbnail && archiveImage(path)) {
+        const source = await member(location, request.signal).catch(() => null)
+        request.signal.throwIfAborted()
+        const available = source && source.entry.item.uncompressedSize <= maxMember
+        return new Response(null, { status: available ? 204 : 404, headers })
+      }
+      return new Response(null, { status: cachedOnly ? 204 : 404, headers })
+    }
     headers.set('Access-Control-Expose-Headers', 'X-Video-Duration')
     for (const [key, value] of Object.entries(mediaHeaders(path, thumb))) headers.set(key, value)
     headers.set('Content-Type', thumb.mime)
